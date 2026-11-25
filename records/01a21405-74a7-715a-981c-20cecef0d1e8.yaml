@@ -1,0 +1,50 @@
+hall9k-task-record: 1
+task-id: 01a21405-74a7-715a-981c-20cecef0d1e8
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#896
+objective: When the daemon starts after its host restarted, a run that was in its verify gates, its review loop, or an agent session at the time is not resumed automatically but stops for a person's say, naming the interrupted stage and the restart, so a run that took the machine down cannot take it down again on every reboot.
+criteria:
+  - After a host restart, a run that startup adoption finds in Verifying starts no gate and no session on its own, whether or not a gate was recorded as running, and including a run whose build-session error retry was recorded but not yet resumed; for that run the stop comes before any launch hold or account hold could take it over. The run leaves Verifying, its task waits for a person and does not return to the queue, and nothing runs for it until a person acts (for example with h9k task retry), including on the dispatch loop's later cycles.
+  - After a host restart, a run that startup adoption finds in UnderReview starts no review pass, fix session, or gate on its own. The run leaves UnderReview, and its task waits for a person in the same way, including on the dispatch loop's later cycles.
+  - For a run stopped by either rule above, h9k task show prints a reason that names the stage that was interrupted (the gate's name when one was recorded as running, otherwise verification or the review loop) and says the host restarted while the run was in it.
+  - After a host restart, a run in Dispatched or Running whose recorded agent process is gone and wrote no result still stops for a person as it does today, and its recorded reason says the host restarted rather than only that the daemon was down. A run whose agent wrote its result before the host went down is adopted and continues as it does at this commit, and a run that never recorded an agent process keeps the reason it gets today.
+  - |-
+    When the host did not restart, including a host that slept and woke, startup adoption behaves exactly as it does at this commit: an orphaned gate tree is ended and the gate re-runs, a review loop resumes, and a live session is re-monitored. Whether or not the host restarted, a parked or held run (a review park, a budget park, a launch hold, or an account hold) keeps its park or hold.
+  - When the daemon cannot read when its host last started, it treats a Verifying or UnderReview run as interrupted and stops it for a person, with a reason that says the host's start time could not be read. It never infers a restart from elapsed time, a sleep, or a missing process alone.
+  - On macOS, Linux, and Windows the daemon reads the host's start time from a record the operating system keeps, so the unreadable case in the criterion above is not the normal outcome on any supported platform. A test on every platform the test suite runs on reads a start time that is earlier than the test process's own start and not in the future.
+  - A person's h9k task retry of a task stopped this way resumes the run's surviving branch, the same as any other retry; the stop throws away no committed work.
+  - Tests that substitute the host's start time cover, for both Verifying and UnderReview, a host that restarted after the stage began, a host that did not, and an unreadable start time. They also cover a run between gates or between review passes whose stream gained a fact after the host started but before adoption (it still stops), and a stopped run that a following pass of the dispatch loop's stranded-pipeline sweep leaves alone. The existing adoption tests in RunSupervisorTests still pass.
+  - The adoption passages in docs/operations.md (about line 184) and docs/concepts.md (about line 893) say that a run found mid-gate or mid-review after a host restart stops for a person instead of re-running.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/cef0d1e8-when-the-daemon-starts-after-i
+published: 2026-11-25 18:58:34Z
+context: |-
+  ## Incident
+
+  On a teammate's Mac (h9k 0.20.1), 2026-11-24 and 2026-11-25, a test bug made one `node --test` process grow past 100 GB of native memory in minutes, and the machine froze or panicked four times. After the 08:35 panic the daemon adopted the run stranded in Verifying (the project's test gate) at 08:36, which at this commit re-runs the gates from the start. At 09:02 a run resumed and ran the same test, and the machine froze again about 09:09. Facts: `notes/runaway-memory-2026-11-25/` in the project home (`report.md` addendum, `teammate-crash-facts.md`, `teammate-crash-report-sanitized.md`).
+
+  ## What re-ran the run (verified at 156b601ed)
+
+  - The 08:36 re-arm is startup adoption: `RunSupervisor.AdoptOrphansAsync` (`src/Hall9k.Daemon/Execution/RunSupervisor.cs:729`). Its Verifying and UnderReview branch (`:821-859`) ends a still-alive `ActiveGate` tree and calls `ResumePipeline`, which re-runs gates from Verifying or resumes the review loop from UnderReview. After a reboot the recorded gate process is gone, so nothing is killed and the gate simply runs again. The error-retry branch just above it (`:762-819`) resumes a build session.
+  - A Dispatched or Running run whose process is gone and wrote no result is already failed (`:937`, reason "Agent process died without a result while the daemon was down."), and only a person leaves Failed.
+  - `TaskRetried` is produced only by `h9k task retry` (`src/Hall9k.Cli/Commands/TaskRetryCommand.cs`, human-only per Decisions Log #25); no daemon path appends it. The lease-expiry requeue (`src/Hall9k.Daemon/Dispatch/DispatchEngine.cs:317`) only follows a run adoption already ended. So the 09:02 run was either the 08:36 resumed pipeline still going (for example its review loop's fix session) or a person's retry. The daemon log kept nothing usable and the run stream is on the teammate's machine, so which one is unknown. Either way the daemon's own re-arm is at adoption, which is the fix site; a person's retry is that person's say, and the reason text is what tells them the risk.
+  - `VerificationRunner.cs:1672-1681` leaves a gate running when the daemon shuts down, which is why a daemon-only restart finds it alive. That is unchanged.
+
+  ## The discriminator
+
+  The daemon cannot tell a clean host reboot from a crash, a panic, or a forced power-off without guessing, and the objective no longer claims to. What it can observe is when the host last started. "The host restarted while the run was in its stage" means the host's recorded start time is later than the start of the run's current stage: `ActiveGate.StartedAt` when a gate is recorded, the recorded session start times (`RunDetails.ActiveSessions`, `ProcessStartedAt`) otherwise, or, when neither exists, the latest fact on the run's stream that was recorded before this daemon process started. Facts recorded after the daemon started do not count, because services that run alongside startup can append to a run's stream before adoption reads it (for example the local-launch sweep, `src/Hall9k.Daemon/LocalLaunches/LocalLaunchSweepEngine.cs:51-53`, which appends `LocalLaunchStopped` once a local launch's processes are gone). Bounded this way, that one anchor is sound on its own, so the gate and session times are optional. A clean reboot mid-gate therefore also stops for a person; that costs one `h9k task retry` and is the conservative side.
+
+  Read the boot timestamp the operating system records (for example `kern.boottime` on macOS, `btime` in `/proc/stat` on Linux, or the start time of the process that boots first). Do not derive it as now minus a monotonic uptime counter such as `Environment.TickCount64`: verify, but on macOS and Linux that counter is expected not to advance during sleep, so a laptop that slept would read as rebooted, the same failure class as Decisions Log #29. The per-OS process managers (`src/Hall9k.Daemon/ProcessManagement/UnixProcessManager.cs`, `WindowsProcessManager.cs`) are a natural home for the read, behind a seam tests can substitute.
+
+  The smallest stop is the existing failure path (`FailRunAsync`, `RunSupervisor.cs:3332`) with a reason that names the stage and the restart; that is what a dead Running run already gets, and a retry resumes the branch. A different park is acceptable only if it also needs a person to clear it, keeps the branch, and moves the run out of Verifying and UnderReview, because the dispatch loop's stranded-pipeline sweep (`ResumeStrandedPipelinesAsync`, `RunSupervisor.cs:978`, called every cycle from `DispatchLoop.cs:163`) resumes every such run that has no monitor on its next cycle. In the error-retry branch, the restart check comes before the launch-hold join (`:784`) and the account-hold outcome (`:808-812`), since both hand the run to a monitor that later resumes the build session without a person.
+
+  ## Out of scope
+
+  - A daemon restart on a host that stayed up keeps today's behaviour, since a daemon restart never interrupts a running session (Decisions Log #2).
+  - Memory and wall-clock caps: ruled parked on 2026-11-25 (hall9k contains what it launches but does not police agents; a cap returns only on a second runaway or a node owner's ask).
+  - The running-daemon sweep for stranded pipelines (`RunSupervisor.cs` near `:950`) is not a restart path and is left alone, as are parked runs, which were not executing anything when the host went down.
