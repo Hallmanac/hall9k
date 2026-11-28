@@ -1253,9 +1253,11 @@ public sealed class CloseoutEngine(
                         + $"branch {project.BaseBranch} — a mechanical rebase onto {project.BaseBranch} would not "
                         + "address what GitHub reads as conflicting",
                         null)
-                    : await TryMechanicalRebaseAsync(session, fenceVersion, project, run, task, cancellationToken);
+                    : await TryMechanicalRebaseAsync(
+                        session, fenceVersion, project, run, task, MechanicalRebaseTrigger.Conflict, cancellationToken);
             session.Events.Append(run.Id, new PullRequestMechanicalRebaseAttempted(
-                run.Id, mechanical.Succeeded, mechanical.Detail, mechanical.PushedCommit, now));
+                run.Id, mechanical.Succeeded, mechanical.Detail, mechanical.PushedCommit, now,
+                mechanical.Succeeded ? null : MechanicalRebaseFallback.ReviewLap));
 
             if (mechanical.Succeeded)
             {
@@ -1945,15 +1947,8 @@ public sealed class CloseoutEngine(
 
         if (behindBase is not null)
         {
-            // No merge was attempted, so no budget is spent: nothing clears this short of a rebase.
-            await ParkAsync(
-                session, run,
-                $"Pre-approved, but this pull request's branch is behind its base {behindBase}: under the "
-                + "semi-linear merge method the daemon merges only a head that already contains the base "
-                + $"branch's tip. Run h9k pr resolve {DomainId.Short(task.Id)} --rebase to have the branch "
-                + "rebased onto it; a later sweep merges it once its checks pass.",
-                now, cancellationToken);
-            return InspectionOutcome.Inspected;
+            return await RebaseBehindBranchAsync(
+                session, task, run, project, taskFenceVersion, snapshot, behindBase, now, cancellationToken);
         }
 
         session.Events.Append(run.Id, new PullRequestAutoMergeAttempted(run.Id, true, null, now));
@@ -1980,6 +1975,109 @@ public sealed class CloseoutEngine(
             ? snapshot.HeadCommit
             : throw new InvalidOperationException(
                 $"the inspected pull request carried no head commit, so {merge} cannot be pinned to it");
+
+    /// <summary>
+    /// A semi-linear project's pre-approved pull request that passed every gate but is behind its
+    /// base: the daemon rebases it onto the base tip itself and force-pushes, through the same
+    /// <see cref="TryMechanicalRebaseAsync"/> the conflict path uses. A clean push leaves the run
+    /// AwaitingReview, so the next sweeps put the new head through the ordinary checks gates (the
+    /// settle window measuring from this push, <see cref="LastHeadPushObservedAt"/>) before a merge
+    /// pinned to it. Nothing here spends the merge-attempt budget: a queue of pre-approved pull
+    /// requests rebases each one again as the one before it lands, and that is progress.
+    /// <para>
+    /// A rebase that cannot be completed parks naming the hand rebase, with the branch and worktree
+    /// left as they were. The one exception is an attempt abandoned on a stale fence:
+    /// <see cref="ParkAsync"/> appends unfenced, so it must not park over whatever moved the task, and
+    /// the next sweep decides afresh.
+    /// </para>
+    /// </summary>
+    private async Task<InspectionOutcome> RebaseBehindBranchAsync(
+        IDocumentSession session,
+        TaskAggregate task,
+        RunDetails run,
+        ProjectDetails project,
+        long taskFenceVersion,
+        PullRequestSnapshot snapshot,
+        string behindBase,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        // GitHub can report the head it held before this path's own push for a short while. Within
+        // the settle window, a head other than the one just pushed is that lag, not a branch to
+        // rebase again, which would find nothing to do and park.
+        if (run.LastMechanicalRebaseSucceeded == true
+            && run.LastMechanicalRebaseAt is { } rebasedAt
+            && LastHeadPushObservedAt(run) == rebasedAt
+            && now - rebasedAt < _options.ChecksRegistrationSettleWindow
+            && snapshot.HeadCommit != run.LastMechanicalRebasePushedCommit)
+        {
+            logger.LogInformation(
+                "Task {TaskId}: GitHub still reports {HeadCommit} rather than the rebased head {PushedCommit} "
+                + "on {Url}; waiting for it to catch up",
+                task.Id, snapshot.HeadCommit ?? "no head", run.LastMechanicalRebasePushedCommit, task.PullRequestUrl);
+            return InspectionOutcome.Inspected;
+        }
+
+        // The conflict path's own guard (see its call site): a rebase onto the project's base would
+        // not bring a pull request aimed at another base up to date with it.
+        MechanicalRebaseOutcome rebase =
+            snapshot.BaseRefName is not null && snapshot.BaseRefName != project.BaseBranch
+                ? new MechanicalRebaseOutcome(
+                    false,
+                    $"the pull request's actual base is {snapshot.BaseRefName}, not this project's own base "
+                    + $"branch {project.BaseBranch}, so a rebase onto {project.BaseBranch} would not bring it "
+                    + $"up to date with {snapshot.BaseRefName}",
+                    null)
+                : await TryMechanicalRebaseAsync(
+                    session, taskFenceVersion, project, run, task, MechanicalRebaseTrigger.BehindBase,
+                    cancellationToken);
+
+        MechanicalRebaseFallback? fallback = rebase switch
+        {
+            { Succeeded: true } => null,
+            { Abandoned: true } => MechanicalRebaseFallback.Abandoned,
+            _ => MechanicalRebaseFallback.Parked,
+        };
+        session.Events.Append(run.Id, new PullRequestMechanicalRebaseAttempted(
+            run.Id, rebase.Succeeded, rebase.Detail, rebase.PushedCommit, now, fallback));
+
+        if (rebase.Succeeded)
+        {
+            // The task's recorded tip follows this push, as on the conflict path, so the push guard's
+            // recorded-tip door recognizes it next time.
+            if (rebase.PushedCommit is not null)
+            {
+                session.Events.Append(
+                    run.TaskId, new TaskBranchPushed(run.TaskId, run.Branch, rebase.PushedCommit, now));
+            }
+
+            await session.SaveChangesAsync(cancellationToken);
+            logger.LogInformation(
+                "Task {TaskId}: pre-approved pull request {Url} was behind {BaseBranch}; rebased onto it and "
+                + "force-pushed {PushedCommit}, merging once the new head's checks pass",
+                task.Id, task.PullRequestUrl, behindBase, rebase.PushedCommit);
+            return InspectionOutcome.Inspected;
+        }
+
+        if (rebase.Abandoned)
+        {
+            await session.SaveChangesAsync(cancellationToken);
+            logger.LogInformation(
+                "Task {TaskId}: behind-base rebase abandoned, {Detail}; the next sweep decides afresh",
+                task.Id, rebase.Detail);
+            return InspectionOutcome.Inspected;
+        }
+
+        await ParkAsync(
+            session, run,
+            $"Pre-approved, but this pull request's branch is behind its base {behindBase}, and the daemon's "
+            + $"own rebase onto it could not be completed: {rebase.Detail}. Under the semi-linear merge method "
+            + "the daemon merges only a head that already contains the base branch's tip. Run "
+            + $"h9k pr resolve {DomainId.Short(task.Id)} --rebase to have the branch rebased onto it; a later "
+            + "sweep merges it once its checks pass.",
+            now, cancellationToken);
+        return InspectionOutcome.Inspected;
+    }
 
     /// <summary>What a semi-linear project's park reason tells a person to do instead of a plain hand merge.</summary>
     private static string SemiLinearHandMerge(ProjectDetails project, bool sentenceStart = false) =>
@@ -4628,8 +4726,20 @@ public sealed class CloseoutEngine(
         }
     }
 
-    /// <summary>What the mechanical rebase attempt actually did, for the caller to record and act on.</summary>
-    private readonly record struct MechanicalRebaseOutcome(bool Succeeded, string Detail, string? PushedCommit);
+    /// <summary>
+    /// What the mechanical rebase attempt actually did, for the caller to record and act on.
+    /// <paramref name="Abandoned"/> marks the one fallback that touched nothing because the task's
+    /// fence moved while the attempt waited for the repository lock.
+    /// </summary>
+    private readonly record struct MechanicalRebaseOutcome(
+        bool Succeeded, string Detail, string? PushedCommit, bool Abandoned = false);
+
+    /// <summary>Why closeout is rebasing: GitHub reads the branch as conflicting, or a semi-linear merge found it behind its base.</summary>
+    private enum MechanicalRebaseTrigger
+    {
+        Conflict,
+        BehindBase,
+    }
 
     /// <summary>
     /// The same reasoning as <c>PullRequestOpener.PushDeadline</c>: <see cref="ExternalProcess.Deadline"/>
@@ -4709,7 +4819,7 @@ public sealed class CloseoutEngine(
     /// </summary>
     private async Task<MechanicalRebaseOutcome> TryMechanicalRebaseAsync(
         IDocumentSession session, long fenceVersion, ProjectDetails project, RunDetails run,
-        TaskAggregate task, CancellationToken cancellationToken)
+        TaskAggregate task, MechanicalRebaseTrigger trigger, CancellationToken cancellationToken)
     {
         ProcessRunner git = ExternalProcess.RunnerWithDeadline(GitDeadline);
         string worktreePath = run.WorktreePath;
@@ -4750,7 +4860,8 @@ public sealed class CloseoutEngine(
                 false,
                 "the task advanced while this attempt waited for the repository lock — a concurrent "
                 + "reopen may already have a follow-up agent working in this worktree, so nothing here touched it",
-                null);
+                null,
+                Abandoned: true);
         }
 
         ProcessResult preRebaseHeadResult = await git("git", ["rev-parse", "HEAD"], worktreePath, cancellationToken);
@@ -4808,7 +4919,10 @@ public sealed class CloseoutEngine(
                 return new MechanicalRebaseOutcome(
                     false,
                     $"git rebase onto origin/{project.BaseBranch} made no change (already at {pushedCommit}) — "
-                    + "GitHub's own conflict read is against something this rebase cannot address",
+                    + (trigger == MechanicalRebaseTrigger.BehindBase
+                        ? "the retained worktree already contains the base tip, so the head GitHub reads as "
+                          + "behind is not the one this rebase can bring up to date"
+                        : "GitHub's own conflict read is against something this rebase cannot address"),
                     null);
             }
 
