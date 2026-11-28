@@ -196,6 +196,21 @@ public sealed class RunCloseoutProjectionTests
     }
 
     [Fact]
+    public void A_behind_base_rebase_fallback_records_what_followed_it()
+    {
+        RunDetailsProjection projection = new();
+        Guid id = DomainId.New();
+        RunDetails view = AwaitingReviewRun(projection, id);
+
+        projection.Apply(new FakeEvent<PullRequestMechanicalRebaseAttempted>(new PullRequestMechanicalRebaseAttempted(
+            id, Succeeded: false, "the run's retained worktree is missing", PushedCommit: null, Now,
+            MechanicalRebaseFallback.Parked)), view);
+
+        view.LastMechanicalRebaseSucceeded.Should().BeFalse();
+        view.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.Parked);
+    }
+
+    [Fact]
     public void Run_details_parks_with_the_reason_when_the_automatic_budget_is_spent()
     {
         RunDetailsProjection projection = new();
