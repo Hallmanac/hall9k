@@ -2210,8 +2210,9 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
     /// <summary>
     /// Closeout's mechanical rebase-before-reopen fast path (recommendation 3, idea fc85f609): the
     /// most recent attempt across every one of the task's runs, if any — a clean apply pushed with
-    /// no reopen, or a fallback and why, immediately followed (still in the same sweep) by the
-    /// ordinary reopen-and-review lap the fallback reads as ongoing. Not necessarily the newest run
+    /// no reopen, or a fallback, why, and what followed it: the ordinary reopen-and-review lap on
+    /// the conflict path, or, for a semi-linear project's behind-base rebase, a park or an attempt
+    /// abandoned untouched (<see cref="MechanicalRebaseFallback"/>). Not necessarily the newest run
     /// by dispatch order: a fallback supersedes the run it recorded the outcome on within the same
     /// sweep that dispatches the follow-up, so the caller selects by <c>LastMechanicalRebaseAt</c>
     /// across every run rather than passing the newest one (independent pre-PR review, cycle 1,
@@ -2225,13 +2226,23 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
         }
 
         string detail = ExternalText.OneLineMarkup(run.LastMechanicalRebaseDetail ?? string.Empty);
-        string outcome = run.LastMechanicalRebaseSucceeded == true
-            ? $"[green]clean-pushed[/] [dim]— {detail}[/]"
-            : $"[yellow]fell back to the full review lap[/] [dim]— {detail}[/]";
+        string outcome = $"{MechanicalRebaseOutcomeLabel(run)} [dim]— {detail}[/]";
 
         AnsiConsole.MarkupLine(
             $"\n[bold]Mechanical rebase[/]  {outcome} "
             + $"[dim]({run.LastMechanicalRebaseAt.Value.ToLocalTime().ToString("g").EscapeMarkup()})[/]");
+    }
+
+    /// <summary>The <b>Mechanical rebase</b> line's label: a clean push, or what followed the fallback, never a review lap a park did not take.</summary>
+    internal static string MechanicalRebaseOutcomeLabel(RunDetails run)
+    {
+        // An attempt recorded before the fallback fact existed could only have come from the conflict path.
+        MechanicalRebaseFallback fallback = run.LastMechanicalRebaseFallback ?? MechanicalRebaseFallback.ReviewLap;
+        return run.LastMechanicalRebaseSucceeded == true ? "[green]clean-pushed[/]"
+            : fallback == MechanicalRebaseFallback.ReviewLap ? "[yellow]fell back to the full review lap[/]"
+            : fallback == MechanicalRebaseFallback.Parked ? "[yellow]could not be completed, so the run parked for a hand rebase[/]"
+            : fallback == MechanicalRebaseFallback.Abandoned ? "[yellow]abandoned untouched, the next sweep decides afresh[/]"
+            : "[yellow]fell back[/]";
     }
 
     /// <summary>
