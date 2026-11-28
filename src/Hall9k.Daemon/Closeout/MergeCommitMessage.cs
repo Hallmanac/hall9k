@@ -3,9 +3,9 @@ using System.Text.RegularExpressions;
 namespace Hall9k.Daemon.Closeout;
 
 /// <summary>
-/// The message a semi-linear merge commit carries: the pull request's title and number as the
-/// subject, and its description as the body with each image reduced to a link, since a commit
-/// message is plain text.
+/// The message a semi-linear merge commit and a squashed commit carry: the pull request's title
+/// and number as the subject, and its description as the body with each image reduced to a link,
+/// since a commit message is plain text.
 /// </summary>
 public static partial class MergeCommitMessage
 {

@@ -192,6 +192,22 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
                 : Task.CompletedTask;
         }
 
+        /// <summary>The head commit each SquashMergeAsync call was pinned to, in call order.</summary>
+        public List<string> SquashHeadCommits { get; } = [];
+
+        /// <summary>Set to make SquashMergeAsync fail, as a failed title read or a refused merge would.</summary>
+        public string? SquashFailureMessage { get; set; }
+
+        public Task SquashMergeAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken)
+        {
+            SquashHeadCommits.Add(expectedHeadCommit);
+            return SquashFailureMessage is { } message
+                ? Task.FromException(new InvalidOperationException(message))
+                : Task.CompletedTask;
+        }
+
         /// <summary>The base branch each RetargetAsync call was told to move a pull request onto, in call order.</summary>
         public List<string> Retargets { get; } = [];
 
@@ -849,14 +865,140 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         await RetireWatchAsync(store, runId, cts.Token);
     }
 
-    private static async Task<Guid> SeedSemiLinearProjectAsync(
-        DocumentStore store, NodeContext node, string repoPath, CancellationToken cancellationToken)
+    /// <summary>
+    /// A squash project's pre-approved pull request is squash-merged pinned to the inspected head,
+    /// with no behind-base read at all, and even when the head is behind its base: GitHub writes the
+    /// squashed commit onto the base's current tip, so being behind is never a park.
+    /// </summary>
+    [Fact]
+    public async Task A_pre_approved_task_on_a_squash_project_squash_merges_without_reading_the_base_tip()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedProjectWithMergeMethodAsync(store, node, repoPath, MergeMethod.Squash, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = "cafe123", BaseRefName = "main" },
+            HeadContainsBaseTip = false,
+        };
+        CloseoutSweepResult sweep = await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        sweep.MergesObserved.Should().Be(1);
+        inspector.SquashHeadCommits.Should().Equal(["cafe123"], "the squash merge is pinned to the inspected head");
+        inspector.BaseTipReads.Should().BeEmpty("a squash project never asks whether its head contains the base tip");
+        inspector.MergeAttempts.Should().Be(0, "a squash project never rebase-merges");
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+
+        await using IQuerySession query = store.QuerySession();
+        (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
+        (await query.LoadAsync<TaskListItem>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
+    }
+
+    /// <summary>
+    /// A squash project whose snapshot carries no head commit, or whose squash call fails (as a
+    /// failed title read does inside it), sends no merge that sweep: each is a counted attempt, and
+    /// the spent budget parks telling a person to squash-merge it.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_squash_merge_that_cannot_be_sent_is_counted_until_the_budget_parks_it(bool headKnown)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedProjectWithMergeMethodAsync(store, node, repoPath, MergeMethod.Squash, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = headKnown ? "cafe123" : null },
+            SquashFailureMessage = "gh pr view 7 --json title,body exited 1: HTTP 502",
+        };
+        CloseoutEngine engine = NewEngine(store, node, inspector, worktrees, maxMechanicalResolutionAttempts: 2);
+        await engine.PollOnceAsync(cts.Token);
+        await engine.PollOnceAsync(cts.Token);
+        await engine.PollOnceAsync(cts.Token);
+
+        inspector.SquashHeadCommits.Should().HaveCount(
+            headKnown ? 2 : 0, "a squash merge is never sent without a head to pin it to");
+        inspector.MergeAttempts.Should().Be(0, "the unpinned rebase call is never a fallback");
+        inspector.BaseTipReads.Should().BeEmpty();
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.CloseoutParked);
+        run.LastAutoMergeSucceeded.Should().BeFalse();
+        run.ParkedReason.Should().Contain("2/2")
+            .And.Contain(headKnown ? "HTTP 502" : "no head commit")
+            .And.Contain("Squash-merge it by hand");
+
+        TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        task.MechanicalResolutionAttempts.Should().Be(2);
+    }
+
+    /// <summary>
+    /// The three park reasons that tell a person to merge before any attempt is made (no check past
+    /// the settle window, more threads than the read sees, Copilot's review never arriving) say to
+    /// squash-merge on a squash project, so the hand merge they ask for matches the project's method.
+    /// </summary>
+    [Theory]
+    [InlineData("no-checks", "squash-merge this pull request by hand")]
+    [InlineData("truncated-threads", "squash-merge it by hand")]
+    [InlineData("copilot-pending", "squash-merge without it")]
+    public async Task A_squash_project_s_park_reasons_tell_a_person_to_squash_merge(string obstruction, string advice)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedProjectWithMergeMethodAsync(store, node, repoPath, MergeMethod.Squash, cts.Token);
+
+        (_, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        PullRequestSnapshot snapshot = obstruction switch
+        {
+            "no-checks" => FakeInspector.Quiet() with { HasObservedChecks = false },
+            "truncated-threads" => FakeInspector.Quiet() with { ReviewThreadsTruncated = true },
+            _ => FakeInspector.Quiet() with { CopilotReviewState = ExternalReviewState.RequestedPending },
+        };
+        FakeInspector inspector = new() { Snapshot = snapshot };
+        await NewEngine(
+            store, node, inspector, worktrees,
+            copilotReviewSettleWindow: TimeSpan.Zero, checksRegistrationSettleWindow: TimeSpan.Zero)
+            .PollOnceAsync(cts.Token);
+
+        inspector.SquashHeadCommits.Should().BeEmpty();
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.CloseoutParked);
+        run.ParkedReason.Should().Contain(advice);
+    }
+
+    private static Task<Guid> SeedSemiLinearProjectAsync(
+        DocumentStore store, NodeContext node, string repoPath, CancellationToken cancellationToken) =>
+        SeedProjectWithMergeMethodAsync(store, node, repoPath, MergeMethod.SemiLinear, cancellationToken);
+
+    private static async Task<Guid> SeedProjectWithMergeMethodAsync(
+        DocumentStore store, NodeContext node, string repoPath, MergeMethod mergeMethod,
+        CancellationToken cancellationToken)
     {
         Guid projectId = DomainId.New();
         await using IDocumentSession projectSession = store.LightweightSession();
         ProjectAggregate project = new();
         ProjectRegistered registered = ProjectDecider.Register(
-            projectId, node.OwnerId, DomainId.New(), $"semi-linear-{projectId:N}", repoPath, null, "main", Now);
+            projectId, node.OwnerId, DomainId.New(), $"{mergeMethod.Word}-{projectId:N}", repoPath, null, "main", Now);
         project.Apply(registered);
         projectSession.Events.StartStream<ProjectAggregate>(
             projectId, registered,
@@ -866,7 +1008,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
                 skipPermissions: Optional<bool>.None,
                 contextLinks: Optional<IReadOnlyList<ContextLink>>.None,
                 Now, node.OwnerId,
-                mergeMethod: Optional<MergeMethod>.Of(MergeMethod.SemiLinear)));
+                mergeMethod: Optional<MergeMethod>.Of(mergeMethod)));
         await projectSession.SaveChangesAsync(cancellationToken);
         return projectId;
     }
