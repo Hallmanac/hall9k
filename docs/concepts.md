@@ -1500,8 +1500,18 @@ its base still merges. `semi-linear` keeps the base a straight line of branches,
 merge commit: the daemon first asks GitHub whether the head already contains the base branch's
 tip, and only then merges with a merge commit pinned to that head, its subject the pull request's
 title and number and its body the pull request's description with images reduced to links. A
-branch that is behind its base is not merged and spends no attempt; the task parks naming
-`h9k pr resolve <task> --rebase`, which dispatches the rebase. A read that fails counts as a
+branch that is behind its base is not merged; the daemon rebases it onto the base tip itself, in
+the run's retained worktree, and force-pushes it, with no agent session and no reopen. The merge
+then waits for the rebased head exactly as for any freshly pushed one: pending checks hold it, a
+failing check takes the ordinary failing-checks path, the checks-registration window measures from
+the rebase push, and the eventual merge is pinned to the new head. Under the `after-human-review`
+mode the rebased head needs its approvals again. A clean rebase spends no merge attempt, so a queue
+of pre-approved pull requests can each be rebased as the one before it lands. Only when the rebase
+cannot be completed (it does not apply cleanly or changes nothing, the worktree is missing or
+unusable, the fetch or push fails, or GitHub reports a base other than the project's own) does the
+task park, with the branch and worktree left as they were, naming `h9k pr resolve <task> --rebase`,
+which dispatches the rebase. A pull request GitHub reads as conflicting takes the conflict path
+instead, and nothing is rebased while a human drives the task. A read that fails counts as a
 failed merge attempt. The base can still move in the seconds between that read and the merge;
 GitHub's "Require branches to be up to date before merging" branch protection closes that window
 on the server, refusing the merge so the next sweep sees the branch as behind. A required human approval or
