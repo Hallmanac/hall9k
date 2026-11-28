@@ -1,0 +1,50 @@
+hall9k-task-record: 1
+task-id: 01a2224e-7029-77c6-9491-ba777b924cf0
+project: hall9k
+type: feature
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#899
+objective: A project set to the squash merge method with `h9k project set <project> --merge-method squash` has each pre-approved pull request squash-merged by GitHub into one commit on the base, pinned to the inspected head and carrying the same crafted subject and body the semi-linear method uses, while rebase and semi-linear projects merge exactly as before.
+criteria:
+  - |-
+    `h9k project set <project> --merge-method squash` records the squash method, `h9k project show <project>` displays it, and the setting reaches other nodes through the same team-scoped settings event the other two methods use (a recorded squash value reads back as squash, not as the unknown sentinel). The refusal for an unrecognised value names rebase, semi-linear, and squash as the accepted values, and records nothing.
+  - For a project on the squash method, the pre-approved merge runs `gh pr merge <number> --squash` with `--match-head-commit <inspected head>`, a subject of the pull request's title followed by " (#<number>)", and a body of the pull request's description with images reduced to links, passed by file. A test asserts these arguments as they reach the process runner. The subject and body come from the same method the semi-linear merge calls, not from a second implementation of it.
+  - For a project on the squash method, when the inspected snapshot carries no head commit, or the pull request's title and description cannot be read, no merge is sent on that sweep, and the failure is recorded and counted the same way a refused merge attempt is, exactly as for the semi-linear method. A squash merge is never sent without `--match-head-commit`.
+  - For a project on the squash method, the daemon makes no read of whether the head contains the base tip (no compare call) and never parks a pull request for being behind its base. A project on the rebase or semi-linear method makes the same GitHub calls and produces the same park reasons as before this task, and the existing tests for both methods pass unchanged.
+  - For a project on the squash method, the four park reasons in `TryAutoMergeAsync` that tell a person to merge (no check observed past the settle window, more review threads than the read can see, Copilot's review never arriving, and merge attempts spent) say to squash-merge the pull request. Park reasons outside `TryAutoMergeAsync` are out of scope.
+  - A test using real git sets up a stacked child whose parent has at least two commits, lands the parent on the base as one squashed commit, and runs the stacked parent observation against the child. It shows that the observation's replay boundary is the parent's own head and its onto commit is the base tip holding the squashed commit, and that running `git rebase --onto <onto> <boundary>` on the child's branch completes without a conflict and leaves exactly the child's own commits on top of the squashed commit, with none of the parent's commits re-applied.
+  - The `--merge-method` option's `[Description]` names squash as the third accepted value, and `docs/cli.md`, the pre-approved merge passage in `docs/concepts.md`, the stacked replay passage in `docs/concepts.md`, `docs/operations.md`, and the pre-approved merge passage in `docs/scope.md` each describe squash as a method that collapses each pull request into one commit on the base. The stacked replay passage says the replay drops the parent's commits whether the parent landed as rebased copies, as a merge commit, or as one squashed commit.
+dependencies: [01a22246-4f56-74a3-89d5-7cc6a6ff2e75]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/7b924cf0-a-project-set-to-the-squash-me
+published: 2026-11-28 13:33:15Z
+context: |-
+  ## Why
+
+  The owner (2026-11-28) wants squash offered beside rebase and semi-linear: "It's their repos". Some teams insist on squash merging, and hall9k should not prevent it. This reverses the discovery report's park of squash (design answer 8 in `ideas/45e28193-a-project-chooses-how-the-daemon-merges-its-pull-requests-re/workspace/discovery-adaebd58.md`, relative to the project home). Rebase stays the default.
+
+  ## What the blocking task leaves you
+
+  Task a6ff2e75 merges to main before this starts (this task is blocked on it, not stacked). It adds the closed-set merge method value object in the `CiPolicy` idiom, the `--merge-method` option, the team-scoped settings event field, the `project show` row, the per-method mapping in `GitHubPullRequestInspector.MergeAsync`, the crafted merge commit subject and body, the semi-linear rule for a missing head or an unreadable title and description, and per-method park wording in `CloseoutEngine.TryAutoMergeAsync`. It refuses `squash` explicitly. None of that code exists at commit 156b601, so read the merged change first for the real names. This task adds one value to it and reuses its message code and its failure handling rather than writing a second copy of either.
+
+  ## Squash specifics
+
+  - GitHub squash-merges onto the base's current tip, so, exactly as for rebase, no behind-base read is needed. The squash path still reads the title and description, as the semi-linear path does, because the message needs them.
+  - `gh pr merge --squash` accepts `--subject` and `--body-file`, the same flags the semi-linear merge passes.
+  - At 156b601, `GitHubPullRequestInspector.MergeAsync` adds `--match-head-commit` only when the head is known (`src/Hall9k.Daemon/Closeout/GitHubPullRequestInspector.cs:293-298`). Criterion 3 means the squash arm must not inherit that silent drop; it follows the semi-linear rule instead.
+  - The four park reasons criterion 5 covers are at `src/Hall9k.Daemon/Closeout/CloseoutEngine.cs:1761`, `1785`, `1804`, and `1857` at 156b601 (the Copilot one says "merge without it" rather than "by hand"). The similar Copilot sentence at line 2418 is outside `TryAutoMergeAsync` and stays as it is.
+  - The stacked child's replay needs no new code; the test proves it. When the child still holds the parent's head, the replay boundary is that head, so `git rebase --onto <base tip> <parent head>` drops every parent commit however the parent landed. The squash shape differs from a rebase merge only in that the base holds one combined commit instead of one copy per parent commit. See the `BoundaryCommit` doc at `src/Hall9k.Daemon/Closeout/StackedParentWatch.cs:110-130` and the rewritten-parent reasoning at lines 871-890. The existing fixture `MergeTheParentAsync` (`tests/Hall9k.Tests/Integration/StackedChildTests.cs:1314`) cherry-picks a single parent commit, which cannot tell a squash from a rebase merge, so the new test needs a parent with two or more commits. Existing tests already assert the recorded boundary and onto commit on the child (`StackedChildTests.cs:135-138`); criterion 6 asserts the same fields, so a later change to boundary selection fails it.
+  - Comments that explain the replay by saying the project rebase-merges (`CloseoutEngine.cs:4059`, `StackedParentWatch.cs:535-537` in the `ResolveActualMergedIntoAsync` doc, and `StackedParentWatch.cs:874-877`) should say the parent's work lands on the base under new SHAs for a rebase or squash merge, if a6ff2e75 has not already reworded them. The stacked replay passage criterion 7 covers is at `docs/concepts.md:654` at 156b601.
+  - Branch cleanup needs no change: `MergedBranchCleanup` deletes the local branch with `git branch -D` (`src/Hall9k.Connectors/Worktrees/MergedBranchCleanup.cs:117`), which does not require the branch to be merged.
+
+  ## Out of scope
+
+  - A plain merge commit without the rebase (still parked).
+  - Validating the repository's allowed merge methods at `project set` (still parked). A repository that refuses squash fails through the existing merge-failure path.
+  - The daemon rebasing a behind branch (task a581aa9d, semi-linear only).
+
+  ## Note for the orchestrator
+
+  The amending decision on pre-approved merges should name all three methods once this ships.
