@@ -31,6 +31,7 @@ public static class ReLandDraftTask
         string patchFile,
         string commitListFile,
         IReadOnlyList<string> commitSummaries,
+        bool comparedByPatchContent,
         DateTimeOffset addedAt,
         Guid ownerId) =>
         TaskDecider.Add(
@@ -43,7 +44,9 @@ public static class ReLandDraftTask
                 "from the saved patch.",
             ],
             TaskType.Chore,
-            AgentContext(originatingTask, runId, branch, pullRequestUrl, patchFile, commitListFile, commitSummaries),
+            AgentContext(
+                originatingTask, runId, branch, pullRequestUrl, patchFile, commitListFile, commitSummaries,
+                comparedByPatchContent),
             constraints: null,
             externalReference: null,
             addedAt,
@@ -64,7 +67,8 @@ public static class ReLandDraftTask
 
     private static string AgentContext(
         TaskAggregate originatingTask, Guid runId, string branch, string pullRequestUrl,
-        string patchFile, string commitListFile, IReadOnlyList<string> commitSummaries)
+        string patchFile, string commitListFile, IReadOnlyList<string> commitSummaries,
+        bool comparedByPatchContent)
     {
         StringBuilder context = new();
         context.AppendLine("## Routed by the platform: a follow-up's pull request merged mid-review");
@@ -105,14 +109,17 @@ public static class ReLandDraftTask
         context.AppendLine(
             "each commit's own intent against the base branch's current state and land it with judgment, never");
         context.AppendLine("as a mechanical replay.");
-        context.AppendLine();
-        context.AppendLine(
-            "This list was built by comparing the branch's own commits against the base branch by patch " +
-            "content, which tells a rebase-merged commit apart from a genuinely stranded one. It cannot tell");
-        context.AppendLine(
-            "a squash-merge apart from a full stranding: if every commit this branch ever made appears above, " +
-            "check the base branch's own history for a single combined commit before assuming none of this");
-        context.AppendLine("landed.");
+        if (comparedByPatchContent)
+        {
+            context.AppendLine();
+            context.AppendLine(
+                "The head GitHub merged could not be used to split this branch, so this list was built by " +
+                "comparing its commits against the base branch by patch content instead. That tells a rebased");
+            context.AppendLine(
+                "commit apart from a genuinely stranded one but cannot recognise a squash merge: if every commit " +
+                "this branch ever made appears above, check the base branch's own history for a single combined");
+            context.AppendLine("commit before assuming none of this landed.");
+        }
 
         return context.ToString();
     }
