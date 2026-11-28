@@ -101,9 +101,10 @@ decides how much start-up step 4's drain hands the window, and the row itself na
 that changes it), and `h9k project list` for the
 other projects registered on this same node — they share this node's concurrency ceiling and
 spend budget, which is why the project recipe's node-seam section names them rather than treating
-the node as this project's alone. There is no single "merge style" setting to read; observe it
+the node as this project's alone. The project's merge method (`h9k project show`, rebase or
+semi-linear) says how the daemon lands a pre-approved pull request, but not who merges; observe that
 instead from a few recent Done tasks (`h9k task list --project <name> --state done`, then
-`h9k task show <id>`): does this project typically publish pre-approved (the daemon rebase-merges
+`h9k task show <id>`): does this project typically publish pre-approved (the daemon merges
 on its own once gates and review are satisfied) or does the owner merge each pull request by hand.
 State what you actually saw, not a rule you inferred from it — a pattern in five tasks is not a
 standing policy, and this skill does not mint one (see *Never invent a standing rule* below).

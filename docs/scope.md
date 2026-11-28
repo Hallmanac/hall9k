@@ -1095,8 +1095,16 @@ no pending or failing check, no unresolved thread, no errored review, and no cou
 re-request just issued this same sweep — the daemon reads GitHub's own review decision
 (branch-protection-aware), outstanding requested reviewers (a requested team recorded distinctly
 from a person, since GitHub exposes no login for one), and Copilot's own bounded settle window,
-and rebase-merges the moment every one of them reads satisfied: `gh pr merge --rebase`, called
-deterministically with the exact head commit the sweep observed, no agent session involved. A
+and merges the moment every one of them reads satisfied, called deterministically with the exact
+head commit the sweep observed, no agent session involved. A project on the default `rebase`
+merge method gets `gh pr merge --rebase`. One set to `semi-linear` (`h9k project set <project>
+--merge-method semi-linear`, a team setting) gets `gh pr merge --merge`, a merge commit whose
+subject is the pull request's title and number and whose body is its description with images
+reduced to links, and only once GitHub's compare of the base against that head shows the head
+already contains the base tip. A branch behind its base parks naming `h9k pr resolve <task>
+--rebase` without spending an attempt. GitHub completes either merge; the daemon never pushes to
+the base branch. GitHub's "Require branches to be up to date before merging" protection is the
+server-side guarantee for the moment between the daemon's read and the merge. A
 required human approval or an outstanding reviewer is a visible, self-resuming wait on `h9k
 status`, never a park — the owner can nudge a reviewer on their own initiative, but the platform
 itself never does. A mechanical merge failure retries on the same bounded budget an ordinary
