@@ -86,7 +86,7 @@ public sealed class MergeMethodCommandTests : IClassFixture<PostgresFixture>, IA
     }
 
     [Fact]
-    public async Task The_merge_method_is_rebase_by_default_records_either_method_and_refuses_any_other()
+    public async Task The_merge_method_is_rebase_by_default_records_each_method_and_refuses_any_other()
     {
         using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
         (await ProjectAsync(cts.Token)).MergeMethod.Should().Be(MergeMethod.Rebase);
@@ -96,13 +96,17 @@ public sealed class MergeMethodCommandTests : IClassFixture<PostgresFixture>, IA
         (await ProjectAsync(cts.Token)).MergeMethod.Should().Be(MergeMethod.SemiLinear);
         (await RunCliAsync(cts.Token, "project", "show", _projectName)).Should().BeNull();
 
+        (await RunCliAsync(cts.Token, "project", "set", _projectName, "--merge-method", "squash")).Should().BeNull();
+        (await ProjectAsync(cts.Token)).MergeMethod.Should().Be(MergeMethod.Squash);
+        (await RunCliAsync(cts.Token, "project", "show", _projectName)).Should().BeNull();
+
         (await RunCliAsync(cts.Token, "project", "set", _projectName, "--merge-method", "rebase")).Should().BeNull();
         (await ProjectAsync(cts.Token)).MergeMethod.Should().Be(MergeMethod.Rebase);
 
         int before = await StreamLengthAsync(cts.Token);
-        Exception? refused = await RunCliAsync(cts.Token, "project", "set", _projectName, "--merge-method", "squash");
+        Exception? refused = await RunCliAsync(cts.Token, "project", "set", _projectName, "--merge-method", "fast-forward");
         refused.Should().BeOfType<DomainValidationException>()
-            .Which.Message.Should().Contain("rebase").And.Contain("semi-linear");
+            .Which.Message.Should().Contain("rebase").And.Contain("semi-linear").And.Contain("squash");
         (await StreamLengthAsync(cts.Token)).Should().Be(before, "a refused merge method records nothing");
         (await ProjectAsync(cts.Token)).MergeMethod.Should().Be(MergeMethod.Rebase);
     }

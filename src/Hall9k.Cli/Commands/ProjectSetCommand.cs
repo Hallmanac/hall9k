@@ -645,7 +645,7 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             + "park.")]
         public string? Ci { get; init; }
 
-        [CommandOption("--merge-method <rebase|semi-linear>")]
+        [CommandOption("--merge-method <rebase|semi-linear|squash>")]
         [Description(
             "How the daemon's pre-approved merge lands this project's pull requests on the base branch, "
             + "a team setting every node reads alike. Default 'rebase': GitHub rebase-merges the pull "
@@ -655,9 +655,13 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             + "and only once the inspected head already contains the base branch's tip. Its subject is "
             + "the pull request's title and number, and its body is the pull request's description with "
             + "images reduced to links. A branch that is behind its base is not merged: the task parks "
-            + "naming h9k pr resolve <task> --rebase. GitHub completes every merge itself; the daemon "
-            + "never pushes to the base branch. Turn on GitHub's \"Require branches to be up to date "
-            + "before merging\" protection to close the moment between the daemon's read and the merge")]
+            + "naming h9k pr resolve <task> --rebase. 'squash' collapses each pull request into one "
+            + "commit on the base (gh pr merge --squash), written onto the base's current tip, so a "
+            + "branch behind its base still merges; the commit carries the same subject and body a "
+            + "semi-linear merge commit does. GitHub completes every merge itself; the daemon "
+            + "never pushes to the base branch. On semi-linear, turn on GitHub's \"Require branches to be "
+            + "up to date before merging\" protection to close the moment between the daemon's read and "
+            + "the merge")]
         public string? MergeMethod { get; init; }
 
         [CommandOption("--discover-run-skill")]

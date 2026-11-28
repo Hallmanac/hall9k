@@ -339,10 +339,12 @@ public static class ProjectDecider
         if (mergeMethod.HasValue
             && mergeMethod.Value is { } chosenMergeMethod
             && chosenMergeMethod != MergeMethod.Rebase
-            && chosenMergeMethod != MergeMethod.SemiLinear)
+            && chosenMergeMethod != MergeMethod.SemiLinear
+            && chosenMergeMethod != MergeMethod.Squash)
         {
             throw new DomainValidationException(
-                $"The merge method must be {MergeMethod.Rebase.Word} or {MergeMethod.SemiLinear.Word} (how the "
+                $"The merge method must be {MergeMethod.Rebase.Word}, {MergeMethod.SemiLinear.Word}, or "
+                + $"{MergeMethod.Squash.Word} (how the "
                 + "daemon's pre-approved merge lands this project's pull requests).");
         }
 

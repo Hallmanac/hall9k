@@ -26,18 +26,19 @@ public sealed class MergeMethodTests
     [Theory]
     [InlineData("rebase", "Rebase")]
     [InlineData(" Semi-Linear ", "SemiLinear")]
-    public void Parse_accepts_the_two_methods(string input, string expected) =>
+    [InlineData("SQUASH", "Squash")]
+    public void Parse_accepts_the_three_methods(string input, string expected) =>
         MergeMethod.Parse(input).Value.Should().Be(expected);
 
     [Theory]
-    [InlineData("squash")]
     [InlineData("merge")]
+    [InlineData("fast-forward")]
     [InlineData("")]
     public void Parse_refuses_anything_else_naming_the_accepted_values(string input)
     {
         Action act = () => MergeMethod.Parse(input);
 
-        act.Should().Throw<DomainValidationException>().WithMessage("*rebase or semi-linear*");
+        act.Should().Throw<DomainValidationException>().WithMessage("*rebase, semi-linear, or squash*");
     }
 
     [Fact]
@@ -46,9 +47,9 @@ public sealed class MergeMethodTests
         ProjectAggregate project = Registered();
 
         Action act = () => ProjectDecider.ChangeSettings(
-            project, default, default, default, Now, Owner, mergeMethod: Optional<MergeMethod>.Of("Squash"));
+            project, default, default, default, Now, Owner, mergeMethod: Optional<MergeMethod>.Of("Merge"));
 
-        act.Should().Throw<DomainValidationException>().WithMessage("*rebase or semi-linear*");
+        act.Should().Throw<DomainValidationException>().WithMessage("*rebase, semi-linear, or squash*");
     }
 
     [Fact]
@@ -71,7 +72,7 @@ public sealed class MergeMethodTests
 
     [Fact]
     public void An_unrecognized_recorded_value_reads_as_rebase() =>
-        MergeMethod.Resolve("Squash").Should().Be(MergeMethod.Rebase);
+        MergeMethod.Resolve("Merge").Should().Be(MergeMethod.Rebase);
 
     [Fact]
     public void The_setting_is_a_team_field_that_the_aggregate_and_the_projection_read_alike()
@@ -93,6 +94,28 @@ public sealed class MergeMethodTests
     }
 
     [Fact]
+    public void A_recorded_squash_reaches_every_node_and_reads_back_as_squash_not_the_unknown_sentinel()
+    {
+        ProjectAggregate project = Registered();
+        ProjectSettingsChanged changed = ProjectDecider.ChangeSettings(
+            project, default, default, default, Now, Owner, mergeMethod: Optional<MergeMethod>.Of(MergeMethod.Squash));
+
+        ProjectTeamSettingsChanged? team = ProjectTeamSettingsChanged.From(changed);
+
+        team.Should().NotBeNull("the setting travels to every teammate's node");
+        string json = JsonSerializer.Serialize(team!.MergeMethod.Value);
+        json.Should().Be("\"Squash\"");
+        MergeMethod.Resolve(JsonSerializer.Deserialize<MergeMethod>(json)).Should().Be(MergeMethod.Squash);
+
+        ProjectDetails details = new();
+        new ProjectDetailsProjection().Apply(new FakeEvent<ProjectTeamSettingsChanged>(team), details);
+        details.MergeMethod.Should().Be(MergeMethod.Squash);
+        details.MergeMethod.Should().NotBe(MergeMethod.Unknown);
+        project.Apply(changed);
+        project.MergeMethod.Should().Be(MergeMethod.Squash);
+    }
+
+    [Fact]
     public void The_value_serializes_as_its_bare_string_and_round_trips()
     {
         string json = JsonSerializer.Serialize(MergeMethod.SemiLinear);
@@ -110,6 +133,10 @@ public sealed class MergeMethodTests
         project.MergeMethod = MergeMethod.SemiLinear;
         ProjectShowCommand.MergeMethodRow(project, recorded: true).Should().StartWith("semi-linear")
             .And.Contain("--rebase");
+
+        project.MergeMethod = MergeMethod.Squash;
+        ProjectShowCommand.MergeMethodRow(project, recorded: true).Should().StartWith("squash")
+            .And.Contain("one commit");
     }
 
     private static ProjectAggregate Registered()
