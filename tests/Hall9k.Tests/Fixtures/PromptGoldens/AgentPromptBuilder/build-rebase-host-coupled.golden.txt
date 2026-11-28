@@ -3,9 +3,11 @@
 Pull request: https://github.com/acme/web/pull/7
 
 The original task below already shipped in the pull request above, but its branch
-now conflicts with `main` — other work merged into the base since
-this branch was cut. Your job is to bring it current, preserving the branch's own
-authored history — not to redo the original work.
+needs to be rebased onto `main`: other work merged into the base since
+this branch was cut, and the branch either conflicts with it or, on a project that
+merges with the semi-linear method, is behind it, which blocks the merge until the
+branch contains the base's tip. Your job is to bring it current, preserving the
+branch's own authored history — not to redo the original work.
 
 Why this follow-up was dispatched: The pull request's branch now conflicts with main.
 

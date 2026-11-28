@@ -32,7 +32,7 @@ public sealed class PullRequestResolveCommand : Hall9kAsyncCommand<PullRequestRe
         public string Task { get; init; } = string.Empty;
 
         [CommandOption("--reason <REASON>")]
-        [Description("Why the follow-up is needed (defaults to a message matching the prompt: review comments, failing checks with --checks, or a base-branch conflict with --rebase)")]
+        [Description("Why the follow-up is needed (defaults to a message matching the prompt: review comments, failing checks with --checks, or a base branch the PR conflicts with or, under the semi-linear merge method, is behind with --rebase)")]
         public string? Reason { get; init; }
 
         [CommandOption("--checks")]
@@ -41,9 +41,11 @@ public sealed class PullRequestResolveCommand : Hall9kAsyncCommand<PullRequestRe
 
         [CommandOption("--rebase")]
         [Description(
-            "Dispatch the rebase-onto-main prompt (the PR's branch conflicts with its base) instead of the "
-            + "resolve-review-comments prompt — for when you see the conflict before the closeout monitor's "
-            + "next inspection does (backlog 44)")]
+            "Dispatch the rebase-onto-main prompt instead of the resolve-review-comments prompt: the PR's "
+            + "branch conflicts with its base, or, on a project whose merge method is semi-linear, is behind "
+            + "it, which parks the pre-approved merge until the branch contains the base branch's tip. Use it "
+            + "when you see the conflict before the closeout monitor's next inspection does (backlog 44), or "
+            + "when a semi-linear project's task parks as behind its base")]
         public bool Rebase { get; init; }
 
         public override ValidationResult Validate() =>
@@ -131,7 +133,8 @@ public sealed class PullRequestResolveCommand : Hall9kAsyncCommand<PullRequestRe
         string reason = reasonOverride ?? (checks, rebase) switch
         {
             (true, false) => "CI checks failing on the pull request.",
-            (false, true) => "The pull request's branch conflicts with its base branch.",
+            (false, true) => "The pull request's branch needs rebasing onto its base branch: it conflicts with "
+                + "the base, or is behind it on a project that merges with the semi-linear method.",
             _ => "Unresolved review comments on the pull request.",
         };
         FollowUpKind kind = (checks, rebase) switch
