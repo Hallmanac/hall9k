@@ -322,19 +322,40 @@ public sealed class GitHubPullRequestInspector(ProcessRunner? runner = null) : I
     }
 
     /// <summary>
-    /// Reads the pull request's title and description (<c>gh pr view --json title,body</c>), then
-    /// merges with a merge commit pinned to <paramref name="expectedHeadCommit"/>. The description
-    /// goes through a temporary file (<c>--body-file</c>), never the command line, so a long one
-    /// cannot hit the Windows command-line length limit. A failed read throws before any merge is sent.
+    /// The semi-linear method's merge: a merge commit (<c>--merge</c>) carrying the crafted message,
+    /// through <see cref="MergeWithCraftedMessageAsync"/>.
     /// </summary>
-    public async Task MergeWithMergeCommitAsync(
+    public Task MergeWithMergeCommitAsync(
         string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+        CancellationToken cancellationToken) =>
+        MergeWithCraftedMessageAsync(
+            repositoryPath, pullRequestNumber, expectedHeadCommit, "--merge", cancellationToken);
+
+    /// <summary>
+    /// The squash method's merge: one squashed commit (<c>--squash</c>) carrying the same crafted
+    /// message, through <see cref="MergeWithCraftedMessageAsync"/>.
+    /// </summary>
+    public Task SquashMergeAsync(
+        string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+        CancellationToken cancellationToken) =>
+        MergeWithCraftedMessageAsync(
+            repositoryPath, pullRequestNumber, expectedHeadCommit, "--squash", cancellationToken);
+
+    /// <summary>
+    /// Reads the pull request's title and description (<c>gh pr view --json title,body</c>), then
+    /// merges with <paramref name="methodFlag"/> pinned to <paramref name="expectedHeadCommit"/>,
+    /// with <see cref="MergeCommitMessage"/>'s subject and body. The description goes through a
+    /// temporary file (<c>--body-file</c>), never the command line, so a long one cannot hit the
+    /// Windows command-line length limit. A blank head or a failed read throws before any merge is sent.
+    /// </summary>
+    private async Task MergeWithCraftedMessageAsync(
+        string repositoryPath, int pullRequestNumber, string expectedHeadCommit, string methodFlag,
         CancellationToken cancellationToken)
     {
         if (expectedHeadCommit.IsBlank())
         {
             throw new InvalidOperationException(
-                "A merge commit is never sent without the inspected head to pin it to (--match-head-commit).");
+                "A crafted-message merge is never sent without the inspected head to pin it to (--match-head-commit).");
         }
 
         string json = await RunGhAsync(
@@ -347,7 +368,7 @@ public sealed class GitHubPullRequestInspector(ProcessRunner? runner = null) : I
             await File.WriteAllTextAsync(bodyFile, MergeCommitMessage.Body(description), cancellationToken);
             await RunGhAsync(
                 repositoryPath,
-                ["pr", "merge", pullRequestNumber.ToString(), "--merge",
+                ["pr", "merge", pullRequestNumber.ToString(), methodFlag,
                     "--match-head-commit", expectedHeadCommit,
                     "--subject", MergeCommitMessage.Subject(title, pullRequestNumber),
                     "--body-file", bodyFile],

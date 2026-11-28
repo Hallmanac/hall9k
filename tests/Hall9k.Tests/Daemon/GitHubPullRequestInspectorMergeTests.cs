@@ -7,8 +7,9 @@ namespace Hall9k.Tests.Daemon;
 
 /// <summary>
 /// The arguments the pre-approved merge hands gh, asserted at the process-runner seam: a rebase
-/// project's merge is exactly the call it always was, and a semi-linear project's merge commit is
-/// pinned to the inspected head with a crafted subject and a body that never rides the command line.
+/// project's merge is exactly the call it always was, and a semi-linear project's merge commit and a
+/// squash project's squashed commit are pinned to the inspected head with a crafted subject and a
+/// body that never rides the command line.
 /// </summary>
 public sealed class GitHubPullRequestInspectorMergeTests
 {
@@ -115,6 +116,54 @@ public sealed class GitHubPullRequestInspectorMergeTests
 
         Func<Task> merge = () =>
             inspector.MergeWithMergeCommitAsync("/repo", PullRequestUrl, 42, "", CancellationToken.None);
+
+        await merge.Should().ThrowAsync<InvalidOperationException>().WithMessage("*--match-head-commit*");
+        gh.Calls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_squash_merge_is_pinned_to_the_head_with_the_semi_linear_subject_and_body()
+    {
+        RecordingGh gh = new()
+        {
+            ViewJson = """{"title":"Add widgets","body":"Why it matters.\n\n![diagram](https://img.example/a.png)"}""",
+        };
+        GitHubPullRequestInspector inspector = new(gh.RunAsync);
+
+        await inspector.SquashMergeAsync("/repo", PullRequestUrl, 42, "cafe123", CancellationToken.None);
+
+        gh.Calls.Should().HaveCount(2, "a squash merge makes no compare call, only the title read and the merge");
+        gh.Calls[0].Should().Equal("pr", "view", "42", "--json", "title,body");
+        IReadOnlyList<string> merge = gh.Calls[1];
+        merge.Take(8).Should().Equal(
+            "pr", "merge", "42", "--squash", "--match-head-commit", "cafe123", "--subject", "Add widgets (#42)");
+        merge[8].Should().Be("--body-file");
+        merge.Should().HaveCount(10, "the description travels in a file, never as an argument");
+        gh.BodyFileContents.Should().Be("Why it matters.\n\n[diagram](https://img.example/a.png)");
+        File.Exists(merge[9]).Should().BeFalse("the temporary body file is removed once the merge returns");
+    }
+
+    [Fact]
+    public async Task A_squash_merge_whose_title_read_fails_sends_no_merge()
+    {
+        RecordingGh gh = new() { ViewFailure = new ProcessResult(1, string.Empty, "HTTP 502") };
+        GitHubPullRequestInspector inspector = new(gh.RunAsync);
+
+        Func<Task> merge = () =>
+            inspector.SquashMergeAsync("/repo", PullRequestUrl, 42, "cafe123", CancellationToken.None);
+
+        await merge.Should().ThrowAsync<InvalidOperationException>().WithMessage("*HTTP 502*");
+        gh.Calls.Should().ContainSingle("nothing is merged once the title and description cannot be read");
+    }
+
+    [Fact]
+    public async Task A_squash_merge_is_never_sent_without_a_head_to_match()
+    {
+        RecordingGh gh = new();
+        GitHubPullRequestInspector inspector = new(gh.RunAsync);
+
+        Func<Task> merge = () =>
+            inspector.SquashMergeAsync("/repo", PullRequestUrl, 42, "", CancellationToken.None);
 
         await merge.Should().ThrowAsync<InvalidOperationException>().WithMessage("*--match-head-commit*");
         gh.Calls.Should().BeEmpty();

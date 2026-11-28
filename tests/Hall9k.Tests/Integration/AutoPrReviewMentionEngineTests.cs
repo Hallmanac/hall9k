@@ -367,6 +367,11 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
             CancellationToken cancellationToken) =>
             throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
 
+        public Task SquashMergeAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the squash merge method is not exercised by these tests");
+
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken) => throw new InvalidOperationException("Not reached by these tests.");

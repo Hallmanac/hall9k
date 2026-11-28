@@ -627,7 +627,8 @@ public interface IPullRequestInspector
     /// <summary>
     /// Rebase-merges a pre-approved task's pull request (task: a task can be published
     /// pre-approved, never an agent), for a project whose merge method is rebase, the default;
-    /// <see cref="MergeWithMergeCommitAsync"/> is the semi-linear method's merge. Throws on any
+    /// <see cref="MergeWithMergeCommitAsync"/> is the semi-linear method's merge and
+    /// <see cref="SquashMergeAsync"/> the squash method's. Throws on any
     /// failure, mechanical or otherwise, the same convention <see cref="RerequestReviewAsync"/>'s
     /// own implementation already uses for a refused call — the caller treats a thrown exception as
     /// one unit spent against the pre-approved task's own mechanical-resolution budget, never as a
@@ -658,6 +659,17 @@ public interface IPullRequestInspector
     /// title and description included, the same convention as <see cref="MergeAsync"/>.
     /// </summary>
     Task MergeWithMergeCommitAsync(
+        string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Squash-merges a pre-approved task's pull request into one commit on the base, for a project
+    /// on the squash merge method, pinned to <paramref name="expectedHeadCommit"/> and carrying the
+    /// same subject and body <see cref="MergeWithMergeCommitAsync"/> writes. No behind-base read
+    /// precedes it: the provider writes the squashed commit onto the base's current tip. Throws on
+    /// any failure, reading the title and description included, the same convention as <see cref="MergeAsync"/>.
+    /// </summary>
+    Task SquashMergeAsync(
         string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
         CancellationToken cancellationToken);
 

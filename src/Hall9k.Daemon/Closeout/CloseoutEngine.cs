@@ -1760,9 +1760,12 @@ public sealed class CloseoutEngine(
                     + $"project genuinely runs no CI, run h9k project set {project.Name} --ci none so "
                     + "future tasks merge past it; otherwise find out why CI never registered a run for "
                     + "this head. Either way, "
-                    + (project.MergeMethod.IsSemiLinear
-                        ? SemiLinearHandMerge(project)
-                        : "merge this pull request by hand")
+                    + (project.MergeMethod switch
+                    {
+                        { IsSemiLinear: true } => SemiLinearHandMerge(project),
+                        { IsSquash: true } => "squash-merge this pull request by hand",
+                        _ => "merge this pull request by hand",
+                    })
                     + ", or grant another attempt with h9k pr resolve.",
                     now, cancellationToken);
                 return InspectionOutcome.Inspected;
@@ -1787,9 +1790,12 @@ public sealed class CloseoutEngine(
                 + "read can see (GitHub's own 100-thread page cap) — the platform cannot tell whether "
                 + "every thread is actually resolved, and that will not change on its own. Review the "
                 + "threads directly on GitHub and "
-                + (project.MergeMethod.IsSemiLinear
-                    ? SemiLinearHandMerge(project)
-                    : "merge it by hand")
+                + (project.MergeMethod switch
+                {
+                    { IsSemiLinear: true } => SemiLinearHandMerge(project),
+                    { IsSquash: true } => "squash-merge it by hand",
+                    _ => "merge it by hand",
+                })
                 + ", or turn off pre-approval with "
                 + "h9k task set-pre-approved off so ordinary human-supervised closeout takes over.",
                 now, cancellationToken);
@@ -1810,9 +1816,13 @@ public sealed class CloseoutEngine(
                 $"Pre-approved, but Copilot's requested review never arrived within the "
                 + $"{_options.CopilotReviewSettleWindow.TotalHours:0.#}-hour settle window (requested "
                 + $"{pendingSince:u}). Re-request the review by hand, "
-                + (project.MergeMethod.IsSemiLinear
-                    ? $"merge without it by rebasing this pull request onto {project.BaseBranch} and merging it with a merge commit"
-                    : "merge without it")
+                + (project.MergeMethod switch
+                {
+                    { IsSemiLinear: true } =>
+                        $"merge without it by rebasing this pull request onto {project.BaseBranch} and merging it with a merge commit",
+                    { IsSquash: true } => "squash-merge without it",
+                    _ => "merge without it",
+                })
                 + ", or grant another attempt with h9k pr resolve.";
             await ParkAsync(session, run, parkReason, now, cancellationToken);
             return InspectionOutcome.Inspected;
@@ -1865,9 +1875,12 @@ public sealed class CloseoutEngine(
             string parkReason =
                 $"Pre-approved merge attempts spent ({task.MechanicalResolutionAttempts}/"
                 + $"{_options.MaxMechanicalResolutionAttempts}): {DescribeAutoMergeFailure(run)}. "
-                + (project.MergeMethod.IsSemiLinear
-                    ? SemiLinearHandMerge(project, sentenceStart: true)
-                    : "Merge it by hand")
+                + (project.MergeMethod switch
+                {
+                    { IsSemiLinear: true } => SemiLinearHandMerge(project, sentenceStart: true),
+                    { IsSquash: true } => "Squash-merge it by hand",
+                    _ => "Merge it by hand",
+                })
                 + ", or grant another attempt with h9k pr resolve.";
             await ParkAsync(session, run, parkReason, now, cancellationToken);
             return InspectionOutcome.Inspected;
@@ -1900,6 +1913,15 @@ public sealed class CloseoutEngine(
                 {
                     behindBase = baseBranch;
                 }
+            }
+            else if (project.MergeMethod.IsSquash)
+            {
+                // Squash: GitHub writes one commit onto the base's current tip, so no behind-base
+                // read is made, but the message needs the title and description, and the merge is
+                // never sent unpinned, exactly as for semi-linear.
+                await inspector.SquashMergeAsync(
+                    project.RepositoryPath, task.PullRequestUrl!, run.PullRequestNumber!.Value,
+                    PinnedHeadCommit(snapshot, "a squash merge"), cancellationToken);
             }
             else
             {
@@ -1948,6 +1970,16 @@ public sealed class CloseoutEngine(
             "Task {TaskId}: pre-approved pull request {Url} merged automatically", task.Id, task.PullRequestUrl);
         return InspectionOutcome.MergeObserved;
     }
+
+    /// <summary>
+    /// The inspected head a crafted-message merge is pinned to; a snapshot without one throws, which
+    /// the caller counts as a failed attempt rather than sending the merge unpinned.
+    /// </summary>
+    private static string PinnedHeadCommit(PullRequestSnapshot snapshot, string merge) =>
+        snapshot.HeadCommit.IsNotBlank()
+            ? snapshot.HeadCommit
+            : throw new InvalidOperationException(
+                $"the inspected pull request carried no head commit, so {merge} cannot be pinned to it");
 
     /// <summary>What a semi-linear project's park reason tells a person to do instead of a plain hand merge.</summary>
     private static string SemiLinearHandMerge(ProjectDetails project, bool sentenceStart = false) =>
@@ -4117,7 +4149,7 @@ public sealed class CloseoutEngine(
     /// <para>
     /// Two triggers, one action. The parent's pull request merged: the child's own pull request is
     /// retargeted onto the project's base branch, and a replay drops the parent's now-duplicated
-    /// commits (the project rebase-merges, so the parent's work is on the base under new SHAs). Or
+    /// commits (a rebase or squash merge lands the parent's work on the base under new SHAs). Or
     /// the parent's branch was force-pushed: the base stays where it is and only the replay is
     /// owed, onto the parent's new head. Both are the same mechanical operation with a different
     /// <c>--onto</c>, which is why they share one follow-up kind and one budget. A merged parent

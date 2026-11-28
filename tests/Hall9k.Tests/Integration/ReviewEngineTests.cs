@@ -10606,6 +10606,11 @@ public sealed class ReviewEngineTests(PostgresFixture postgres, SeededGitOriginF
             CancellationToken cancellationToken) =>
             throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
 
+        public Task SquashMergeAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the squash merge method is not exercised by these tests");
+
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken) =>
@@ -10875,6 +10880,11 @@ public sealed class ReviewEngineTests(PostgresFixture postgres, SeededGitOriginF
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
             CancellationToken cancellationToken) =>
             throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task SquashMergeAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the squash merge method is not exercised by these tests");
 
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
