@@ -1492,6 +1492,7 @@ h9k project set myproject --backlog-routing "triage,backend"   # routing guidanc
 h9k project set myproject --primary-tracker github          # which reference wins when a task adopts both a GitHub issue and a Jira card; 'none' clears it
 h9k project set myproject --claim-gate tracker-assignee     # a linked card's own assignee is what hands out work; 'off' is the default
 h9k project set myproject --ci none                         # this project runs no CI; 'required' is the default
+h9k project set myproject --merge-method semi-linear        # close each pre-approved branch with a merge commit; 'rebase' is the default
 h9k project set myproject --auto-pr-review first            # off, normal (the default), first, or now: what a review request assigned to you starts
 h9k project set myproject --review-requires-membership on   # require a declared hall9k team member on a public repo, for review requests, mentions and a watched pull request's review feedback (h9k pr feedback); 'default' reads the repository's own visibility fresh every sweep
 h9k project set myproject --rerequest-review on
@@ -1659,6 +1660,18 @@ and the task parks naming `h9k project set <project> --ci none`. That setting on
 next task's own gate reads a still-empty rollup; a task already parked on this reason stays parked
 until it is merged by hand or granted another attempt with `h9k pr resolve`. Inside the window
 nothing changes either way; the gate simply waits for the next sweep to check again.
+
+A pre-approved task's merge follows the project's merge method, a team setting every node reads
+alike. The default, `h9k project set <project> --merge-method rebase`, rebase-merges. `--merge-method
+semi-linear` merges with a merge commit, and only when the pull request's head already contains the
+base branch's tip; the commit's subject is the pull request's title and number, and its body is the
+description with images reduced to links. A branch behind its base parks naming `h9k pr resolve
+<task> --rebase` and spends no attempt. GitHub completes every merge, and the daemon never pushes to
+the base branch, so branch protection that forbids direct pushes keeps working. On a semi-linear
+project, turn on GitHub's "Require branches to be up to date before merging" protection as well: the
+daemon checks the head just before it merges, but only GitHub can refuse a merge when the base moves
+in between. A repository that does not allow merge commits fails the merge through the ordinary
+merge-failure budget.
 
 `h9k project show <name>` prints every setting a project runs by, alongside how it is registered.
 Ask `h9k project set --help` for the current list and what each value means.

@@ -1559,8 +1559,10 @@ it, and the go replicates as an owner-only act.
 `h9k pr resolve <task>` dispatches a follow-up lap onto a done task's existing pull request branch and
 resets the closeout monitor's automatic retry budget. The flag says which problem the lap is for:
 `--checks` dispatches the fix-the-CI prompt when the pull request's checks are failing, and
-`--rebase` dispatches the rebase-onto-main prompt when its branch conflicts with its base, which is
-for when you see the conflict before the closeout monitor's next inspection does. With neither, the
+`--rebase` dispatches the rebase-onto-main prompt when its branch conflicts with its base, for when
+you see the conflict before the closeout monitor's next inspection does, or when it is behind its
+base on a project whose merge method is semi-linear, which parks the pre-approved merge until the
+branch contains the base branch's tip. With neither, the
 lap resolves review comments. On a task you are driving by hand (its interactive flag is on),
 closeout only reports what it finds and holds a pre-approved merge, and `h9k pr resolve` is your go:
 in any of its forms it clears the interactive flag, recorded as `h9k task revise
@@ -1937,6 +1939,7 @@ this one.
 | `h9k project set --accept-broken-gate` | Records a `--verify` gate that fails on a clean base anyway, with a loud warning, instead of refusing the whole command. |
 | `h9k project set --require-challenge on\|off` | Chooses whether `h9k task publish` refuses a draft with no usable challenge verdict, `on` for any project that recorded no value, with no clearing word because `off` is the way back from `on`. `h9k project show` prints the value and whether it is the default. |
 | `h9k project set --feedback-step on\|off` | Chooses whether the project's tasks take the feedback step: held at their release point while the daemon checks the notes their blockers left against them. Off by default, a team setting, with `off` the way back from `on`; see [the feedback step](#the-feedback-step). |
+| `h9k project set --merge-method rebase\|semi-linear` | Chooses how the daemon's pre-approved merge lands the project's pull requests, a team setting. `rebase`, the default and the reading of any project that never set it, rebase-merges. `semi-linear` merges with a merge commit (`gh pr merge --merge`) pinned to the inspected head, only once that head already contains the base branch's tip; the subject is the pull request's title and ` (#<number>)`, and the body is its description with images reduced to links. A branch behind its base parks naming `h9k pr resolve <task> --rebase` without spending an attempt. GitHub completes the merge and the daemon never pushes to the base; GitHub's "Require branches to be up to date before merging" protection guards the moment between the daemon's read and the merge. Any other value is refused. |
 | `h9k task revise --feedback-step on\|off\|default` | Overrides the project's setting for one task, either way, until it is held for the step, released to Queued, or claimed. |
 | `h9k project set --model <model>` | Sets the model this project's sessions run on unless a task says otherwise, outranking the node's per-role defaults, with `default` clearing it. |
 | `h9k project set --effort <low\|medium\|high\|xhigh>` | Sets the reasoning effort this project's sessions run at, which beats the node's per-role and node-wide values and is beaten only by a task's own, with `default` clearing it. It is stored beside the project's model in the node-scoped settings, so it stays on the node that set it and never replicates. `h9k project show` prints it when set. |

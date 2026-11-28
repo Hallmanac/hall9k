@@ -651,8 +651,10 @@ What the edge changes, and nothing else does:
 - **When the parent merges, the daemon retargets the child onto the base branch** and dispatches a
   *mechanical replay*: one `git rebase --onto`, between two exact commits — the boundary everything
   at or before which belongs to the parent, and the freshly observed commit it lands on. That
-  boundary drops the parent's now-duplicated commits (the project rebase-merges, so they land on
-  the base under new shas). It is the parent's own head where the child's branch still contains it
+  boundary drops the parent's commits from the replay. A project on the default rebase merge method
+  lands them on the base under new shas, so replaying them would duplicate them; one on the
+  semi-linear method lands them under their own shas behind a merge commit, so the boundary is the
+  parent's own head and the replay lands the child's commits on top of that merge commit. It is the parent's own head where the child's branch still contains it
   (observed directly), and the fork point the child's run recorded at its cut where it does not —
   never a `git merge-base`, because a force-pushed parent rewrites the shared history and merge-base
   then gives the wrong answer. The recorded fork point is trusted only once git confirms the branch
@@ -1484,8 +1486,19 @@ default, and it stays one, with one deliberate exception: a task published or la
 synchronous gate at its own pull request. For that task alone, once every obstruction above has
 already had its say — no conflict, no pending or failing check, no unresolved thread, no errored
 review — the daemon reads GitHub's own review decision, outstanding requested reviewers (Copilot
-handled on its own bounded settle window), and thread resolution, and rebase-merges the moment
-every one of them reads satisfied, with no agent session in the loop. A required human approval or
+handled on its own bounded settle window), and thread resolution, and merges the moment every one
+of them reads satisfied, with no agent session in the loop. GitHub completes the merge and the
+daemon never pushes to the base branch. How it merges is the project's merge method, a team
+setting (`h9k project set <project> --merge-method rebase|semi-linear`). The default, `rebase`,
+rebase-merges. `semi-linear` keeps the base a straight line of branches, each closed by its own
+merge commit: the daemon first asks GitHub whether the head already contains the base branch's
+tip, and only then merges with a merge commit pinned to that head, its subject the pull request's
+title and number and its body the pull request's description with images reduced to links. A
+branch that is behind its base is not merged and spends no attempt; the task parks naming
+`h9k pr resolve <task> --rebase`, which dispatches the rebase. A read that fails counts as a
+failed merge attempt. The base can still move in the seconds between that read and the merge;
+GitHub's "Require branches to be up to date before merging" branch protection closes that window
+on the server, refusing the merge so the next sweep sees the branch as behind. A required human approval or
 an outstanding reviewer is a visible, self-resuming wait, never a park; every other human waypoint
 (Failed, a review park, a cap trip) still stops it exactly as it would an unflagged task. Nothing
 about this changes the merge's own meaning: it is still the platform's one true-closeout moment.
