@@ -584,10 +584,13 @@ public sealed record PullRequestSnapshot(
 /// This is what the orphan sweep (Decisions Log #72) asks for — it dispatches no
 /// follow-up onto a dead run, so it has no use for the second remote call a full
 /// <see cref="IPullRequestInspector.InspectAsync"/> spends on an open pull request's
-/// reviews (TASK-MODEL.md §2.2's "one gh read" per orphan candidate).
+/// reviews (TASK-MODEL.md §2.2's "one gh read" per orphan candidate). <see cref="HeadCommit"/>
+/// is GitHub's own <c>headRefOid</c> from the same read, null when it reported none: on a merged
+/// pull request it is the head GitHub merged, which the review loop's stranded-delta capture
+/// counts commits against.
 /// </summary>
 public sealed record PullRequestStateSnapshot(
-    bool IsMerged, bool IsClosed, DateTimeOffset? MergedAt, DateTimeOffset? ClosedAt);
+    bool IsMerged, bool IsClosed, DateTimeOffset? MergedAt, DateTimeOffset? ClosedAt, string? HeadCommit = null);
 
 /// <summary>
 /// The closeout monitor's seam onto the PR provider (gh in production, a fake in

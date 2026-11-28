@@ -229,26 +229,33 @@ public sealed class GitHubPullRequestInspector(ProcessRunner? runner = null) : I
     }
 
     /// <summary>
-    /// The one-call read behind <see cref="PullRequestStateSnapshot"/>: state, mergedAt and
-    /// closedAt only, no statusCheckRollup and no review GraphQL call — the orphan sweep's
-    /// single caller ignores checks and reviews entirely, so gathering them here would spend
-    /// a remote read this method's only caller has no use for.
+    /// The one-call read behind <see cref="PullRequestStateSnapshot"/>: state, mergedAt,
+    /// closedAt and headRefOid only, no statusCheckRollup and no review GraphQL call — neither
+    /// caller reads checks or reviews, so gathering them here would spend a remote read nobody
+    /// uses. headRefOid rides the same call because the review loop's stranded-delta capture
+    /// needs the head GitHub actually merged, and no later read can recover it once a push
+    /// moves the branch.
     /// </summary>
     public async Task<PullRequestStateSnapshot> InspectStateAsync(
         string repositoryPath, string pullRequestUrl, int pullRequestNumber, CancellationToken cancellationToken)
     {
         string viewJson = await RunGhAsync(
             repositoryPath,
-            ["pr", "view", pullRequestNumber.ToString(), "--json", "state,mergedAt,closedAt"],
+            ["pr", "view", pullRequestNumber.ToString(), "--json", "state,mergedAt,closedAt,headRefOid"],
             cancellationToken);
 
         using JsonDocument view = JsonDocument.Parse(viewJson);
         string state = view.RootElement.GetProperty("state").GetString() ?? "";
+        string? headCommit = view.RootElement.TryGetProperty("headRefOid", out JsonElement head)
+            && head.ValueKind == JsonValueKind.String
+            ? head.GetString()
+            : null;
         return new PullRequestStateSnapshot(
             IsMerged: state == "MERGED",
             IsClosed: state == "CLOSED",
             MergedAt: ReadTimestamp(view.RootElement, "mergedAt"),
-            ClosedAt: ReadTimestamp(view.RootElement, "closedAt"));
+            ClosedAt: ReadTimestamp(view.RootElement, "closedAt"),
+            HeadCommit: headCommit);
     }
 
     /// <summary>
