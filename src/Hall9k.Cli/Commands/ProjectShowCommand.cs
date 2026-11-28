@@ -762,12 +762,20 @@ public sealed class ProjectShowCommand : Hall9kAsyncCommand<ProjectShowCommand.S
     internal static string MergeMethodRow(ProjectDetails project, bool recorded)
     {
         string name = project.Name.EscapeMarkup();
-        return project.MergeMethod.IsSemiLinear
-            ? "semi-linear [dim]: GitHub merges a pre-approved pull request with a merge commit, only once "
-              + "its head contains the base branch's tip; a branch behind its base parks naming "
-              + $"h9k pr resolve <task> --rebase. Rebase-merge instead:[/] h9k project set {name} --merge-method rebase"
-            : $"rebase [dim]({OriginNote(recorded)}): GitHub rebase-merges a pre-approved pull request. "
-              + $"To close each branch with a merge commit:[/] h9k project set {name} --merge-method semi-linear";
+        return project.MergeMethod switch
+        {
+            { IsSemiLinear: true } =>
+                "semi-linear [dim]: GitHub merges a pre-approved pull request with a merge commit, only once "
+                + "its head contains the base branch's tip; a branch behind its base parks naming "
+                + $"h9k pr resolve <task> --rebase. Rebase-merge instead:[/] h9k project set {name} --merge-method rebase",
+            { IsSquash: true } =>
+                "squash [dim]: GitHub squash-merges a pre-approved pull request into one commit on the base, "
+                + "titled with the pull request's title and number. Rebase-merge instead:[/] "
+                + $"h9k project set {name} --merge-method rebase",
+            _ =>
+                $"rebase [dim]({OriginNote(recorded)}): GitHub rebase-merges a pre-approved pull request. "
+                + $"To close each branch with a merge commit:[/] h9k project set {name} --merge-method semi-linear",
+        };
     }
 
     /// <summary>
