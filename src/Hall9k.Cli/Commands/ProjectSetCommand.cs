@@ -654,14 +654,15 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             + "closed by its own merge commit: GitHub merges with a merge commit (gh pr merge --merge), "
             + "and only once the inspected head already contains the base branch's tip. Its subject is "
             + "the pull request's title and number, and its body is the pull request's description with "
-            + "images reduced to links. A branch that is behind its base is not merged: the task parks "
-            + "naming h9k pr resolve <task> --rebase. 'squash' collapses each pull request into one "
-            + "commit on the base (gh pr merge --squash), written onto the base's current tip, so a "
-            + "branch behind its base still merges; the commit carries the same subject and body a "
-            + "semi-linear merge commit does. GitHub completes every merge itself; the daemon "
-            + "never pushes to the base branch. On semi-linear, turn on GitHub's \"Require branches to be "
-            + "up to date before merging\" protection to close the moment between the daemon's read and "
-            + "the merge")]
+            + "images reduced to links. A branch that is behind its base is not merged as it stands: the "
+            + "daemon rebases it onto the base tip and force-pushes it, then merges once the new head's "
+            + "checks pass, and the task parks naming h9k pr resolve <task> --rebase only when that rebase "
+            + "cannot be completed. 'squash' collapses each pull request into one commit on the base (gh "
+            + "pr merge --squash), written onto the base's current tip, so a branch behind its base still "
+            + "merges; the commit carries the same subject and body a semi-linear merge commit does. "
+            + "GitHub completes every merge itself; the daemon never pushes to the base branch. On "
+            + "semi-linear, turn on GitHub's \"Require branches to be up to date before merging\" "
+            + "protection to close the moment between the daemon's read and the merge")]
         public string? MergeMethod { get; init; }
 
         [CommandOption("--discover-run-skill")]

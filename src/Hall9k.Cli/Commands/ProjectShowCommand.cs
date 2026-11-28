@@ -766,8 +766,8 @@ public sealed class ProjectShowCommand : Hall9kAsyncCommand<ProjectShowCommand.S
         {
             { IsSemiLinear: true } =>
                 "semi-linear [dim]: GitHub merges a pre-approved pull request with a merge commit, only once "
-                + "its head contains the base branch's tip; a branch behind its base parks naming "
-                + $"h9k pr resolve <task> --rebase. Rebase-merge instead:[/] h9k project set {name} --merge-method rebase",
+                + "its head contains the base branch's tip; the daemon rebases a branch behind its base itself, "
+                + $"and parks naming h9k pr resolve <task> --rebase only when it cannot. Rebase-merge instead:[/] h9k project set {name} --merge-method rebase",
             { IsSquash: true } =>
                 "squash [dim]: GitHub squash-merges a pre-approved pull request into one commit on the base, "
                 + "titled with the pull request's title and number. Rebase-merge instead:[/] "

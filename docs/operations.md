@@ -1666,10 +1666,17 @@ A pre-approved task's merge follows the project's merge method, a team setting e
 alike. The default, `h9k project set <project> --merge-method rebase`, rebase-merges. `--merge-method
 semi-linear` merges with a merge commit, and only when the pull request's head already contains the
 base branch's tip; the commit's subject is the pull request's title and number, and its body is the
-description with images reduced to links. A branch behind its base parks naming `h9k pr resolve
-<task> --rebase` and spends no attempt. `--merge-method squash` collapses each pull request into
-one commit on the base, with the same subject and body, written onto the base's current tip, so a
-branch behind its base still merges and needs no up-to-date protection. GitHub completes every merge, and the daemon never pushes to
+description with images reduced to links. A branch behind its base is rebased onto the base tip
+by the daemon itself, in the run's retained worktree, and force-pushed; it spends no merge attempt.
+The merge then waits for the rebased head's own checks (and, with no check registered yet, for the
+checks-registration window measured from that push, even under `--ci none`), and is pinned to that
+head. The task parks naming `h9k pr resolve <task> --rebase` only when the rebase cannot be
+completed: it does not apply cleanly or changes nothing, the worktree is missing or unusable, the
+fetch or the push fails, or GitHub reports a base other than the project's own. The park reason
+gives the rebase's own reason. `--merge-method squash` collapses each pull request into one commit
+on the base, with the same subject and body, written onto the base's current tip, so a branch
+behind its base still merges and needs no rebase or up-to-date protection. GitHub completes every
+merge, and the daemon never pushes to
 the base branch, so branch protection that forbids direct pushes keeps working. On a semi-linear
 project, turn on GitHub's "Require branches to be up to date before merging" protection as well: the
 daemon checks the head just before it merges, but only GitHub can refuse a merge when the base moves
@@ -2281,7 +2288,10 @@ described above, spending the same budget it always has (PLAN.md Decisions Log #
 is always recorded, whichever way it goes: `h9k task show` prints a **Mechanical rebase** line —
 `clean-pushed` when it needed no reopen, or `fell back to the full review lap` with the reason —
 so nothing about a rewritten branch history under an open pull request is invisible to whoever
-reads the task next.
+reads the task next. The same line records a semi-linear project's behind-base rebase at the merge
+bar, which never takes a review lap: its fallback reads `could not be completed, so the run parked
+for a hand rebase`, or `abandoned untouched, the next sweep decides afresh` when the task moved
+while the rebase waited for the repository lock.
 
 Two parks take `review resolve` differently, and they are the only places in the platform where
 your answer is what another person hears.
