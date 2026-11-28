@@ -1099,6 +1099,11 @@ carries neither a verdict nor a settlement; `h9k task show` reports it as its ow
 from both Clean and Settled. If the run's worktree carried commits the merge itself never included,
 the platform saves the patch and the commit list to disk before closing the run out and routes a
 **re-land draft task** naming them, inert until a human publishes it, the same as a draft bug task.
+"Never included" means the commits after the head GitHub reports it merged that the base branch does
+not already contain, so a squash merge of a
+multi-commit branch strands nothing; only when that head is unreported or missing from the worktree
+does the platform fall back to matching commits against the base by patch content, which cannot
+recognise a squash, and the draft says so.
 
 **Fresh context does not mean no memory (Decisions Log #88).** Each cycle's reviewers are new
 sessions with no memory of the task's earlier cycles, but the prompt they are handed carries
