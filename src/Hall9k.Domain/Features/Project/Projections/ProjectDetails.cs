@@ -164,6 +164,11 @@ public sealed class ProjectDetails
     /// </summary>
     public CiPolicy CiPolicy { get; set; } = CiPolicy.Required;
     /// <summary>
+    /// How the daemon's pre-approved merge lands this project's pull requests; Rebase until a
+    /// person records otherwise. See <see cref="Events.ProjectSettingsChanged.MergeMethod"/>.
+    /// </summary>
+    public MergeMethod MergeMethod { get; set; } = MergeMethod.Rebase;
+    /// <summary>
     /// How much of this project's own history the orchestrator feed hands a window (idea
     /// 89471598, piece 2) — see <see cref="Events.ProjectSettingsChanged.OrchestratorFeed"/>'s
     /// own doc; Transitions is the default.
@@ -552,6 +557,11 @@ public sealed partial class ProjectDetailsProjection : SingleStreamProjection<Pr
             view.CiPolicy = @event.Data.CiPolicy.Value ?? CiPolicy.Required;
         }
 
+        if (@event.Data.MergeMethod.HasValue && view.TryStampTeamSetting(nameof(ProjectDetails.MergeMethod), @event.Data.ChangedAt))
+        {
+            view.MergeMethod = MergeMethod.Resolve(@event.Data.MergeMethod.Value);
+        }
+
         if (@event.Data.TakesFeedbackStep.HasValue
             && view.TryStampTeamSetting(nameof(ProjectDetails.TakesFeedbackStep), @event.Data.ChangedAt))
         {
@@ -717,6 +727,11 @@ public sealed partial class ProjectDetailsProjection : SingleStreamProjection<Pr
         if (@event.Data.CiPolicy.HasValue && view.TryStampTeamSetting(nameof(ProjectDetails.CiPolicy), @event.Data.ChangedAt))
         {
             view.CiPolicy = @event.Data.CiPolicy.Value ?? CiPolicy.Required;
+        }
+
+        if (@event.Data.MergeMethod.HasValue && view.TryStampTeamSetting(nameof(ProjectDetails.MergeMethod), @event.Data.ChangedAt))
+        {
+            view.MergeMethod = MergeMethod.Resolve(@event.Data.MergeMethod.Value);
         }
 
         if (@event.Data.TakesFeedbackStep.HasValue

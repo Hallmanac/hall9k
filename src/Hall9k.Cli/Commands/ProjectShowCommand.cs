@@ -341,6 +341,8 @@ public sealed class ProjectShowCommand : Hall9kAsyncCommand<ProjectShowCommand.S
         table.AddRow("Security review", SecurityReviewRow(project, SecurityReviewSetting.From(history)));
         table.AddRow("Claim gate", ClaimGateRow(project, claimGateRecorded));
         table.AddRow("CI policy", CiPolicyRow(project, ciPolicyRecorded));
+        table.AddRow("Merge method", MergeMethodRow(
+            project, history.LastRecordedTeamField(change => change.MergeMethod, change => change.MergeMethod).HasValue));
         table.AddRow("Orchestrator feed", OrchestratorFeedRow(project));
         table.AddRow("Courier max wait", CourierMaxWaitRow(
             project, history.WasRecorded(change => change.CourierMaxWaitSeconds)));
@@ -751,6 +753,21 @@ public sealed class ProjectShowCommand : Hall9kAsyncCommand<ProjectShowCommand.S
               + "naming this command. Setting it does not by itself unpark an already-parked task; "
               + "merge that pull request by hand, or grant it another attempt with h9k pr resolve. If "
               + $"this project genuinely runs no CI:[/] h9k project set {name} --ci none";
+    }
+
+    /// <summary>
+    /// How the daemon's pre-approved merge lands this project's pull requests, printed with its
+    /// origin; read from either half of a settings change because it is a team field.
+    /// </summary>
+    internal static string MergeMethodRow(ProjectDetails project, bool recorded)
+    {
+        string name = project.Name.EscapeMarkup();
+        return project.MergeMethod.IsSemiLinear
+            ? "semi-linear [dim]: GitHub merges a pre-approved pull request with a merge commit, only once "
+              + "its head contains the base branch's tip; a branch behind its base parks naming "
+              + $"h9k pr resolve <task> --rebase. Rebase-merge instead:[/] h9k project set {name} --merge-method rebase"
+            : $"rebase [dim]({OriginNote(recorded)}): GitHub rebase-merges a pre-approved pull request. "
+              + $"To close each branch with a merge commit:[/] h9k project set {name} --merge-method semi-linear";
     }
 
     /// <summary>

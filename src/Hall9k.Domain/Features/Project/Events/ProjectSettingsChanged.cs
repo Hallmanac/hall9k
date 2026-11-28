@@ -389,4 +389,12 @@ public sealed record ProjectSettingsChanged(
     /// alone, so <see cref="ProjectTeamSettingsChanged.From"/> never carries it. Trailing and optional so every
     /// stream written before it replays unchanged.
     /// </summary>
-    Optional<Guid?> ClaudeCodeConnectionId = default);
+    Optional<Guid?> ClaudeCodeConnectionId = default,
+    /// <summary>
+    /// How the daemon's pre-approved merge lands this project's pull requests (<see cref="Project.MergeMethod"/>).
+    /// A team field, mirrored on <see cref="ProjectTeamSettingsChanged.MergeMethod"/>, because every node
+    /// closing out this project's pre-approved tasks has to merge them the same way. Absent reads as
+    /// <see cref="Project.MergeMethod.Rebase"/>. Trailing and optional so every stream written before it
+    /// replays unchanged.
+    /// </summary>
+    Optional<MergeMethod> MergeMethod = default);

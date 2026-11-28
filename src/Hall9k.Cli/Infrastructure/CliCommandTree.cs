@@ -222,6 +222,7 @@ public static class CliCommandTree
                 .WithExample("project", "set", "hall9k", "--close-linked-issue", "never")
                 .WithExample("project", "set", "hall9k", "--never-close-labels", "epic,adr")
                 .WithExample("project", "set", "hall9k", "--feedback-step", "on")
+                .WithExample("project", "set", "hall9k", "--merge-method", "semi-linear")
                 .WithExample("project", "set", "hall9k", "--discover-run-skill")
                 .WithExample(
                     "project", "set", "hall9k", "--review-stage-composition", "none", "--accept-reduced-review");
