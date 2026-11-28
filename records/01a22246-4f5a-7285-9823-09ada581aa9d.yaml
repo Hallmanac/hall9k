@@ -1,0 +1,54 @@
+hall9k-task-record: 1
+task-id: 01a22246-4f5a-7285-9823-09ada581aa9d
+project: hall9k
+type: feature
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#898
+objective: A pre-approved pull request in a project on the semi-linear merge method that reaches the merge bar behind its base branch is rebased onto the base tip and force-pushed by the daemon itself, then merged once checks pass on the new head, and it parks for a hand rebase only when that rebase cannot be done cleanly.
+criteria:
+  - For a project on the semi-linear merge method, a pre-approved pull request that has passed every merge gate but whose head does not contain the base branch's current tip is rebased onto that tip in the run's retained worktree and force-pushed, instead of parking. The run stays awaiting review, no follow-up session is dispatched, the task is not reopened, and no `PullRequestConflictObserved` is recorded for it.
+  - |-
+    After that clean rebase the daemon does not merge on the checks of the pre-rebase head. The new head goes through the same checks gates as any freshly pushed head: the merge waits while its checks are pending, and a failing check takes the ordinary failing-checks path. While no check has registered, the checks-registration settle window measures from the rebase push, so a project whose CI policy is `none` merges only after that window has elapsed. The later merge is pinned to the new head.
+  - A clean behind-base rebase spends none of the task's pre-approved merge-attempt budget, so several pre-approved pull requests merging one after another, each rebased as the one before it lands, never park for having been rebased repeatedly.
+  - |-
+    The attempt and its outcome are on the run's record either way, and `h9k task show` reports it truthfully: a clean push shows the new head, and a fallback shows why it fell back without claiming that a review lap followed. A conflict-path fallback still reads as the review lap it is. After a clean push the task's recorded branch tip is the new head.
+  - When the rebase cannot be completed, the branch on GitHub and the worktree are left as they were and the run parks. This covers a rebase that does not apply cleanly or makes no change to the branch, a retained worktree that is missing, unusable, or not on the run's branch, a failed fetch, a refused push, and GitHub reporting a base other than the project's own. The park reason says the branch is behind its base, gives the rebase's own reason worded for a branch that is behind (not conflicting), and names `h9k pr resolve <task> --rebase`. When the attempt is abandoned only because the task advanced while it waited for the repository lock, nothing is pushed, the run does not park, and the next sweep decides afresh.
+  - A pull request that GitHub reports as conflicting is handled by the existing conflict path exactly as today, whether or not it is also behind. A project on the rebase method makes no new behind-base read and no rebase at the merge bar, and its existing closeout tests pass unchanged. While a human drives the task (its interactive flag is on), no behind-base rebase or force-push happens.
+  - |-
+    `docs/concepts.md` (the pre-approved merge passage) and `docs/operations.md` describe that, under the semi-linear method, the daemon rebases a behind pull request itself, that a merge waits for checks on the rebased head, and when it parks instead.
+dependencies: [01a22246-4f56-74a3-89d5-7cc6a6ff2e75]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/a581aa9d-a-pre-approved-pull-request-in
+published: 2026-11-28 13:27:57Z
+context: |-
+  ## Why
+
+  A project on the semi-linear merge method must have each branch rebased onto the base tip before GitHub's merge commit, or main stops being a straight line. The blocking draft adds the method and, at the merge bar, parks a pre-approved pull request whose head does not contain the base tip, naming `h9k pr resolve <task> --rebase`. Under semi-linear that will happen after nearly every merge, because each merge leaves every other open pull request one commit behind. This task replaces that park with the daemon's own rebase, keeping the park only for the cases a rebase cannot settle. The reasoning is in the discovery report, `ideas/45e28193-a-project-chooses-how-the-daemon-merges-its-pull-requests-re/workspace/discovery-adaebd58.md` (relative to the project home), design answers 6 and 7.
+
+  ## What this builds on
+
+  This starts after the blocking draft merges, from main, not stacked on its branch: it changes the behind-base park that draft adds inside `CloseoutEngine.TryAutoMergeAsync`, so read that change first. The behind-base read, the merge method setting, and the semi-linear merge call are that draft's work and are not repeated here.
+
+  ## Where the code is (commit 156b601)
+
+  - The rebase to reuse: `TryMechanicalRebaseAsync`, `src/Hall9k.Daemon/Closeout/CloseoutEngine.cs:4617`. It already takes the repository lock, re-checks the task fence after the lock, fetches and rebases onto `origin/<project base>`, refuses a no-progress rebase, force-pushes through `ForceWithLeasePusher`, and restores the worktree on every fallback. Its one caller today is the conflict path (lines 1213-1300), which skips the attempt when `snapshot.BaseRefName` differs from the project's base (lines 1242-1255), then appends `PullRequestMechanicalRebaseAttempted` and, on success, `TaskBranchPushed`. Mirror that skip and those appends; do not append `PullRequestConflictObserved` or dispatch a follow-up, which are conflict-path behaviour.
+  - `MechanicalRebaseOutcome` (`CloseoutEngine.cs:4539`) carries only `Succeeded`, `Detail` and `PushedCommit`, and `PullRequestMechanicalRebaseAttempted` records no fact about what followed a fallback. Telling a stale-fence abandonment (lines 4655-4659) from other fallbacks, and a park from a review lap in `h9k task show`, needs a typed fact rather than a match on the detail text.
+  - Some of the rebase's fallback wording says "conflict" ("GitHub's own conflict read is against something this rebase cannot address", in the no-progress return at line 4714). That return is reachable on the behind path when the worktree's HEAD differs from the head GitHub inspected and already contains the fetched base tip. Reword only what the behind path would show incorrectly; the conflict path records the same detail text, so keep its meaning there.
+  - The checks settle window already measures from a successful mechanical rebase: `LastHeadPushObservedAt`, `CloseoutEngine.cs:1912`, used by the no-checks gate at lines 1732-1768. The pending and failing checks gates sit ahead of `TryAutoMergeAsync`, so the sweep after a push waits on the new head's checks without new wiring.
+  - The merge-attempt budget is `TaskMechanicalResolutionAttempted` against `MaxMechanicalResolutionAttempts` (`CloseoutEngine.cs:1853-1878`).
+  - `ParkAsync` (`CloseoutEngine.cs:4861`) appends unfenced, which is why an attempt abandoned on a stale fence must not park.
+  - `h9k task show` renders the last attempt in `WriteMechanicalRebaseOutcome`, `src/Hall9k.Cli/Commands/TaskShowCommand.cs:2220`, and labels every fallback "fell back to the full review lap" (line 2230, chosen from `Succeeded` alone), which is false for a behind-base fallback that parks. `docs/operations.md` describes the same label.
+  - `TryAutoMergeAsync` is reached only when the task is not interactive (`CloseoutEngine.cs:1550-1568`), and returns early for a stacked child still aimed at its parent (lines 1716-1730).
+
+  ## Expected consequences, not defects
+
+  - Under the `after-human-review` pre-approval mode, the gate requires every requested reviewer to have approved the current head, so a rebased head waits for re-approval. Do not carry an approval across the rebase.
+  - With N pre-approved pull requests queued, the last one is rebased up to N-1 times. That is progress, and the discovery deliberately proposes no cap.
+
+  ## Out of scope
+
+  - The method setting, the behind-base read, the merge call and its message are the blocking draft's.
+  - Squash is its own task, blocked on the same draft, and needs no behind rebase because GitHub squashes onto the current tip. A plain merge without the rebase stays parked by the discovery.
+  - A conflicting pre-approved pull request that got no rebase lap (the idea journal's other observation) is a separate item for the orchestrator to triage.
