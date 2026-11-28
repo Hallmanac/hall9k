@@ -751,11 +751,12 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
     }
 
     /// <summary>
-    /// Behind its base, a semi-linear project's pull request is not merged and spends no attempt: it
-    /// parks naming the rebase follow-up, since nothing clears it short of a rebase.
+    /// GitHub reads the branch as behind, but the retained worktree already holds the base tip, so
+    /// the daemon's own rebase makes no change: the pull request parks naming the hand rebase, worded
+    /// for a branch that is behind rather than conflicting, and spends no attempt.
     /// </summary>
     [Fact]
-    public async Task A_pre_approved_task_on_a_semi_linear_project_parks_without_spending_an_attempt_when_behind_its_base()
+    public async Task A_behind_base_rebase_that_makes_no_change_parks_without_spending_an_attempt()
     {
         using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
         (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
@@ -780,11 +781,380 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
         run.State.Should().Be(RunState.CloseoutParked);
         run.ParkedReason.Should().Contain("behind its base main")
+            .And.Contain("made no change")
+            .And.Contain("already contains the base tip")
+            .And.NotContain("conflict")
             .And.Contain($"h9k pr resolve {DomainId.Short(taskId)} --rebase");
         run.LastAutoMergeSucceeded.Should().BeNull("no merge was attempted");
+        run.LastMechanicalRebaseSucceeded.Should().BeFalse();
+        run.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.Parked);
 
         TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
         task.MechanicalResolutionAttempts.Should().Be(0, "a behind branch spends no mechanical-resolution attempt");
+    }
+
+    /// <summary>
+    /// Behind its base with a clean rebase available, a semi-linear project's pre-approved pull
+    /// request is rebased onto the base tip in its retained worktree and force-pushed by the daemon:
+    /// no park, no reopen, no conflict observed, no budget spent, and the task's recorded tip moves.
+    /// The merge then waits for the new head: a stale read of the old head, then pending checks,
+    /// hold it, and the eventual merge commit is pinned to the rebased head.
+    /// </summary>
+    [Fact]
+    public async Task A_behind_base_pull_request_is_rebased_and_pushed_then_merged_on_its_new_heads_checks()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        string oldHead = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        MoveMainWithoutOverlap(repoPath, "first");
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = oldHead, BaseRefName = "main" },
+            HeadContainsBaseTip = false,
+        };
+        CloseoutEngine engine = NewEngine(store, node, inspector, worktrees);
+        await engine.PollOnceAsync(cts.Token);
+
+        inspector.MergeCommitHeadCommits.Should().BeEmpty("nothing merges on the checks of the pre-rebase head");
+
+        await using (IQuerySession query = store.QuerySession())
+        {
+            RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+            run.State.Should().Be(RunState.AwaitingReview);
+            run.ParkedReason.Should().BeNull();
+            run.LastMechanicalRebaseSucceeded.Should().BeTrue();
+            run.LastMechanicalRebaseFallback.Should().BeNull();
+            run.LastMechanicalRebaseDetail.Should().Contain("force-pushed cleanly");
+            string pushed = run.LastMechanicalRebasePushedCommit!;
+            pushed.Should().NotBe(oldHead);
+            TryGit(repoPath, $"ls-remote origin refs/heads/{worktree.Branch}").Output.Trim().Split('\t')[0]
+                .Should().Be(pushed, "origin's branch tip is the rebased head");
+
+            TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+            task.MechanicalResolutionAttempts.Should().Be(0, "a clean behind-base rebase spends no merge attempt");
+            task.CloseoutAttempts.Should().Be(0, "the task is not reopened");
+            task.LastPushedBranchTip.Should().Be(pushed);
+            (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
+
+            IReadOnlyList<IEvent> runEvents = await query.Events.FetchStreamAsync(runId, token: cts.Token);
+            runEvents.Should().NotContain(e => e.Data is PullRequestConflictObserved);
+            runEvents.Should().NotContain(e => e.Data is RunSuperseded, "no follow-up session is dispatched");
+
+            // GitHub still reporting the old head is its own lag, not a branch to rebase again.
+            await engine.PollOnceAsync(cts.Token);
+            RunDetails afterStaleRead = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+            afterStaleRead.State.Should().Be(RunState.AwaitingReview);
+            afterStaleRead.LastMechanicalRebaseAt.Should().Be(run.LastMechanicalRebaseAt, "no second rebase was attempted");
+
+            inspector.Snapshot = FakeInspector.Quiet() with { HeadCommit = pushed, BaseRefName = "main", HasPendingChecks = true };
+            inspector.HeadContainsBaseTip = true;
+            await engine.PollOnceAsync(cts.Token);
+            inspector.MergeCommitHeadCommits.Should().BeEmpty("the merge waits while the new head's checks are pending");
+
+            inspector.Snapshot = FakeInspector.Quiet() with { HeadCommit = pushed, BaseRefName = "main" };
+            await engine.PollOnceAsync(cts.Token);
+            inspector.MergeCommitHeadCommits.Should().Equal([pushed], "the merge is pinned to the rebased head");
+        }
+
+        await using IQuerySession final = store.QuerySession();
+        (await final.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
+    }
+
+    /// <summary>A failing check on the rebased head takes the ordinary failing-checks path, as on any freshly pushed head.</summary>
+    [Fact]
+    public async Task A_failing_check_on_a_behind_base_rebased_head_takes_the_ordinary_failing_checks_path()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        MoveMainWithoutOverlap(repoPath, "first");
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim() },
+            HeadContainsBaseTip = false,
+        };
+        CloseoutEngine engine = NewEngine(store, node, inspector, worktrees);
+        await engine.PollOnceAsync(cts.Token);
+
+        string pushed = (await LoadRunAsync(runId, cts.Token)).LastMechanicalRebasePushedCommit!;
+        inspector.Snapshot = FakeInspector.Quiet() with { HeadCommit = pushed, FailingChecks = ["build"] };
+        await engine.PollOnceAsync(cts.Token);
+
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+        await using IQuerySession query = store.QuerySession();
+        TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!;
+        task.State.Should().Be(TaskState.Queued);
+        task.FollowUpKind.Should().Be(FollowUpKind.FailingChecks);
+    }
+
+    /// <summary>
+    /// With no check registered, the settle window measures from the rebase push rather than the
+    /// pull request's original push, so a project whose CI policy is <c>none</c> merges the rebased
+    /// head only once that window has elapsed since the rebase.
+    /// </summary>
+    [Fact]
+    public async Task A_ci_less_semi_linear_project_merges_a_rebased_head_only_after_the_settle_window_from_the_rebase_push()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token, CiPolicy.None);
+
+        (_, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        MoveMainWithoutOverlap(repoPath, "first");
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with
+            {
+                HeadCommit = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim(),
+                HasObservedChecks = false,
+            },
+            HeadContainsBaseTip = false,
+        };
+        // The seeded pull request was pushed long ago, so only the rebase push can still be inside the window.
+        await NewEngine(store, node, inspector, worktrees, checksRegistrationSettleWindow: TimeSpan.FromMinutes(15))
+            .PollOnceAsync(cts.Token);
+        string pushed = (await LoadRunAsync(runId, cts.Token)).LastMechanicalRebasePushedCommit!;
+
+        inspector.Snapshot = FakeInspector.Quiet() with { HeadCommit = pushed, HasObservedChecks = false };
+        inspector.HeadContainsBaseTip = true;
+        await NewEngine(store, node, inspector, worktrees, checksRegistrationSettleWindow: TimeSpan.FromMinutes(15))
+            .PollOnceAsync(cts.Token);
+        inspector.MergeCommitHeadCommits.Should().BeEmpty("the window measures from the rebase push");
+
+        await NewEngine(store, node, inspector, worktrees, checksRegistrationSettleWindow: TimeSpan.Zero)
+            .PollOnceAsync(cts.Token);
+        inspector.MergeCommitHeadCommits.Should().Equal([pushed]);
+        (await LoadRunAsync(runId, cts.Token)).State.Should().Be(RunState.Completed);
+    }
+
+    /// <summary>
+    /// A queue of pre-approved pull requests merging one after another leaves this one behind again
+    /// each time. Every rebase is clean progress and spends nothing, so even a budget of one never parks it.
+    /// </summary>
+    [Fact]
+    public async Task Repeated_behind_base_rebases_never_spend_the_merge_attempt_budget()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        FakeInspector inspector = new() { HeadContainsBaseTip = false };
+        CloseoutEngine engine = NewEngine(store, node, inspector, worktrees, maxMechanicalResolutionAttempts: 1);
+
+        string head = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        List<string> pushes = [];
+        foreach (string landed in new[] { "first", "second", "third" })
+        {
+            MoveMainWithoutOverlap(repoPath, landed);
+            inspector.Snapshot = FakeInspector.Quiet() with { HeadCommit = head };
+            await engine.PollOnceAsync(cts.Token);
+
+            RunDetails run = await LoadRunAsync(runId, cts.Token);
+            run.State.Should().Be(RunState.AwaitingReview, $"the rebase after {landed} is progress, not a park");
+            run.LastMechanicalRebaseSucceeded.Should().BeTrue();
+            head = run.LastMechanicalRebasePushedCommit!;
+            pushes.Add(head);
+        }
+
+        pushes.Should().OnlyHaveUniqueItems();
+        await using IQuerySession query = store.QuerySession();
+        TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        task.MechanicalResolutionAttempts.Should().Be(0);
+
+        inspector.Snapshot = FakeInspector.Quiet() with { HeadCommit = head };
+        inspector.HeadContainsBaseTip = true;
+        await engine.PollOnceAsync(cts.Token);
+        inspector.MergeCommitHeadCommits.Should().Equal([head]);
+    }
+
+    /// <summary>
+    /// A behind-base rebase that cannot be completed leaves the branch on GitHub and the worktree as
+    /// they were and parks naming the hand rebase, with the rebase's own reason and no review lap.
+    /// </summary>
+    [Theory]
+    [InlineData("conflicting-rebase")]
+    [InlineData("missing-worktree")]
+    [InlineData("other-base")]
+    public async Task A_behind_base_rebase_that_cannot_be_completed_parks_and_leaves_the_branch_as_it_was(string shape)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        string oldHead = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        SeedGenuineConflictOnMain(repoPath);
+        string expectedDetail = shape switch
+        {
+            "conflicting-rebase" => "did not apply cleanly",
+            "missing-worktree" => "retained worktree is missing",
+            _ => "actual base is release",
+        };
+        if (shape == "missing-worktree")
+        {
+            Directory.Delete(worktree.Path, recursive: true);
+        }
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with
+            {
+                HeadCommit = oldHead,
+                BaseRefName = shape == "other-base" ? "release" : "main",
+            },
+            HeadContainsBaseTip = false,
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+        TryGit(repoPath, $"ls-remote origin refs/heads/{worktree.Branch}").Output.Trim().Split('\t')[0]
+            .Should().Be(oldHead, "nothing was pushed");
+        if (shape != "missing-worktree")
+        {
+            TryGit(worktree.Path, "rev-parse HEAD").Output.Trim().Should().Be(oldHead);
+            TryGit(worktree.Path, "status --porcelain").Output.Trim().Should().BeEmpty();
+        }
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.CloseoutParked);
+        string behindBranch = shape == "other-base" ? "release" : "main";
+        run.ParkedReason.Should().Contain($"behind its base {behindBranch}")
+            .And.Contain(expectedDetail)
+            .And.Contain($"h9k pr resolve {DomainId.Short(taskId)} --rebase");
+        run.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.Parked);
+        run.LastMechanicalRebaseDetail.Should().Contain(expectedDetail);
+
+        (await query.Events.FetchStreamAsync(runId, token: cts.Token))
+            .Should().NotContain(e => e.Data is PullRequestConflictObserved);
+        TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        task.CloseoutAttempts.Should().Be(0, "a behind-base fallback parks; it takes no review lap");
+        task.MechanicalResolutionAttempts.Should().Be(0);
+    }
+
+    /// <summary>
+    /// The task advancing while the behind-base rebase waits for the repository lock abandons the
+    /// attempt before it touches anything: nothing is pushed, the run does not park (a park appends
+    /// unfenced over whatever moved the task), and the attempt is on the record as abandoned.
+    /// </summary>
+    [Fact]
+    public async Task A_behind_base_rebase_abandoned_on_a_stale_fence_neither_pushes_nor_parks()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        string oldHead = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        MoveMainWithoutOverlap(repoPath, "first");
+
+        LockRacingWorktrees racing = new(worktrees, async () =>
+        {
+            await using IDocumentSession session = store.LightweightSession();
+            session.Events.Append(taskId, new TaskEvents.TaskBranchPushed(taskId, worktree.Branch, oldHead, Now));
+            await session.SaveChangesAsync(cts.Token);
+        });
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = oldHead },
+            HeadContainsBaseTip = false,
+        };
+        await NewEngine(store, node, inspector, racing).PollOnceAsync(cts.Token);
+
+        TryGit(repoPath, $"ls-remote origin refs/heads/{worktree.Branch}").Output.Trim().Split('\t')[0]
+            .Should().Be(oldHead, "nothing is pushed");
+        TryGit(worktree.Path, "rev-parse HEAD").Output.Trim().Should().Be(oldHead);
+
+        RunDetails run = await LoadRunAsync(runId, cts.Token);
+        run.State.Should().Be(RunState.AwaitingReview, "an abandoned attempt does not park; the next sweep decides");
+        run.ParkedReason.Should().BeNull();
+        run.LastMechanicalRebaseSucceeded.Should().BeFalse();
+        run.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.Abandoned);
+        run.LastMechanicalRebaseDetail.Should().Contain("advanced while this attempt waited");
+
+        await RetireWatchAsync(store, runId, cts.Token);
+    }
+
+    /// <summary>Runs a hook once, ahead of the first repository-lock acquisition, so a test can move the task while the lock is awaited.</summary>
+    private sealed class LockRacingWorktrees(IWorktreeManager inner, Func<Task> beforeLock) : IWorktreeManager
+    {
+        private Func<Task>? _beforeLock = beforeLock;
+
+        public Task<Worktree> CreateAsync(WorktreeRequest request, CancellationToken cancellationToken) =>
+            inner.CreateAsync(request, cancellationToken);
+
+        public Task<Worktree> CheckoutExistingAsync(FollowUpWorktreeRequest request, CancellationToken cancellationToken) =>
+            inner.CheckoutExistingAsync(request, cancellationToken);
+
+        public Task<Worktree> CreatePrReviewCheckoutAsync(PrReviewWorktreeRequest request, CancellationToken cancellationToken) =>
+            inner.CreatePrReviewCheckoutAsync(request, cancellationToken);
+
+        public Task RemoveAsync(string repositoryPath, string worktreePath, CancellationToken cancellationToken) =>
+            inner.RemoveAsync(repositoryPath, worktreePath, cancellationToken);
+
+        public Task DeletePrReviewTrackingRefAsync(string repositoryPath, int pullRequestNumber, CancellationToken cancellationToken) =>
+            inner.DeletePrReviewTrackingRefAsync(repositoryPath, pullRequestNumber, cancellationToken);
+
+        public Task DeleteBranchEverywhereAsync(
+            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            CancellationToken cancellationToken) =>
+            inner.DeleteBranchEverywhereAsync(repositoryPath, branch, remoteDeletion, cancellationToken);
+
+        public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) =>
+            inner.PruneAsync(repositoryPath, cancellationToken);
+
+        public Task<CheckoutRefresh> RefreshReadingCheckoutAsync(
+            string checkoutPath, string branch, CancellationToken cancellationToken) =>
+            inner.RefreshReadingCheckoutAsync(checkoutPath, branch, cancellationToken);
+
+        public async Task<IAsyncDisposable> AcquireRepositoryLockAsync(string repositoryPath, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Exchange(ref _beforeLock, null) is { } hook)
+            {
+                await hook();
+            }
+
+            return await inner.AcquireRepositoryLockAsync(repositoryPath, cancellationToken);
+        }
+
+        public Task<IAsyncDisposable> AcquireCheckoutLockAsync(string checkoutPath, CancellationToken cancellationToken) =>
+            inner.AcquireCheckoutLockAsync(checkoutPath, cancellationToken);
+    }
+
+    /// <summary>Pushes a commit to origin/main touching a file no task branch does, so a rebase onto it is clean.</summary>
+    private static void MoveMainWithoutOverlap(string repoPath, string label)
+    {
+        File.WriteAllText(Path.Combine(repoPath, $"OTHER-{label}.md"), $"{label} change on main\n");
+        Git(repoPath, "add -A");
+        Git(repoPath, $"-c user.name=Test -c user.email=t@t commit -qm \"main moved: {label}\"");
+        Git(repoPath, "push -q origin main");
     }
 
     /// <summary>
@@ -987,12 +1357,13 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
     }
 
     private static Task<Guid> SeedSemiLinearProjectAsync(
-        DocumentStore store, NodeContext node, string repoPath, CancellationToken cancellationToken) =>
-        SeedProjectWithMergeMethodAsync(store, node, repoPath, MergeMethod.SemiLinear, cancellationToken);
+        DocumentStore store, NodeContext node, string repoPath, CancellationToken cancellationToken,
+        CiPolicy? ciPolicy = null) =>
+        SeedProjectWithMergeMethodAsync(store, node, repoPath, MergeMethod.SemiLinear, cancellationToken, ciPolicy);
 
     private static async Task<Guid> SeedProjectWithMergeMethodAsync(
         DocumentStore store, NodeContext node, string repoPath, MergeMethod mergeMethod,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, CiPolicy? ciPolicy = null)
     {
         Guid projectId = DomainId.New();
         await using IDocumentSession projectSession = store.LightweightSession();
@@ -1008,6 +1379,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
                 skipPermissions: Optional<bool>.None,
                 contextLinks: Optional<IReadOnlyList<ContextLink>>.None,
                 Now, node.OwnerId,
+                ciPolicy: ciPolicy is null ? Optional<CiPolicy>.None : Optional<CiPolicy>.Of(ciPolicy),
                 mergeMethod: Optional<MergeMethod>.Of(mergeMethod)));
         await projectSession.SaveChangesAsync(cancellationToken);
         return projectId;
@@ -2846,6 +3218,8 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         run.LastMechanicalRebaseSucceeded.Should().BeFalse(
             "origin/main genuinely moved with a conflicting change, so the mechanical rebase itself failed to apply");
         run.LastMechanicalRebaseDetail.Should().Contain("did not apply cleanly");
+        run.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.ReviewLap,
+            "a conflict-path fallback still reads as the review lap it is");
 
         TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!;
         task.State.Should().Be(TaskState.Queued, "the follow-up flows through the standard dispatch pipeline");
@@ -6545,7 +6919,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         DocumentStore store,
         NodeContext node,
         IPullRequestInspector inspector,
-        GitWorktreeManager worktrees,
+        IWorktreeManager worktrees,
         int maxReviewRerequests = 2,
         RecordingProcessRunner? github = null,
         RecordingJiraRequester? jira = null,
@@ -6987,7 +7361,8 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         string? runBaseBranch = null,
         int? stackedOnPullRequest = null,
         RemoteParentState? parentState = null,
-        bool asFollowUp = false)
+        bool asFollowUp = false,
+        MergeMethod? mergeMethod = null)
     {
         // A node of its own, so a sibling test's leftover run is never swept into this test's tally.
         NodeContext node = await NodeBootstrapSeed.NewIsolatedNodeAsync(postgres.Store, cancellationToken);
@@ -7048,7 +7423,24 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
 
         ProjectRegistered registered = ProjectDecider.Register(
             projectId, node.OwnerId, DomainId.New(), $"driven-{taskId:N}", "/tmp/closeout-driven-repo", null, "main", Now);
-        session.Events.StartStream<ProjectAggregate>(registered.Id, registered);
+        if (mergeMethod is null)
+        {
+            session.Events.StartStream<ProjectAggregate>(registered.Id, registered);
+        }
+        else
+        {
+            ProjectAggregate project = new();
+            project.Apply(registered);
+            session.Events.StartStream<ProjectAggregate>(
+                registered.Id, registered,
+                ProjectDecider.ChangeSettings(
+                    project,
+                    verifyCommands: Optional<IReadOnlyList<VerifyCommand>>.None,
+                    skipPermissions: Optional<bool>.None,
+                    contextLinks: Optional<IReadOnlyList<ContextLink>>.None,
+                    Now, node.OwnerId,
+                    mergeMethod: Optional<MergeMethod>.Of(mergeMethod)));
+        }
 
         await session.SaveChangesAsync(cancellationToken);
         return new DrivenSeed(taskId, claimed.RunId, node, projectId);
@@ -7945,6 +8337,28 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
 
         (await CountStreamEventsAsync<CloseoutReportRecorded>(driven.RunId, cts.Token)).Should().Be(0);
         (await ComposeRowAsync(driven.TaskId, cts.Token)).Attention.Cause.Should().NotContain("pre-approved; end iteration");
+        await CleanUpDrivenAsync(driven, cts.Token);
+    }
+
+    /// <summary>While a human drives a semi-linear task, a pull request behind its base is neither read nor rebased: no force-push happens under the human.</summary>
+    [Fact]
+    public async Task A_driven_semi_linear_task_behind_its_base_is_never_rebased_by_the_daemon()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DrivenSeed driven = await SeedDrivenAsync(
+            cts.Token, preApproval: PreApprovalMode.On, mergeMethod: MergeMethod.SemiLinear);
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = "cafe123" },
+            HeadContainsBaseTip = false,
+        };
+        await NewDrivenEngine(driven, inspector).PollOnceAsync(cts.Token);
+
+        inspector.BaseTipReads.Should().BeEmpty();
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+        RunDetails run = await LoadRunAsync(driven.RunId, cts.Token);
+        run.LastMechanicalRebaseAt.Should().BeNull("no rebase is attempted while a human drives");
+        run.CloseoutReport!.MergeHeld.Should().BeTrue();
         await CleanUpDrivenAsync(driven, cts.Token);
     }
 
