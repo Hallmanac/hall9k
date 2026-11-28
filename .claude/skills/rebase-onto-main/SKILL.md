@@ -1,6 +1,6 @@
 ---
 name: rebase-onto-main
-description: Rebase an existing pull-request branch onto its moved base branch, resolving conflicts with judgment while preserving authored history and never leaving a conflict marker. Use on a follow-up dispatched because the PR now conflicts with its base.
+description: Rebase an existing pull-request branch onto its moved base branch, resolving conflicts with judgment while preserving authored history and never leaving a conflict marker. Use on a follow-up dispatched because the PR now conflicts with its base, or because it is behind its base on a project that merges with the semi-linear method.
 ---
 
 # Rebase onto main
@@ -13,10 +13,14 @@ intact and the agent never pushes. What differs is how each verifies before that
 rebase diffs against its own pre-rebase tip, but a rebase onto a moved base has no such tip
 to diff against — see step 5 for how this one verifies instead.
 
-Precondition: the working tree is an existing PR branch that GitHub reports as
-`CONFLICTING` against its base (`gh pr view --json mergeStateStatus,mergeable`, or the
-follow-up's own dispatch reason). If the branch is merely *behind* but still mergeable,
-this skill is not needed; GitHub merges it fine as-is.
+Precondition: the working tree is an existing PR branch that either conflicts with its
+base or is behind it on a project whose merge method is semi-linear
+(`gh pr view --json mergeStateStatus,mergeable` shows `CONFLICTING` or `BEHIND`, or the
+follow-up's own dispatch reason says which). A semi-linear project merges only a head that
+already contains the base branch's tip, so a branch that is behind there needs this rebase
+even though nothing conflicts; on that path step 3 usually has no conflict to resolve. On a
+project that rebase-merges, a branch that is merely behind but still mergeable does not need
+this skill.
 
 ## Process
 

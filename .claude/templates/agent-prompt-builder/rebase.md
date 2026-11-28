@@ -7,9 +7,11 @@ now conflicts with `{{BaseBranch}}` — the branch this task is stacked on,
 which has moved since this branch was cut. Your job is to bring it current,
 preserving the branch's own authored history — not to redo the original work.
 ===intro-unstacked===
-now conflicts with `{{BaseBranch}}` — other work merged into the base since
-this branch was cut. Your job is to bring it current, preserving the branch's own
-authored history — not to redo the original work.
+needs to be rebased onto `{{BaseBranch}}`: other work merged into the base since
+this branch was cut, and the branch either conflicts with it or, on a project that
+merges with the semi-linear method, is behind it, which blocks the merge until the
+branch contains the base's tip. Your job is to bring it current, preserving the
+branch's own authored history — not to redo the original work.
 ===follow-up-reason===
 Why this follow-up was dispatched: {{Reason}}
 ===human-decision-heading===
