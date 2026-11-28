@@ -155,6 +155,40 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
     }
 
     /// <summary>
+    /// The semi-linear merge method lands the parent with a real merge commit, so the parent's own
+    /// commits keep their SHAs on the base. The replay's boundary is then the parent's own head and
+    /// its onto commit the merge commit, and replaying the child with exactly those two leaves only
+    /// the child's own commit on top of the merge commit.
+    /// </summary>
+    [Fact]
+    public async Task A_parent_merged_with_a_merge_commit_replays_the_child_onto_that_merge_commit()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        StackedFixture fixture = await SeedAsync(cts.Token);
+        string mergeCommit = await MergeTheParentWithAMergeCommitAsync(fixture, cts.Token);
+        Git(fixture.RepoPath, $"merge-base --is-ancestor {fixture.ParentHeadCommit} {mergeCommit}");
+
+        FakeStackedInspector inspector = new();
+        await NewEngine(fixture, inspector).PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = fixture.Store.QuerySession();
+        TaskAggregate child =
+            (await query.Events.AggregateStreamAsync<TaskAggregate>(fixture.ChildTaskId, token: cts.Token))!;
+        child.FollowUpKind.Should().Be(FollowUpKind.StackReplay);
+        child.StackReplayUpstreamCommit.Should().Be(fixture.ParentHeadCommit,
+            "the parent's commits are on the base under their own SHAs, so its head is the boundary");
+        child.StackReplayOntoCommit.Should().Be(mergeCommit);
+
+        string childWorktree = fixture.ChildWorktreePath;
+        Git(childWorktree, "fetch -q origin");
+        Git(childWorktree,
+            $"-c user.name=Test -c user.email=t@t rebase -q --onto {child.StackReplayOntoCommit} {child.StackReplayUpstreamCommit}");
+        Git(childWorktree, $"rev-list --format=%s --no-commit-header {mergeCommit}..HEAD").Trim()
+            .Should().Be("child slice", "only the child's own commit is replayed on top of the merge commit");
+        Git(childWorktree, "rev-parse HEAD~1").Trim().Should().Be(mergeCommit);
+    }
+
+    /// <summary>
     /// The parent's own closeout deletes its branch everywhere, so by the time the child's sweep
     /// runs there may be no <c>origin/&lt;parent&gt;</c> left. The pull request's own head ref is
     /// what GitHub keeps forever, and it is what this fallback reads — without it the child would
@@ -1324,6 +1358,25 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
     }
 
     /// <summary>
+    /// The parent's merge as the semi-linear method lands it: a real merge commit on the base, so
+    /// the parent's own commit keeps its SHA there. Returns the merge commit.
+    /// </summary>
+    private async Task<string> MergeTheParentWithAMergeCommitAsync(StackedFixture fixture, CancellationToken cancellationToken)
+    {
+        Git(fixture.RepoPath, "checkout -q main");
+        Git(fixture.RepoPath,
+            $"-c user.name=Test -c user.email=t@t merge -q --no-ff {fixture.ParentHeadCommit} -m \"Parent slice (#7)\"");
+        Git(fixture.RepoPath, "push -q origin main");
+        string mergeCommit = Git(fixture.RepoPath, "rev-parse HEAD").Trim();
+
+        await using IDocumentSession session = fixture.Store.LightweightSession();
+        session.Events.Append(fixture.ParentRunId, new PullRequestMerged(fixture.ParentRunId, Now, Now));
+        session.Events.Append(fixture.ParentRunId, new RunCompleted(fixture.ParentRunId, Now));
+        await session.SaveChangesAsync(cancellationToken);
+        return mergeCommit;
+    }
+
+    /// <summary>
     /// The parent adds a second commit on top of the one the child was cut from and pushes it —
     /// an ordinary follow-up landing new work, no rewrite, so the child's own copy of the parent's
     /// first commit is untouched. The counterpart to <see cref="ForcePushTheParent"/>, and the
@@ -1574,6 +1627,16 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
         public Task RerequestReviewAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, PullRequestReviewer reviewer,
             CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
 
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
@@ -2249,6 +2312,16 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
         public Task RerequestReviewAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, PullRequestReviewer reviewer,
             CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
 
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,

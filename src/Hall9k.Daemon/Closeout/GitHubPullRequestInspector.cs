@@ -276,8 +276,8 @@ public sealed class GitHubPullRequestInspector(ProcessRunner? runner = null) : I
     }
 
     /// <summary>
-    /// Rebase-merges through <c>gh pr merge --rebase</c> (design ruling 8: linear history, never a
-    /// squash or a plain merge commit) — never <c>--delete-branch</c>, since the platform's own
+    /// Rebase-merges through <c>gh pr merge --rebase</c>, the project's merge method when it is
+    /// <c>MergeMethod.Rebase</c> (the default) — never <c>--delete-branch</c>, since the platform's own
     /// closeout cleanup (<c>IWorktreeManager.DeleteBranchEverywhereAsync</c>) owns removing the
     /// branch once the merge is observed, exactly as it does for an operator's own by-hand merge.
     /// <paramref name="expectedHeadCommit"/> is passed as <c>--match-head-commit</c> when known, so
@@ -298,6 +298,81 @@ public sealed class GitHubPullRequestInspector(ProcessRunner? runner = null) : I
         }
 
         await RunGhAsync(repositoryPath, arguments, cancellationToken);
+    }
+
+    /// <summary>
+    /// One REST read: <c>repos/{owner}/{repo}/compare/{base}...{head}</c>, whose <c>behind_by</c> is
+    /// the number of base commits the head lacks. Zero means the head already contains the base tip.
+    /// A body that is not a number throws rather than being read as either answer.
+    /// </summary>
+    public async Task<bool> HeadContainsBaseTipAsync(
+        string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+        CancellationToken cancellationToken)
+    {
+        (string owner, string name) = ParseOwnerAndRepository(pullRequestUrl);
+        string behindBy = await RunGhAsync(
+            repositoryPath,
+            ["api", $"repos/{owner}/{name}/compare/{baseBranch}...{headCommit}", "--jq", ".behind_by"],
+            cancellationToken);
+
+        return int.TryParse(behindBy.Trim(), out int count)
+            ? count == 0
+            : throw new InvalidOperationException(
+                $"GitHub's compare of {baseBranch}...{headCommit} answered no behind_by count: '{behindBy.Trim()}'.");
+    }
+
+    /// <summary>
+    /// Reads the pull request's title and description (<c>gh pr view --json title,body</c>), then
+    /// merges with a merge commit pinned to <paramref name="expectedHeadCommit"/>. The description
+    /// goes through a temporary file (<c>--body-file</c>), never the command line, so a long one
+    /// cannot hit the Windows command-line length limit. A failed read throws before any merge is sent.
+    /// </summary>
+    public async Task MergeWithMergeCommitAsync(
+        string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+        CancellationToken cancellationToken)
+    {
+        if (expectedHeadCommit.IsBlank())
+        {
+            throw new InvalidOperationException(
+                "A merge commit is never sent without the inspected head to pin it to (--match-head-commit).");
+        }
+
+        string json = await RunGhAsync(
+            repositoryPath, ["pr", "view", pullRequestNumber.ToString(), "--json", "title,body"], cancellationToken);
+        (string title, string description) = ParseTitleAndBody(json);
+
+        string bodyFile = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(bodyFile, MergeCommitMessage.Body(description), cancellationToken);
+            await RunGhAsync(
+                repositoryPath,
+                ["pr", "merge", pullRequestNumber.ToString(), "--merge",
+                    "--match-head-commit", expectedHeadCommit,
+                    "--subject", MergeCommitMessage.Subject(title, pullRequestNumber),
+                    "--body-file", bodyFile],
+                cancellationToken);
+        }
+        finally
+        {
+            File.Delete(bodyFile);
+        }
+    }
+
+    internal static (string Title, string Body) ParseTitleAndBody(string json)
+    {
+        using JsonDocument document = JsonDocument.Parse(json);
+        JsonElement root = document.RootElement;
+        string? title = root.TryGetProperty("title", out JsonElement titleElement)
+            ? titleElement.GetString()
+            : null;
+        string description = root.TryGetProperty("body", out JsonElement body)
+            ? body.GetString() ?? string.Empty
+            : string.Empty;
+        return title.IsBlank()
+            ? throw new InvalidOperationException(
+                "GitHub answered no title for the pull request, so no merge commit subject can be written.")
+            : (title, description);
     }
 
     public async Task RetargetAsync(

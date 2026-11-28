@@ -2,8 +2,9 @@ namespace Hall9k.Domain.Features.Run.Events;
 
 /// <summary>
 /// The daemon tried to merge a pre-approved task's pull request itself (task: a task can be
-/// published pre-approved) — deterministic daemon code, never an agent (design ruling 8: a rebase
-/// merge with linear history). A success is immediately followed, in the same transaction, by the
+/// published pre-approved) — deterministic daemon code, never an agent (design ruling 8), merging
+/// by the project's own merge method: a rebase merge by default, or a merge commit under
+/// semi-linear. A success is immediately followed, in the same transaction, by the
 /// same <see cref="PullRequestMerged"/>/<see cref="RunHandoffRecorded"/>/<see cref="RunCompleted"/>
 /// triple an operator's own observed merge produces — this event exists only so the attempt
 /// itself, and a failed one's reason, are on the record the way

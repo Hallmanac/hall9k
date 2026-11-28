@@ -626,7 +626,8 @@ public interface IPullRequestInspector
 
     /// <summary>
     /// Rebase-merges a pre-approved task's pull request (task: a task can be published
-    /// pre-approved, design ruling 8: rebase merge, linear history — never an agent). Throws on any
+    /// pre-approved, never an agent), for a project whose merge method is rebase, the default;
+    /// <see cref="MergeWithMergeCommitAsync"/> is the semi-linear method's merge. Throws on any
     /// failure, mechanical or otherwise, the same convention <see cref="RerequestReviewAsync"/>'s
     /// own implementation already uses for a refused call — the caller treats a thrown exception as
     /// one unit spent against the pre-approved task's own mechanical-resolution budget, never as a
@@ -637,6 +638,27 @@ public interface IPullRequestInspector
     /// </summary>
     Task MergeAsync(
         string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Whether <paramref name="headCommit"/> already contains <paramref name="baseBranch"/>'s
+    /// current tip, read only for a project on the semi-linear merge method. Throws when the
+    /// provider cannot answer; the caller counts that as a failed merge attempt.
+    /// </summary>
+    Task<bool> HeadContainsBaseTipAsync(
+        string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Merges a pre-approved task's pull request with a merge commit, for a project on the
+    /// semi-linear merge method: the provider completes the merge, pinned to
+    /// <paramref name="expectedHeadCommit"/>, and nothing is built or pushed locally. The commit's
+    /// subject is the pull request's title and number and its body the description with images
+    /// reduced to links (<see cref="MergeCommitMessage"/>). Throws on any failure, reading the
+    /// title and description included, the same convention as <see cref="MergeAsync"/>.
+    /// </summary>
+    Task MergeWithMergeCommitAsync(
+        string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
         CancellationToken cancellationToken);
 
     /// <summary>
