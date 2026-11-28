@@ -48,3 +48,7 @@ context: |
 
   This line is unchanged on the branch, so it is tagged out-of-scope. It is graded medium because the false re-land draft is realistic and repeats on every such merge. The impact is limited, though: the draft dispatches nothing, and its own text tells a reader to check the base for a single combined commit. The other half of the decision is yours. This verdict follows the review's rule that any standing medium means needs-fixes, but the platform is likely to route this to its own bug task rather than this pull request.
   ```
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-11-28 21:46:38Z
