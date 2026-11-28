@@ -645,6 +645,21 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             + "park.")]
         public string? Ci { get; init; }
 
+        [CommandOption("--merge-method <rebase|semi-linear>")]
+        [Description(
+            "How the daemon's pre-approved merge lands this project's pull requests on the base branch, "
+            + "a team setting every node reads alike. Default 'rebase': GitHub rebase-merges the pull "
+            + "request (gh pr merge --rebase), so the branch's commits are replayed onto the base and no "
+            + "merge commit is made. 'semi-linear' keeps the base a straight line of branches, each "
+            + "closed by its own merge commit: GitHub merges with a merge commit (gh pr merge --merge), "
+            + "and only once the inspected head already contains the base branch's tip. Its subject is "
+            + "the pull request's title and number, and its body is the pull request's description with "
+            + "images reduced to links. A branch that is behind its base is not merged: the task parks "
+            + "naming h9k pr resolve <task> --rebase. GitHub completes every merge itself; the daemon "
+            + "never pushes to the base branch. Turn on GitHub's \"Require branches to be up to date "
+            + "before merging\" protection to close the moment between the daemon's read and the merge")]
+        public string? MergeMethod { get; init; }
+
         [CommandOption("--discover-run-skill")]
         [Description(
             "Ask the daemon to (re)discover this project's run skill (idea b9b09779, piece 4): how to "
@@ -1039,7 +1054,10 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             takesFeedbackStep: settings.FeedbackStep is { } feedbackStep
                 ? Optional<bool>.Of(ChallengeRequirement.ParseOnOff(feedbackStep, "--feedback-step"))
                 : Optional<bool>.None,
-            claudeCodeConnectionId: claudeCodeConnectionId);
+            claudeCodeConnectionId: claudeCodeConnectionId,
+            mergeMethod: settings.MergeMethod is { } mergeMethod
+                ? Optional<MergeMethod>.Of(MergeMethod.Parse(mergeMethod))
+                : Optional<MergeMethod>.None);
 
         ProjectSettingsChanged changed = BuildChangedEvent(acceptedBrokenGateValue: false);
 

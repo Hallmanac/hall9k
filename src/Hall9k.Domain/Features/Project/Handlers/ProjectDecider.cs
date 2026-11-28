@@ -99,7 +99,8 @@ public static class ProjectDecider
         Optional<LinearTeamKey> linearTeam = default,
         Optional<bool> requireChallenge = default,
         Optional<bool> takesFeedbackStep = default,
-        Optional<Guid?> claudeCodeConnectionId = default)
+        Optional<Guid?> claudeCodeConnectionId = default,
+        Optional<MergeMethod> mergeMethod = default)
     {
         if (repositoryPath.HasValue)
         {
@@ -333,6 +334,18 @@ public static class ProjectDecider
                 + "as \"this project has no CI\").");
         }
 
+        // The same closed-set discipline for the merge method: its implicit string conversion wraps
+        // anything, and an unrecognized value would silently merge as rebase.
+        if (mergeMethod.HasValue
+            && mergeMethod.Value is { } chosenMergeMethod
+            && chosenMergeMethod != MergeMethod.Rebase
+            && chosenMergeMethod != MergeMethod.SemiLinear)
+        {
+            throw new DomainValidationException(
+                $"The merge method must be {MergeMethod.Rebase.Word} or {MergeMethod.SemiLinear.Word} (how the "
+                + "daemon's pre-approved merge lands this project's pull requests).");
+        }
+
         // The identical closed-set discipline as ClaimGate just above, for the orchestrator
         // feed's own band (idea 89471598, piece 2). OrchestratorFeedLevel's implicit string
         // conversion deliberately wraps anything, so this is the one place the three bands are
@@ -526,7 +539,8 @@ public static class ProjectDecider
             LinearTeam: linearTeam,
             RequireChallenge: requireChallenge,
             TakesFeedbackStep: takesFeedbackStep,
-            ClaudeCodeConnectionId: claudeCodeConnectionId);
+            ClaudeCodeConnectionId: claudeCodeConnectionId,
+            MergeMethod: mergeMethod);
     }
 
     /// <summary>

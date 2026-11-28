@@ -179,6 +179,12 @@ public sealed class ProjectAggregate
     public CiPolicy CiPolicy { get; private set; } = CiPolicy.Required;
 
     /// <summary>
+    /// How the daemon's pre-approved merge lands this project's pull requests; Rebase until a
+    /// person records otherwise. See <see cref="Events.ProjectSettingsChanged.MergeMethod"/>.
+    /// </summary>
+    public MergeMethod MergeMethod { get; private set; } = MergeMethod.Rebase;
+
+    /// <summary>
     /// How much of this project's own history the orchestrator feed hands a window (idea
     /// 89471598, piece 2) — see <see cref="Events.ProjectSettingsChanged.OrchestratorFeed"/>'s
     /// own doc.
@@ -463,6 +469,11 @@ public sealed class ProjectAggregate
             CiPolicy = @event.CiPolicy.Value ?? CiPolicy.Required;
         }
 
+        if (@event.MergeMethod.HasValue)
+        {
+            MergeMethod = MergeMethod.Resolve(@event.MergeMethod.Value);
+        }
+
         if (@event.TakesFeedbackStep.HasValue)
         {
             TakesFeedbackStep = @event.TakesFeedbackStep.Value;
@@ -621,6 +632,11 @@ public sealed class ProjectAggregate
         if (@event.CiPolicy.HasValue)
         {
             CiPolicy = @event.CiPolicy.Value ?? CiPolicy.Required;
+        }
+
+        if (@event.MergeMethod.HasValue)
+        {
+            MergeMethod = MergeMethod.Resolve(@event.MergeMethod.Value);
         }
 
         if (@event.TakesFeedbackStep.HasValue)

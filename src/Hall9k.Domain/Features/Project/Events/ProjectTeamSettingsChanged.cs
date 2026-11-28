@@ -104,7 +104,9 @@ public sealed record ProjectTeamSettingsChanged(
     /// </summary>
     Optional<LinearTeamKey> LinearTeam = default,
     /// <summary>Whether this project's tasks take the feedback step; a team field because every node's dependency sweep decides the hold from it. See <see cref="ProjectSettingsChanged.TakesFeedbackStep"/>.</summary>
-    Optional<bool> TakesFeedbackStep = default)
+    Optional<bool> TakesFeedbackStep = default,
+    /// <summary>How the daemon's pre-approved merge lands this project's pull requests; a team field because every node merges them the same way. See <see cref="ProjectSettingsChanged.MergeMethod"/>.</summary>
+    Optional<MergeMethod> MergeMethod = default)
 {
     /// <summary>
     /// Builds the team companion from whatever <see cref="ProjectDecider.ChangeSettings"/> just
@@ -141,7 +143,8 @@ public sealed record ProjectTeamSettingsChanged(
             || changed.CiPolicy.HasValue
             || changed.Solution.HasValue
             || changed.LinearTeam.HasValue
-            || changed.TakesFeedbackStep.HasValue;
+            || changed.TakesFeedbackStep.HasValue
+            || changed.MergeMethod.HasValue;
 
         return anyTeamField
             ? new ProjectTeamSettingsChanged(
@@ -177,7 +180,8 @@ public sealed record ProjectTeamSettingsChanged(
                 changed.CiPolicy,
                 changed.Solution,
                 changed.LinearTeam,
-                changed.TakesFeedbackStep)
+                changed.TakesFeedbackStep,
+                changed.MergeMethod)
             : null;
     }
 }
