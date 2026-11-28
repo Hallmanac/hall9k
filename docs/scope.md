@@ -1102,7 +1102,10 @@ merge method gets `gh pr merge --rebase`. One set to `semi-linear` (`h9k project
 subject is the pull request's title and number and whose body is its description with images
 reduced to links, and only once GitHub's compare of the base against that head shows the head
 already contains the base tip. A branch behind its base parks naming `h9k pr resolve <task>
---rebase` without spending an attempt. GitHub completes either merge; the daemon never pushes to
+--rebase` without spending an attempt. One set to `squash` gets `gh pr merge --squash`, which
+collapses the pull request into one commit on the base with the same subject and body, pinned to
+the inspected head; GitHub writes it onto the base's current tip, so no compare read is made and
+a branch behind its base is never parked for it. GitHub completes each merge; the daemon never pushes to
 the base branch. GitHub's "Require branches to be up to date before merging" protection is the
 server-side guarantee for the moment between the daemon's read and the merge. A
 required human approval or an outstanding reviewer is a visible, self-resuming wait on `h9k

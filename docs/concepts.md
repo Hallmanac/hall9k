@@ -651,10 +651,13 @@ What the edge changes, and nothing else does:
 - **When the parent merges, the daemon retargets the child onto the base branch** and dispatches a
   *mechanical replay*: one `git rebase --onto`, between two exact commits — the boundary everything
   at or before which belongs to the parent, and the freshly observed commit it lands on. That
-  boundary drops the parent's commits from the replay. A project on the default rebase merge method
-  lands them on the base under new shas, so replaying them would duplicate them; one on the
-  semi-linear method lands them under their own shas behind a merge commit, so the boundary is the
-  parent's own head and the replay lands the child's commits on top of that merge commit. It is the parent's own head where the child's branch still contains it
+  boundary drops the parent's commits from the replay whether the parent landed as rebased copies,
+  as a merge commit, or as one squashed commit. A project on the default rebase merge method lands
+  them on the base under new shas, and one on the squash method collapses them into one new commit
+  there, so replaying them would duplicate the parent's work; one on the semi-linear method lands
+  them under their own shas behind a merge commit. In every case the boundary is the parent's own
+  head while the child still holds it, and the replay lands only the child's commits on top of the
+  base's new tip. It is the parent's own head where the child's branch still contains it
   (observed directly), and the fork point the child's run recorded at its cut where it does not —
   never a `git merge-base`, because a force-pushed parent rewrites the shared history and merge-base
   then gives the wrong answer. The recorded fork point is trusted only once git confirms the branch
@@ -1489,8 +1492,11 @@ review — the daemon reads GitHub's own review decision, outstanding requested 
 handled on its own bounded settle window), and thread resolution, and merges the moment every one
 of them reads satisfied, with no agent session in the loop. GitHub completes the merge and the
 daemon never pushes to the base branch. How it merges is the project's merge method, a team
-setting (`h9k project set <project> --merge-method rebase|semi-linear`). The default, `rebase`,
-rebase-merges. `semi-linear` keeps the base a straight line of branches, each closed by its own
+setting (`h9k project set <project> --merge-method rebase|semi-linear|squash`). The default,
+`rebase`, rebase-merges. `squash` collapses each pull request into one commit on the base, pinned
+to the inspected head and carrying the same subject and body the semi-linear merge commit does;
+GitHub writes it onto the base's current tip, so no behind-base read is made and a branch behind
+its base still merges. `semi-linear` keeps the base a straight line of branches, each closed by its own
 merge commit: the daemon first asks GitHub whether the head already contains the base branch's
 tip, and only then merges with a merge commit pinned to that head, its subject the pull request's
 title and number and its body the pull request's description with images reduced to links. A
