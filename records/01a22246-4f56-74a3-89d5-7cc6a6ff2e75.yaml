@@ -52,7 +52,3 @@ context: |-
   ## Note for the orchestrator
 
   The binding decision on pre-approved tasks (`decisions.md`, the entry beginning "A task can be published pre-approved") names `gh pr merge --rebase`. Once this ships that text is incomplete; recording the amending decision is the owner's act at closeout, not this task's.
-holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
-holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
-holder-node-name: Hallmamac-Max36
-holder-since: 2026-11-28 14:25:11Z
