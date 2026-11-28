@@ -532,9 +532,9 @@ public sealed class StackedParentWatch(
     /// OPEN-time snapshot that a later hand-retarget-and-merge can leave stale (the same reason the
     /// live read above is tried ahead of it) — a freshly observed fact takes precedence over a static
     /// one whenever both are available, and this is the one source below the live read that can still
-    /// be fresh when the live read itself failed. The reverse does NOT hold under this platform's own
-    /// rebase-and-merge method (<c>GitHubPullRequestInspector.cs</c>): a rebase merge gives the
-    /// parent's commits new SHAs on the base, so the parent's own PRE-rebase head is never reachable
+    /// be fresh when the live read itself failed. The reverse does NOT hold under a rebase or squash
+    /// merge (<c>GitHubPullRequestInspector.cs</c>): either lands the parent's work on the base under
+    /// new SHAs, so the parent's own pre-merge head is never reachable
     /// from the base even when the parent's work is genuinely there. This check can only ever prove
     /// the base IN — never prove it out — so a miss here falls through to the next source exactly as a
     /// failed call would, rather than asserting the parent merged elsewhere on evidence that cannot
@@ -871,10 +871,10 @@ public sealed class StackedParentWatch(
                 // Two shapes reach here with such a point already in hand. A merged parent whose
                 // head was never rewritten — a fast-forward or an ordinary merge commit — is vouched
                 // for by the parent's own head, exactly as before: childHoldsParentHead is true, and
-                // the check below confirms that head is on the base's own line. A REBASE merge —
-                // GitHub's own "rebase and merge", the platform's own merge method
-                // (GitHubPullRequestInspector.cs), which gives the parent's commits new SHAs on the
-                // base even when nothing else about them changed — never lands the parent's exact
+                // the check below confirms that head is on the base's own line. A REBASE or SQUASH
+                // merge — GitHub's "rebase and merge" or "squash and merge" (GitHubPullRequestInspector.cs),
+                // either of which lands the parent's work on the base under new SHAs even when nothing
+                // else about it changed — never lands the parent's exact
                 // head on the base at all, so childHoldsParentHead is false here for that shape on
                 // every sweep, including an ordinary one where the child has already been rebased
                 // past the parent once. There the run's own recorded fork point
