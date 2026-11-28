@@ -18,6 +18,11 @@ namespace Hall9k.Domain.Features.Run.Events;
 /// the run exactly where it was (AwaitingReview), so the very next sweep re-inspects the new head
 /// with no extra wiring — GitHub's own check run is the validation, not a local gate here.
 /// </para>
+/// <para>
+/// A semi-linear project's pre-approved pull request that reaches the merge bar behind its base
+/// takes the same attempt, with <see cref="Fallback"/> recording that a fallback parked (or was
+/// abandoned) rather than reopening, and no <see cref="PullRequestConflictObserved"/> follows.
+/// </para>
 /// </summary>
 /// <param name="Succeeded">Whether the rebase applied cleanly onto origin/&lt;base&gt; and was pushed.</param>
 /// <param name="Detail">
@@ -30,4 +35,6 @@ public sealed record PullRequestMechanicalRebaseAttempted(
     bool Succeeded,
     string Detail,
     string? PushedCommit,
-    DateTimeOffset AttemptedAt);
+    DateTimeOffset AttemptedAt,
+    /// <summary>What followed a fallback; null on a clean push, and on every attempt recorded before this field existed, which reads as <see cref="MechanicalRebaseFallback.ReviewLap"/>.</summary>
+    MechanicalRebaseFallback? Fallback = null);

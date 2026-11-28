@@ -2571,6 +2571,7 @@ public sealed class RunAggregateTests
             "Rebased onto origin/main and force-pushed cleanly (new head abc123).");
         run.LastMechanicalRebasePushedCommit.Should().Be("abc123");
         run.LastMechanicalRebaseAt.Should().Be(Now);
+        run.LastMechanicalRebaseFallback.Should().BeNull("a clean push has no fallback");
     }
 
     /// <summary>

@@ -392,6 +392,8 @@ public sealed class RunDetails : IJsonOnDeserialized
     public string? LastMechanicalRebasePushedCommit { get; set; }
     /// <summary>When the last mechanical rebase attempt was made; null until one is.</summary>
     public DateTimeOffset? LastMechanicalRebaseAt { get; set; }
+    /// <summary>What followed the last mechanical rebase's fallback; null on a clean push or an attempt recorded before the fact existed. See <see cref="MechanicalRebaseFallback"/>.</summary>
+    public MechanicalRebaseFallback? LastMechanicalRebaseFallback { get; set; }
     /// <summary>Whether the mandatory final full pass's own pre-flight rebase last found nothing to do (task: a run rebases its branch onto the current base branch); null until one is attempted. See <see cref="Events.RunRebasedOntoBase"/>.</summary>
     public bool? LastPreFinalPassRebaseWasNoOp { get; set; }
     /// <summary>Whether the last non-no-op pre-final-pass rebase needed the recovery session rather than applying cleanly on its own.</summary>
@@ -2107,6 +2109,7 @@ public sealed partial class RunDetailsProjection : SingleStreamProjection<RunDet
         view.LastMechanicalRebaseDetail = @event.Data.Detail;
         view.LastMechanicalRebasePushedCommit = @event.Data.PushedCommit;
         view.LastMechanicalRebaseAt = @event.Data.AttemptedAt;
+        view.LastMechanicalRebaseFallback = @event.Data.Fallback;
     }
 
     // Informational only — see RunAggregate.Apply(StackedPullRequestRetargeted), including why

@@ -132,6 +132,9 @@ public sealed class RunAggregate
     /// <summary>When the last mechanical rebase attempt was made; null until one is.</summary>
     public DateTimeOffset? LastMechanicalRebaseAt { get; private set; }
 
+    /// <summary>What followed the last mechanical rebase's fallback; null on a clean push or an attempt recorded before the fact existed. See <see cref="MechanicalRebaseFallback"/>.</summary>
+    public MechanicalRebaseFallback? LastMechanicalRebaseFallback { get; private set; }
+
     /// <summary>
     /// Whether the mandatory final full pass's own pre-flight rebase last applied — cleanly or
     /// through the recovery session — or found nothing to do (task: a run rebases its branch
@@ -2315,6 +2318,7 @@ public sealed class RunAggregate
         LastMechanicalRebaseDetail = @event.Detail;
         LastMechanicalRebasePushedCommit = @event.PushedCommit;
         LastMechanicalRebaseAt = @event.AttemptedAt;
+        LastMechanicalRebaseFallback = @event.Fallback;
     }
 
     // Informational only, exactly like Apply(PullRequestMechanicalRebaseAttempted) above. The
