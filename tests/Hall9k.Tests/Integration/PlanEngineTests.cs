@@ -336,6 +336,15 @@ public sealed class PlanEngineTests(PostgresFixture postgres) : IClassFixture<Po
         }
     }
 
+    /// <summary>The engine spawns a dispatched session on a background job, so a sweep returns before the spawn is recorded.</summary>
+    private static int SpawnCount(ScriptedRefinement session)
+    {
+        lock (session.Spawns)
+        {
+            return session.Spawns.Count;
+        }
+    }
+
     private async Task SweepUntilAsync(
         PlanEngine engine, Func<Task<bool>> condition, CancellationToken cancellationToken)
     {
@@ -1064,6 +1073,7 @@ public sealed class PlanEngineTests(PostgresFixture postgres) : IClassFixture<Po
 
         await NewEngine(session, processes, NewCommands()).PollOnceAsync(cts.Token);
 
+        await EventuallyAsync(() => Task.FromResult(SpawnCount(session) > 0), cts.Token);
         session.Spawns.Should().ContainSingle().Which.Prompt
             .Should().Contain("do not publish (2 must").And.Contain("already judged this draft").And.NotContain("going to its first challenge");
     }
@@ -1134,6 +1144,7 @@ public sealed class PlanEngineTests(PostgresFixture postgres) : IClassFixture<Po
 
         first.Dispatched.Should().Be(1);
         second.Dispatched.Should().Be(0);
+        await EventuallyAsync(() => Task.FromResult(SpawnCount(session) > 0), cts.Token);
         session.Spawns.Should().ContainSingle().Which.TaskId.Should().Be(older, "the oldest plan goes first");
     }
 
