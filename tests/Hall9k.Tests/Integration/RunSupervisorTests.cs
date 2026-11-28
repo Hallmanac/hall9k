@@ -4352,6 +4352,16 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
             CancellationToken cancellationToken) =>
             throw NeverInvoked();
 
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken) =>

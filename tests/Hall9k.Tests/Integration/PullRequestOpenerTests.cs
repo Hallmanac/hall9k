@@ -1377,6 +1377,16 @@ public sealed class PullRequestOpenerTests(PostgresFixture postgres) : IClassFix
             return Task.CompletedTask;
         }
 
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken) => throw new NotSupportedException("the opener never merges");

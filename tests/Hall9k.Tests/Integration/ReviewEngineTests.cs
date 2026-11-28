@@ -10596,6 +10596,16 @@ public sealed class ReviewEngineTests(PostgresFixture postgres, SeededGitOriginF
             CancellationToken cancellationToken) =>
             throw new InvalidOperationException("closing out on an observed merge re-requests nothing");
 
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken) =>
@@ -10855,6 +10865,16 @@ public sealed class ReviewEngineTests(PostgresFixture postgres, SeededGitOriginF
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, PullRequestReviewer reviewer,
             CancellationToken cancellationToken) =>
             throw NeverInvoked();
+
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
 
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,

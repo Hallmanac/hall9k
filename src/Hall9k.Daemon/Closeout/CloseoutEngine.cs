@@ -20,6 +20,7 @@ using Hall9k.Domain.Features.Tasks.Documents;
 using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Features.Tasks.Handlers;
 using Hall9k.Domain.Features.Tasks.Projections;
+using Hall9k.Domain.Infrastructure.Ids;
 using Hall9k.Domain.Infrastructure.Persistence;
 using Hall9k.Domain.Infrastructure.Storage;
 using Hall9k.Domain.Shared.Exceptions;
@@ -1758,8 +1759,11 @@ public sealed class CloseoutEngine(
                     + "pushed — an empty check rollup is never trusted as \"no CI\" on its own. If this "
                     + $"project genuinely runs no CI, run h9k project set {project.Name} --ci none so "
                     + "future tasks merge past it; otherwise find out why CI never registered a run for "
-                    + "this head. Either way, merge this pull request by hand, or grant another attempt "
-                    + "with h9k pr resolve.",
+                    + "this head. Either way, "
+                    + (project.MergeMethod.IsSemiLinear
+                        ? SemiLinearHandMerge(project)
+                        : "merge this pull request by hand")
+                    + ", or grant another attempt with h9k pr resolve.",
                     now, cancellationToken);
                 return InspectionOutcome.Inspected;
             }
@@ -1782,7 +1786,11 @@ public sealed class CloseoutEngine(
                 "Pre-approved, but this pull request carries more review threads than the provider "
                 + "read can see (GitHub's own 100-thread page cap) — the platform cannot tell whether "
                 + "every thread is actually resolved, and that will not change on its own. Review the "
-                + "threads directly on GitHub and merge it by hand, or turn off pre-approval with "
+                + "threads directly on GitHub and "
+                + (project.MergeMethod.IsSemiLinear
+                    ? SemiLinearHandMerge(project)
+                    : "merge it by hand")
+                + ", or turn off pre-approval with "
                 + "h9k task set-pre-approved off so ordinary human-supervised closeout takes over.",
                 now, cancellationToken);
             return InspectionOutcome.Inspected;
@@ -1801,8 +1809,11 @@ public sealed class CloseoutEngine(
             string parkReason =
                 $"Pre-approved, but Copilot's requested review never arrived within the "
                 + $"{_options.CopilotReviewSettleWindow.TotalHours:0.#}-hour settle window (requested "
-                + $"{pendingSince:u}). Re-request the review by hand, merge without it, or grant "
-                + "another attempt with h9k pr resolve.";
+                + $"{pendingSince:u}). Re-request the review by hand, "
+                + (project.MergeMethod.IsSemiLinear
+                    ? $"merge without it by rebasing this pull request onto {project.BaseBranch} and merging it with a merge commit"
+                    : "merge without it")
+                + ", or grant another attempt with h9k pr resolve.";
             await ParkAsync(session, run, parkReason, now, cancellationToken);
             return InspectionOutcome.Inspected;
         }
@@ -1854,16 +1865,48 @@ public sealed class CloseoutEngine(
             string parkReason =
                 $"Pre-approved merge attempts spent ({task.MechanicalResolutionAttempts}/"
                 + $"{_options.MaxMechanicalResolutionAttempts}): {DescribeAutoMergeFailure(run)}. "
-                + "Merge it by hand, or grant another attempt with h9k pr resolve.";
+                + (project.MergeMethod.IsSemiLinear
+                    ? SemiLinearHandMerge(project, sentenceStart: true)
+                    : "Merge it by hand")
+                + ", or grant another attempt with h9k pr resolve.";
             await ParkAsync(session, run, parkReason, now, cancellationToken);
             return InspectionOutcome.Inspected;
         }
 
+        string? behindBase = null;
         try
         {
-            await inspector.MergeAsync(
-                project.RepositoryPath, task.PullRequestUrl!, run.PullRequestNumber!.Value, snapshot.HeadCommit,
-                cancellationToken);
+            if (project.MergeMethod.IsSemiLinear)
+            {
+                // Semi-linear: GitHub merges with a merge commit, and only a head that already
+                // contains the base tip. A read that cannot answer is a failed attempt, so a
+                // persistent failure ends in the budget-spent park above rather than retrying forever.
+                string headCommit = snapshot.HeadCommit.IsNotBlank()
+                    ? snapshot.HeadCommit
+                    : throw new InvalidOperationException(
+                        "the inspected pull request carried no head commit, so whether it contains the base "
+                        + "tip cannot be read and a merge commit cannot be pinned to it");
+                string baseBranch = snapshot.BaseRefName.IsNotBlank()
+                    ? snapshot.BaseRefName
+                    : project.BaseBranch;
+                if (await inspector.HeadContainsBaseTipAsync(
+                        project.RepositoryPath, task.PullRequestUrl!, baseBranch, headCommit, cancellationToken))
+                {
+                    await inspector.MergeWithMergeCommitAsync(
+                        project.RepositoryPath, task.PullRequestUrl!, run.PullRequestNumber!.Value, headCommit,
+                        cancellationToken);
+                }
+                else
+                {
+                    behindBase = baseBranch;
+                }
+            }
+            else
+            {
+                await inspector.MergeAsync(
+                    project.RepositoryPath, task.PullRequestUrl!, run.PullRequestNumber!.Value, snapshot.HeadCommit,
+                    cancellationToken);
+            }
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -1875,6 +1918,19 @@ public sealed class CloseoutEngine(
                 "Run {RunId}: pre-approved merge attempt failed ({Spent}/{Max}): {Reason}",
                 run.Id, task.MechanicalResolutionAttempts + 1, _options.MaxMechanicalResolutionAttempts,
                 exception.Message);
+            return InspectionOutcome.Inspected;
+        }
+
+        if (behindBase is not null)
+        {
+            // No merge was attempted, so no budget is spent: nothing clears this short of a rebase.
+            await ParkAsync(
+                session, run,
+                $"Pre-approved, but this pull request's branch is behind its base {behindBase}: under the "
+                + "semi-linear merge method the daemon merges only a head that already contains the base "
+                + $"branch's tip. Run h9k pr resolve {DomainId.Short(task.Id)} --rebase to have the branch "
+                + "rebased onto it; a later sweep merges it once its checks pass.",
+                now, cancellationToken);
             return InspectionOutcome.Inspected;
         }
 
@@ -1892,6 +1948,11 @@ public sealed class CloseoutEngine(
             "Task {TaskId}: pre-approved pull request {Url} merged automatically", task.Id, task.PullRequestUrl);
         return InspectionOutcome.MergeObserved;
     }
+
+    /// <summary>What a semi-linear project's park reason tells a person to do instead of a plain hand merge.</summary>
+    private static string SemiLinearHandMerge(ProjectDetails project, bool sentenceStart = false) =>
+        $"{(sentenceStart ? "Rebase" : "rebase")} this pull request onto {project.BaseBranch} and merge it by hand "
+        + "with a merge commit";
 
     /// <summary>The itemized reason a mechanical-resolution park names — the last attempt's own failure, or an honest gap for a stream older than this field.</summary>
     private static string DescribeAutoMergeFailure(RunDetails run) =>

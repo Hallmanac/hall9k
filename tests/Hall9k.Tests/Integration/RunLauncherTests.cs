@@ -87,6 +87,16 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, PullRequestReviewer reviewer,
             CancellationToken cancellationToken) => Task.CompletedTask;
 
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken) => Task.CompletedTask;
@@ -117,6 +127,16 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         public Task RerequestReviewAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, PullRequestReviewer reviewer,
             CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException("the semi-linear merge method is not exercised by these tests");
 
         public Task MergeAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,

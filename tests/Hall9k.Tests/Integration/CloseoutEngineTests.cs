@@ -160,6 +160,38 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
                 : Task.CompletedTask;
         }
 
+        /// <summary>What HeadContainsBaseTipAsync answers; null makes it throw, as a failed compare read would.</summary>
+        public bool? HeadContainsBaseTip { get; set; } = true;
+
+        /// <summary>The (base branch, head commit) pairs HeadContainsBaseTipAsync was asked about, in call order.</summary>
+        public List<(string BaseBranch, string HeadCommit)> BaseTipReads { get; } = [];
+
+        public Task<bool> HeadContainsBaseTipAsync(
+            string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
+            CancellationToken cancellationToken)
+        {
+            BaseTipReads.Add((baseBranch, headCommit));
+            return HeadContainsBaseTip is { } contains
+                ? Task.FromResult(contains)
+                : Task.FromException<bool>(new InvalidOperationException("gh api compare exited 1: Not Found"));
+        }
+
+        /// <summary>The head commit each MergeWithMergeCommitAsync call was pinned to, in call order.</summary>
+        public List<string> MergeCommitHeadCommits { get; } = [];
+
+        /// <summary>Set to make MergeWithMergeCommitAsync fail, as a failed title read or a refused merge would.</summary>
+        public string? MergeCommitFailureMessage { get; set; }
+
+        public Task MergeWithMergeCommitAsync(
+            string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
+            CancellationToken cancellationToken)
+        {
+            MergeCommitHeadCommits.Add(expectedHeadCommit);
+            return MergeCommitFailureMessage is { } message
+                ? Task.FromException(new InvalidOperationException(message))
+                : Task.CompletedTask;
+        }
+
         /// <summary>The base branch each RetargetAsync call was told to move a pull request onto, in call order.</summary>
         public List<string> Retargets { get; } = [];
 
@@ -642,6 +674,201 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         task.State.Should().Be(TaskState.Done, "Done on the observed merge, exactly as for an operator's own merge");
 
         Directory.Exists(worktree.Path).Should().BeFalse("the same worktree/branch reclaim an observed merge always triggers");
+    }
+
+    /// <summary>
+    /// A rebase project's pre-approved merge is the rebase call it always was: the semi-linear
+    /// method's reads (whether the head contains the base tip, the title and description) are never made.
+    /// </summary>
+    [Fact]
+    public async Task A_pre_approved_task_on_a_rebase_project_makes_none_of_the_semi_linear_reads()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+
+        (_, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On);
+
+        FakeInspector inspector = new() { Snapshot = FakeInspector.Quiet() with { HeadCommit = "cafe123" } };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        inspector.MergeAttemptedHeadCommits.Should().Equal(["cafe123"]);
+        inspector.BaseTipReads.Should().BeEmpty("a rebase project never asks whether its head contains the base tip");
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+
+        await using IQuerySession query = store.QuerySession();
+        (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
+    }
+
+    /// <summary>
+    /// A semi-linear project's pre-approved pull request whose head already contains the base tip is
+    /// merged by GitHub with a merge commit pinned to that head, and never through the rebase call.
+    /// </summary>
+    [Fact]
+    public async Task A_pre_approved_task_on_a_semi_linear_project_merges_with_a_merge_commit_once_its_head_contains_the_base_tip()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = "cafe123", BaseRefName = "main" },
+        };
+        CloseoutSweepResult sweep = await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        sweep.MergesObserved.Should().Be(1);
+        inspector.BaseTipReads.Should().Equal([("main", "cafe123")]);
+        inspector.MergeCommitHeadCommits.Should().Equal(["cafe123"], "the merge commit is pinned to the inspected head");
+        inspector.MergeAttempts.Should().Be(0, "a semi-linear project never rebase-merges");
+
+        await using IQuerySession query = store.QuerySession();
+        (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
+        (await query.LoadAsync<TaskListItem>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
+    }
+
+    /// <summary>
+    /// Behind its base, a semi-linear project's pull request is not merged and spends no attempt: it
+    /// parks naming the rebase follow-up, since nothing clears it short of a rebase.
+    /// </summary>
+    [Fact]
+    public async Task A_pre_approved_task_on_a_semi_linear_project_parks_without_spending_an_attempt_when_behind_its_base()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = "cafe123" },
+            HeadContainsBaseTip = false,
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+        inspector.MergeAttempts.Should().Be(0);
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.CloseoutParked);
+        run.ParkedReason.Should().Contain("behind its base main")
+            .And.Contain($"h9k pr resolve {DomainId.Short(taskId)} --rebase");
+        run.LastAutoMergeSucceeded.Should().BeNull("no merge was attempted");
+
+        TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        task.MechanicalResolutionAttempts.Should().Be(0, "a behind branch spends no mechanical-resolution attempt");
+    }
+
+    /// <summary>
+    /// A semi-linear read that cannot answer (the compare call failing, or no head commit to ask
+    /// about) is a failed attempt, so a persistent failure ends in the budget-spent park, worded for
+    /// a merge commit, rather than retrying forever.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_semi_linear_read_that_cannot_answer_is_counted_until_the_budget_parks_it(bool headKnown)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = headKnown ? "cafe123" : null },
+            HeadContainsBaseTip = null,
+        };
+        CloseoutEngine engine = NewEngine(store, node, inspector, worktrees, maxMechanicalResolutionAttempts: 2);
+        await engine.PollOnceAsync(cts.Token);
+        await engine.PollOnceAsync(cts.Token);
+        await engine.PollOnceAsync(cts.Token);
+
+        inspector.MergeCommitHeadCommits.Should().BeEmpty("nothing merges on a sweep that could not read the base tip");
+        inspector.MergeAttempts.Should().Be(0);
+        inspector.BaseTipReads.Should().HaveCount(headKnown ? 2 : 0);
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.CloseoutParked);
+        run.ParkedReason.Should().Contain("2/2")
+            .And.Contain(headKnown ? "Not Found" : "no head commit")
+            .And.Contain("Rebase this pull request onto main and merge it by hand with a merge commit");
+
+        TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        task.MechanicalResolutionAttempts.Should().Be(2);
+    }
+
+    /// <summary>
+    /// A merge-commit call that fails, as a failed title read does inside it, is counted exactly
+    /// the way a refused rebase merge is.
+    /// </summary>
+    [Fact]
+    public async Task A_failed_merge_commit_call_is_counted_as_a_merge_attempt()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = "cafe123" },
+            MergeCommitFailureMessage = "gh pr view 7 --json title,body exited 1: HTTP 502",
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.AwaitingReview);
+        run.LastAutoMergeSucceeded.Should().BeFalse();
+        run.LastAutoMergeFailureReason.Should().Contain("HTTP 502");
+        TaskAggregate task = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        task.MechanicalResolutionAttempts.Should().Be(1);
+
+        await RetireWatchAsync(store, runId, cts.Token);
+    }
+
+    private static async Task<Guid> SeedSemiLinearProjectAsync(
+        DocumentStore store, NodeContext node, string repoPath, CancellationToken cancellationToken)
+    {
+        Guid projectId = DomainId.New();
+        await using IDocumentSession projectSession = store.LightweightSession();
+        ProjectAggregate project = new();
+        ProjectRegistered registered = ProjectDecider.Register(
+            projectId, node.OwnerId, DomainId.New(), $"semi-linear-{projectId:N}", repoPath, null, "main", Now);
+        project.Apply(registered);
+        projectSession.Events.StartStream<ProjectAggregate>(
+            projectId, registered,
+            ProjectDecider.ChangeSettings(
+                project,
+                verifyCommands: Optional<IReadOnlyList<VerifyCommand>>.None,
+                skipPermissions: Optional<bool>.None,
+                contextLinks: Optional<IReadOnlyList<ContextLink>>.None,
+                Now, node.OwnerId,
+                mergeMethod: Optional<MergeMethod>.Of(MergeMethod.SemiLinear)));
+        await projectSession.SaveChangesAsync(cancellationToken);
+        return projectId;
     }
 
     /// <summary>
