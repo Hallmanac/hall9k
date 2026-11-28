@@ -1435,18 +1435,25 @@ public sealed class ReviewEngine(
             return false;
         }
 
-        await ConcludeOnMergedPullRequestAsync(context, run, pullRequestUrl, snapshot.MergedAt, cancellationToken);
+        await ConcludeOnMergedPullRequestAsync(
+            context, run, pullRequestUrl, snapshot.MergedAt, snapshot.HeadCommit, cancellationToken);
         return true;
     }
 
-    /// <summary>A follow-up run's worktree carrying commits the merge never included: the patch and the commit list that name them.</summary>
-    internal readonly record struct StrandedDelta(IReadOnlyList<string> CommitSummaries, string Patch);
+    /// <summary>
+    /// A follow-up run's worktree carrying commits the merge never included: the patch and the
+    /// commit list that name them. <see cref="ComparedByPatchContent"/> says the list came from the
+    /// patch-id fallback rather than GitHub's merged head, the one case a squash merge can read as
+    /// a full stranding.
+    /// </summary>
+    internal readonly record struct StrandedDelta(
+        IReadOnlyList<string> CommitSummaries, string Patch, bool ComparedByPatchContent);
 
     /// <summary>
     /// Whether <see cref="CaptureStrandedDeltaAsync"/> confirmed there was nothing stranded, or
     /// merely failed to find out — the distinction <see cref="ConcludeOnMergedPullRequestAsync"/>
     /// needs before it lets closeout delete this run's worktree and branch. A confirmed-empty
-    /// read (<c>git cherry</c> ran clean and named nothing) makes both safe to delete exactly as
+    /// read (the merged-head listing or <c>git cherry</c> ran clean and named nothing) makes both safe to delete exactly as
     /// before; a failed one (a git error, a thrown exception, a deadline) does not, because the
     /// worktree and branch may be the only place a commit the merge never included still exists.
     /// Internal, not private, alongside <see cref="CaptureStrandedDeltaAsync"/> itself: the same
@@ -1474,16 +1481,32 @@ public sealed class ReviewEngine(
     /// the worktree and branch around rather than deleting the one place an unread commit could
     /// still live.
     /// <para>
-    /// The comparison is by content, never by commit identity: this project rebase-merges
-    /// (docs/concepts.md), so every commit a pull request just landed sits on the base branch
-    /// under a brand-new sha. <c>git cherry</c> is what tells "already landed under a new sha"
-    /// apart from "never landed at all" — it matches each commit reachable from HEAD but not the
-    /// upstream against the upstream's own commits by patch-id, not by sha, so a rebase-merged
-    /// commit reads as landed (<c>-</c>) exactly like an ordinary fast-forwarded one would, and
-    /// only a commit with no equivalent patch upstream reads as stranded (<c>+</c>).
+    /// The comparison is never by the base branch's own commit identities: every merge method
+    /// lands a pull request's commits on the base under new shas (rebase and semi-linear rewrite
+    /// each one, squash folds them all into one). When GitHub reported the head it merged
+    /// (<paramref name="mergedHeadCommit"/>, its <c>headRefOid</c>) and the worktree's HEAD
+    /// contains it, every commit up to that head landed and only the commits after it are
+    /// stranded, whatever the merge method, less any the freshly fetched upstream already
+    /// reaches (a base the worktree merged or fast-forwarded onto after the merge brings in
+    /// commits that are on the base already, this pull request's own landed copies among them). That head is GitHub's own, never the platform's
+    /// recorded push tip, since a push after the merge moves the tip and would hide exactly the
+    /// commit this capture exists to find.
+    /// </para>
+    /// <para>
+    /// Otherwise (the head unreported, malformed, or not in HEAD's history) the comparison falls
+    /// back to content: <c>git cherry</c> matches each commit reachable from HEAD but not the
+    /// upstream against the upstream's own commits by patch-id, so a rebased commit reads as
+    /// landed (<c>-</c>) and only one with no equivalent patch upstream reads as stranded
+    /// (<c>+</c>). That fallback cannot recognise a squash, which is why the delta it produces is
+    /// marked <see cref="StrandedDelta.ComparedByPatchContent"/>.
     /// </para>
     /// </summary>
-    internal async Task<StrandedDeltaCapture> CaptureStrandedDeltaAsync(ReviewContext context, CancellationToken cancellationToken)
+    internal Task<StrandedDeltaCapture> CaptureStrandedDeltaAsync(ReviewContext context, CancellationToken cancellationToken) =>
+        CaptureStrandedDeltaAsync(context, mergedHeadCommit: null, cancellationToken);
+
+    /// <inheritdoc cref="CaptureStrandedDeltaAsync(ReviewContext, CancellationToken)"/>
+    internal async Task<StrandedDeltaCapture> CaptureStrandedDeltaAsync(
+        ReviewContext context, string? mergedHeadCommit, CancellationToken cancellationToken)
     {
         string worktreePath = context.Run.WorktreePath;
         if (worktreePath.IsBlank() || !Directory.Exists(worktreePath))
@@ -1536,22 +1559,34 @@ public sealed class ReviewEngine(
                 }
             }
 
-            ProcessResult cherry = await git("git", ["cherry", "-v", upstream, "HEAD"], worktreePath, cancellationToken);
-            if (cherry.ExitCode != 0)
+            string[]? afterMergedHead = await ReadCommitsAfterMergedHeadAsync(
+                context, git, worktreePath, mergedHeadCommit, upstream, cancellationToken);
+            bool comparedByPatchContent = afterMergedHead is null;
+            string[] strandedShas;
+            if (afterMergedHead is not null)
             {
-                logger.LogWarning(
-                    "Run {RunId}: could not read the worktree's own stranded delta against {Upstream} " +
-                    "(git cherry exit {ExitCode}); treating as unread, not as nothing stranded: {StandardError}",
-                    context.RunId, upstream, cherry.ExitCode, cherry.StandardError);
-                return StrandedDeltaCapture.Failed();
+                strandedShas = afterMergedHead;
+            }
+            else
+            {
+                ProcessResult cherry = await git("git", ["cherry", "-v", upstream, "HEAD"], worktreePath, cancellationToken);
+                if (cherry.ExitCode != 0)
+                {
+                    logger.LogWarning(
+                        "Run {RunId}: could not read the worktree's own stranded delta against {Upstream} " +
+                        "(git cherry exit {ExitCode}); treating as unread, not as nothing stranded: {StandardError}",
+                        context.RunId, upstream, cherry.ExitCode, cherry.StandardError);
+                    return StrandedDeltaCapture.Failed();
+                }
+
+                strandedShas = [.. cherry.StandardOutput
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(line => line.StartsWith('+'))
+                    .Select(line => line[1..].TrimStart().Split(' ', 2)[0])];
             }
 
-            // git cherry -v ran clean above, so an empty list here is confirmed rather than
-            // guessed: HEAD's every commit already has an equivalent patch upstream.
-            string[] strandedShas = [.. cherry.StandardOutput
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(line => line.StartsWith('+'))
-                .Select(line => line[1..].TrimStart().Split(' ', 2)[0])];
+            // Whichever read produced the list ran clean, so an empty one is confirmed rather
+            // than guessed.
             if (strandedShas.Length == 0)
             {
                 return StrandedDeltaCapture.ConfirmedEmpty;
@@ -1577,7 +1612,8 @@ public sealed class ReviewEngine(
                 patch.Append(formatted.StandardOutput);
             }
 
-            return new StrandedDeltaCapture(new StrandedDelta(summaries, patch.ToString()), CaptureFailed: false);
+            return new StrandedDeltaCapture(
+                new StrandedDelta(summaries, patch.ToString(), comparedByPatchContent), CaptureFailed: false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -1586,6 +1622,61 @@ public sealed class ReviewEngine(
                 context.RunId, upstream);
             return StrandedDeltaCapture.Failed();
         }
+    }
+
+    /// <summary>
+    /// The commits on HEAD after the head GitHub merged and not reachable from
+    /// <paramref name="upstream"/>, oldest first, or null when that head
+    /// cannot be used (unreported, not shaped like an object id, or not in HEAD's history, which
+    /// <c>git merge-base --is-ancestor</c> reports as exit 1, or 128 for an object this clone
+    /// lacks) or the listing fails; null sends the caller to its patch-id fallback rather than
+    /// reading as nothing stranded.
+    /// </summary>
+    private async Task<string[]?> ReadCommitsAfterMergedHeadAsync(
+        ReviewContext context, ProcessRunner git, string worktreePath, string? mergedHeadCommit, string upstream,
+        CancellationToken cancellationToken)
+    {
+        if (mergedHeadCommit.IsBlank())
+        {
+            return null;
+        }
+
+        string mergedHead = mergedHeadCommit.Trim();
+        if (!GitArgumentValidation.IsLegalCommitSha(mergedHead))
+        {
+            logger.LogWarning(
+                "Run {RunId}: the merged head GitHub reported ('{Head}') is not a commit id; comparing by patch content instead",
+                context.RunId, GitArgumentValidation.Printable(mergedHead));
+            return null;
+        }
+
+        ProcessResult ancestry = await git(
+            "git", ["merge-base", "--is-ancestor", mergedHead, "HEAD"], worktreePath, cancellationToken);
+        if (ancestry.ExitCode != 0)
+        {
+            logger.LogInformation(
+                "Run {RunId}: the worktree's HEAD does not contain merged head {Head} (git merge-base exit {ExitCode}); " +
+                "comparing by patch content instead",
+                context.RunId, mergedHead, ancestry.ExitCode);
+            return null;
+        }
+
+        // Excluding the upstream as well as the merged head keeps the `git cherry` fallback's own
+        // guarantee: a commit the base already reaches (one a later merge or fast-forward of the
+        // base brought into HEAD) is never read as stranded, whatever the merge method.
+        ProcessResult listed = await git(
+            "git", ["rev-list", "--reverse", "--no-merges", "HEAD", $"^{mergedHead}", $"^{upstream}"],
+            worktreePath, cancellationToken);
+        if (listed.ExitCode != 0)
+        {
+            logger.LogWarning(
+                "Run {RunId}: could not list the commits after merged head {Head} (git rev-list exit {ExitCode}); " +
+                "comparing by patch content instead: {StandardError}",
+                context.RunId, mergedHead, listed.ExitCode, listed.StandardError);
+            return null;
+        }
+
+        return [.. listed.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
     }
 
     /// <summary>
@@ -1687,18 +1778,18 @@ public sealed class ReviewEngine(
     /// </summary>
     private async Task ConcludeOnMergedPullRequestAsync(
         ReviewContext context, RunAggregate run, string pullRequestUrl, DateTimeOffset? mergedAt,
-        CancellationToken cancellationToken)
+        string? mergedHeadCommit, CancellationToken cancellationToken)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
-        StrandedDeltaCapture captured = await CaptureStrandedDeltaAsync(context, cancellationToken);
-        (string PatchFile, string CommitListFile, IReadOnlyList<string> CommitSummaries)? saved = null;
+        StrandedDeltaCapture captured = await CaptureStrandedDeltaAsync(context, mergedHeadCommit, cancellationToken);
+        (string PatchFile, string CommitListFile, StrandedDelta Delta)? saved = null;
         if (captured.Delta is { } delta)
         {
             (string PatchFile, string CommitListFile)? written = await SaveStrandedDeltaAsync(context, delta, cancellationToken);
             if (written is { } writtenFiles)
             {
-                saved = (writtenFiles.PatchFile, writtenFiles.CommitListFile, delta.CommitSummaries);
+                saved = (writtenFiles.PatchFile, writtenFiles.CommitListFile, delta);
             }
         }
 
@@ -1733,7 +1824,8 @@ public sealed class ReviewEngine(
             reLandDraftTaskId = DomainId.New();
             TaskAdded added = ReLandDraftTask.Compose(
                 reLandDraftTaskId.Value, task, context.RunId, context.Run.Branch, pullRequestUrl,
-                files.PatchFile, files.CommitListFile, files.CommitSummaries, now, context.Run.OwnerId);
+                files.PatchFile, files.CommitListFile, files.Delta.CommitSummaries, files.Delta.ComparedByPatchContent,
+                now, context.Run.OwnerId);
             session.Events.StartStream<TaskAggregate>(reLandDraftTaskId.Value, added);
         }
 
