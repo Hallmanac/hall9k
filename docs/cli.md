@@ -796,14 +796,15 @@ watches mints the identical task type a review request does — never a new one 
 own effective speed, capped per repository at ten fresh mints an hour (a mention past the cap holds
 unrecorded and retries on the next sweep once the window rolls); a mention on a pull request a live
 task already covers attaches to it instead, and when that task's report is already parked or it is
-waiting on the pull request, only the fleet's own leader node dispatches a bounded follow-up lap —
+waiting on the pull request, only the node the task is placed on (or, for a task with no placement,
+the fleet's lowest-id node) dispatches a bounded follow-up lap —
 capped at three per task over its lifetime, on a thirty-minute cooldown between laps, and honouring
 the same spend budget an ordinary dispatch does — that reads the tagged comment against the review
 already done and parks an addendum beside the report — walked with the `walk-pr-review-findings`
 skill exactly like the original report, including its own new step: show the drafted reply, take
 edits, and post it only on the owner's explicit go, under their own login, in the exact thread the
-mention came from. A peer node still attaches the mention to the task's own stream but never claims
-it or launches a run; `h9k pr review --since-my-review` is the manual lever it leaves standing. When the comment's author is the pull request's own author and the task is already waiting on the pull request, no lap is dispatched on any node: `h9k status` shows a needs-you row saying the author answered your review, with the reply's first three non-blank lines (at most 300 characters, shown as quoted text), a link to the comment and `h9k pr review <pull-request> --since-my-review`, and the row leaves once the task is Done or Abandoned. A
+mention came from. Every other node still attaches the mention to the task's own stream but never
+claims it or launches a run; `h9k pr review --since-my-review` is the manual lever it leaves standing. When the comment's author is the pull request's own author and the task is already waiting on the pull request, no lap is dispatched on any node: `h9k status` shows a needs-you row saying the author answered your review, with the reply's first three non-blank lines (at most 300 characters, shown as quoted text), a link to the comment and `h9k pr review <pull-request> --since-my-review`, and the row leaves once the task is Done or Abandoned. A
 comment id already handled never fires again, and a comment the install's own login wrote
 never counts. `--auto-pr-review off` silences mentions too; there is no separate switch.
 
@@ -856,6 +857,17 @@ held, `h9k status` shows an informational row naming the leader node and the clo
 never a needs-you row, and `h9kd` logs one line when the hold starts and one when it ends in a mint or
 in a covering task. A node that ranks below a peer which does not watch the project should set the
 hold to `0`, since the peer never mints for it. Mentions are not held.
+
+Every pr-review task the engine queues, from a review request or from a mention, is placed on the
+node that minted it, the same placement `h9k task assign --node` sets, and `h9k task show` names that
+node under "Placed on node". No other node of your fleet claims it from the queue, and a follow-up
+lap dispatches on whichever node the task is placed on when the mention arrives, so moving the task
+with `h9k task assign --node` (or a forced take or a grant) moves its follow-ups too. A task with no
+placement, such as one queued before auto-queued reviews carried one or queued by hand without
+`--node`, falls back to the fleet's lowest-id node for its follow-ups. The trade is that a review
+placed on a node that is down is never picked up by a peer: it waits for that node to come back, or
+for `h9k task assign <id> --node <node>` to move it. A review the membership gate parks carries no
+placement, and queueing it by hand places it only when `h9k task queue --node` names a node.
 
 One pr-review task per pull request per install stays waiting on it until it merges or closes,
 whether or not anything was ever posted to it (Decisions Log #178, amending #160):

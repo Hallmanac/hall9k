@@ -889,13 +889,17 @@ request's. A fresh mint from a mention is also capped, per repository, at ten an
 past the cap holds unrecorded rather than minting, and the very next sweep past the window retries
 it. A mention on a pull request a live task already covers attaches to it instead of minting
 a second one; when that task's report is already parked or it is waiting on the pull request, only
-the fleet's own leader node dispatches a bounded follow-up lap — capped at three per task over its
+the node the task is placed on dispatches a bounded follow-up lap (the fleet's lowest-id node, for a
+task with no placement) — capped at three per task over its
 lifetime, on a thirty-minute cooldown between laps, and honouring the same spend budget an ordinary
 dispatch does — that reads the tagged comment against the review already done and parks an addendum
 beside the report, naming the pull request, who tagged the install, and the first line of their
-comment in the needs-you line itself. A peer node still attaches the mention to the task's own
+comment in the needs-you line itself. Every other node still attaches the mention to the task's own
 stream, but never claims it or launches a run, naming `h9k pr review --since-my-review` as the
-manual lever instead. The one mention that never dispatches a lap at all is the pull request's own
+manual lever instead. Every pr-review task the engine queues, from either trigger, is placed on the
+node that minted it, so no other node of the owner's fleet claims it from the queue; a review placed
+on a node that is down waits for that node, or for `h9k task assign --node` to move it, rather than
+being picked up by a peer. The one mention that never dispatches a lap at all is the pull request's own
 author answering your review on a task already waiting on it: it is recorded with its own outcome,
 not counted toward the cap, and shown as a needs-you row with the reply's first three non-blank lines
 (at most 300 characters, quoted as text, never in a prompt), a link to the comment and
