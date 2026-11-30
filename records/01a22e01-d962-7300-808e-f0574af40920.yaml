@@ -1,0 +1,51 @@
+hall9k-task-record: 1
+task-id: 01a22e01-d962-7300-808e-f0574af40920
+project: hall9k
+type: feature
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#907
+objective: Every pr-review task the auto PR review engine queues, from a review request or from a mention, is placed on the node that minted it, so no other node of the owner's fleet claims it from the queue, and a mention follow-up lap dispatches only on the node the task is currently placed on, falling back to the lowest-id fleet node only for a task with no placement.
+criteria:
+  - |-
+    A pr-review task the engine queues from a review request is placed on the node that minted it at every speed that mints (normal, first, and now, including a now-speed mint deferred to the queue): `h9k task show` on it names the minting node under "Placed on node", and a peer node of the same owner shows the same placement once the task has replicated.
+  - A pr-review task the engine queues from a mention, by the ordinary mint and by the answer-only mint, is placed on the node that minted it in the same way.
+  - |-
+    A second node of the same owner's fleet never claims an auto-queued pr-review task placed on another node: its dispatcher skips the task as placed elsewhere, exactly as it already skips a task placed by `h9k task assign --node`.
+  - |-
+    A task the membership gate parks at mint is unchanged: it is still published and held without being queued, it carries no placement, and queueing it by hand behaves as it does today (it is placed only when `h9k task queue --node` names a node).
+  - |-
+    When a mention attaches to an existing pr-review task that is placed on a node, the placement replaces today's fleet-leader check: the placed node goes on to dispatch the follow-up lap, subject to the same cutoff, setting, membership, cap, cooldown, spend-budget, and launch-hold checks as today, whether or not it has the lowest id in the fleet. Every other node of the fleet records the mention without dispatching, and the recorded detail on those nodes says the task is placed on another node and names `h9k pr review --since-my-review` as the manual lever.
+  - When the placement changes after mint (through `h9k task assign --node`, a forced take, or a grant), the next follow-up lap follows the task's current placement, not the node that minted it.
+  - |-
+    A pr-review task with no placement (one queued before this change, or created or queued by hand without `--node`) keeps today's follow-up behaviour: only the lowest-id node of the fleet dispatches, and an unknowable fleet still reads as leader.
+  - |-
+    The follow-up dispatch rule is covered by pure tests beside the existing `IsFleetLeader` tests for each of these cases: a task placed on this node while a peer has the lowest id; a task placed on a peer while this node has the lowest id; an unplaced task with this node leading; an unplaced task with a peer leading; and an unplaced task with an unknowable fleet. Each mint path's placement (review request, mention, and answer-only mention) is covered by an engine test.
+  - The user docs that describe follow-up laps as leader-only (`docs/cli.md`, `docs/operations.md`, `docs/scope.md`) say instead that an auto-queued review is placed on the node that minted it, that a follow-up lap dispatches on the node the task is placed on with the lowest-id node as the fallback for an unplaced task, and that a review placed on a node that is down waits for that node or for `h9k task assign --node` rather than being picked up by a peer.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/4af40920-every-pr-review-task-the-auto
+published: 2026-11-30 20:22:32Z
+context: |-
+  ## Why
+
+  On 2026-11-17 two nodes of one owner's fleet both minted every pending review for a project, then claimed each other's surviving tasks from the shared queue, so runs were superseded mid-review. Auto-queued pr-review tasks are assigned to the owner with no node placement, so every node of that owner treats them as candidates. Placement already exists and is enforced by the dispatcher; the engine simply never sets it. This task makes a review live on the node that minted it. It is the base the plan's node-local opt-out builds on: without placement, an opted-out node would still claim reviews its peer minted.
+
+  Read the discovery report for the reasoning and the code walk: `ideas/b17e2587-per-node-auto-pr-review-opt-out-let-one-node-in-an-owner-s-f/workspace/discovery-cbad537c.md` under the project home (section "What I checked against the code", items 4 to 6).
+
+  ## Where the change lands (checked at da39832ab)
+
+  - `src/Hall9k.Daemon/AutoPrReview/AutoPrReviewEngine.cs:1417` (review-request mint) and `:2726` (mention mint) call `TaskDecider.Assign` without its existing `placedOnNodeId` parameter (`src/Hall9k.Domain/Features/Tasks/Handlers/TaskDecider.cs:1352-1360`). Passing the minting node's id is the mint half.
+  - The membership-gate park branches just above each of those calls return before `Assign`; they stay as they are.
+  - `AutoPrReviewObservation.IsFleetLeader` (`AutoPrReviewEngine.cs:151`) is the follow-up gate, applied at `:2437` before `TaskDecider.ClaimForMentionFollowUp`. That claim, like `ClaimDeliberately`, does not check placement, so the gate in the engine is the only thing deciding which node dispatches a lap. The task's aggregate is loaded there as `task` (`AutoPrReviewEngine.cs:2325`), at the stream version the follow-up claim appends against, so the gate reads `task.PlacedOnNodeId` (`TaskAggregate.cs:837`); `existing` at that point is the `TaskListItem` board row, which mirrors placement but is not the fenced read.
+  - Placement semantics are recorded in the decisions store (the entry on `h9k task assign --node`): the dispatcher's queue pre-filter and `TaskDecider.Claim` both honour `PlacedOnNodeId` through `TaskDecider.IsPlacedOnThisNode`, and a forced take or a grant rewrites an existing placement to the new holder's node. Nothing new is needed there.
+  - The replication inbox accepts a `TaskAssigned` whose placement names a node in the sender's own fleet (`src/Hall9k.Connectors/Replication/EventReplicationInbox.cs:2155`); the minting node is the sender, so the placed mint replicates as today.
+
+  ## Out of scope
+
+  - A per-node opt-out switch: that is the plan's sibling draft, which builds on this one.
+  - Hand-off of a review between nodes or members: also a sibling draft.
+  - Duplicate minting. Placement stops cross-node claiming, not two nodes minting the same review: when a long-pending request first becomes mintable, the mint hold (measured from GitHub's requested-at time) can already be over on every node, and `PullRequestReviewDuplicateConvergence` still abandons the younger twin. Note for the orchestrator: the discovery parked this mint-hold behaviour as its own idea, worth capturing separately.
+  - A placed task whose node has left the fleet gets no follow-up lap automatically; `h9k task assign --node` and `h9k pr review --since-my-review` remain the levers.
+  - A queued or requeued review placed on a node that is down is not claimed by a peer: placement trades the automatic cross-node pickup an unplaced task has (`TaskAggregate.cs:2191-2195`) for the guarantee that no peer claims it. `h9k task assign --node` moves it, and the docs say so.
