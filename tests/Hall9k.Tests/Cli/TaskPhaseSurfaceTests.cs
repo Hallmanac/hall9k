@@ -1057,6 +1057,27 @@ public sealed class TaskPhaseSurfaceTests
     }
 
     /// <summary>
+    /// A replay conflict, a branch GitHub reads as mergeable that cannot be replayed commit by
+    /// commit onto its base, is never described as conflicting with its base.
+    /// </summary>
+    [Fact]
+    public void A_replay_conflict_is_not_described_as_conflicting_with_its_base()
+    {
+        Guid runId = DomainId.New();
+        string pullRequest = "https://github.com/x/y/pull/24";
+        RunDetails open = StatusFixtures.Run(runId, RunState.Conflicting, sessionProcessId: null, pullRequestNumber: 24);
+        RunDetails replay = StatusFixtures.Run(runId, RunState.Conflicting, sessionProcessId: null, pullRequestNumber: 24);
+        replay.LastConflictWasReplay = true;
+
+        StatusFixtures.Compose(StatusFixtures.Task(TaskState.Done, runId, pullRequest), open)
+            .Phase.Detail.Should().Be("conflicts with its base branch; a rebase follow-up is on the way");
+        StatusFixtures.Compose(StatusFixtures.Task(TaskState.Done, runId, pullRequest), replay)
+            .Phase.Detail.Should().Be(
+                "cannot be replayed commit by commit onto its base, though GitHub reports it mergeable; "
+                + "a rebase follow-up is on the way");
+    }
+
+    /// <summary>
     /// The post-PR review watcher's own readings (origin: PR #50 sat Delivered for 23
     /// minutes with a landed Copilot review nobody had read before the merge), each rendered on
     /// the Delivered phase line — never as a new task lifecycle status. AttentionComposer draws

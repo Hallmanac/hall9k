@@ -24,6 +24,17 @@ public sealed class OrchestratorFeedSkipLineTests
     });
 
     [Fact]
+    public void A_replay_conflict_is_not_described_as_conflicting_with_its_base()
+    {
+        OrchestratorFeedDescription.Of(new PullRequestConflictObserved(RunId, Now))
+            .Should().Be("the pull request conflicts with its base branch");
+        OrchestratorFeedDescription.Of(new PullRequestConflictObserved(RunId, Now, ReplayConflict: true))
+            .Should().Be(
+                "the pull request's branch could not be replayed commit by commit onto its base, though GitHub "
+                + "reports it mergeable");
+    }
+
+    [Fact]
     public void An_override_names_who_what_and_the_humans_own_reason()
     {
         string? line = OrchestratorFeedDescription.Of(

@@ -587,7 +587,9 @@ internal static class TaskPhaseComposer
                 ChecksDetail(run)),
             "ReviewPending" => new TaskPhase($"watching {pullRequest}", SessionLiveness.NotApplicable, Threads(run)),
             "Conflicting" => new TaskPhase($"watching {pullRequest}", SessionLiveness.NotApplicable,
-                "conflicts with its base branch; a rebase follow-up is on the way"),
+                run.LastConflictWasReplay
+                    ? "cannot be replayed commit by commit onto its base, though GitHub reports it mergeable; a rebase follow-up is on the way"
+                    : "conflicts with its base branch; a rebase follow-up is on the way"),
             "CloseoutParked" => new TaskPhase($"watching {pullRequest} — automatic follow-ups stopped",
                 SessionLiveness.NotApplicable, "the monitor still watches for the merge"),
             // Every run failure or kill records one of these two states, not only the pull

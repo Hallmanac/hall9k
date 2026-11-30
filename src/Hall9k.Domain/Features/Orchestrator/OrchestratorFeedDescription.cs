@@ -237,6 +237,8 @@ public static class OrchestratorFeedDescription
             ReviewFeedbackReceived feedback =>
                 $"{Count(feedback.UnresolvedThreadCount, "unresolved review thread")} observed on the pull request",
             PullRequestUpdated updated => $"pull request #{updated.PullRequestNumber} updated with new commits",
+            PullRequestConflictObserved { ReplayConflict: true } =>
+                "the pull request's branch could not be replayed commit by commit onto its base, though GitHub reports it mergeable",
             PullRequestConflictObserved => "the pull request conflicts with its base branch",
             PullRequestClosed => "the pull request was closed without merging",
             RunPhaseDelegated delegated =>

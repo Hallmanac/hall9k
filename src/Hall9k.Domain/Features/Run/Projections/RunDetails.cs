@@ -394,6 +394,8 @@ public sealed class RunDetails : IJsonOnDeserialized
     public DateTimeOffset? LastMechanicalRebaseAt { get; set; }
     /// <summary>What followed the last mechanical rebase's fallback; null on a clean push or an attempt recorded before the fact existed. See <see cref="MechanicalRebaseFallback"/>.</summary>
     public MechanicalRebaseFallback? LastMechanicalRebaseFallback { get; set; }
+    /// <summary>Whether the last conflict observed was a replay conflict rather than GitHub's CONFLICTING read. See <see cref="PullRequestConflictObserved.ReplayConflict"/>.</summary>
+    public bool LastConflictWasReplay { get; set; }
     /// <summary>Whether the mandatory final full pass's own pre-flight rebase last found nothing to do (task: a run rebases its branch onto the current base branch); null until one is attempted. See <see cref="Events.RunRebasedOntoBase"/>.</summary>
     public bool? LastPreFinalPassRebaseWasNoOp { get; set; }
     /// <summary>Whether the last non-no-op pre-final-pass rebase needed the recovery session rather than applying cleanly on its own.</summary>
@@ -2100,6 +2102,7 @@ public sealed partial class RunDetailsProjection : SingleStreamProjection<RunDet
     public void Apply(IEvent<PullRequestConflictObserved> @event, RunDetails view)
     {
         view.State = RunState.Conflicting;
+        view.LastConflictWasReplay = @event.Data.ReplayConflict;
     }
 
     // Informational only — see RunAggregate.Apply(PullRequestMechanicalRebaseAttempted).
