@@ -49,3 +49,7 @@ context: |-
   - Duplicate minting. Placement stops cross-node claiming, not two nodes minting the same review: when a long-pending request first becomes mintable, the mint hold (measured from GitHub's requested-at time) can already be over on every node, and `PullRequestReviewDuplicateConvergence` still abandons the younger twin. Note for the orchestrator: the discovery parked this mint-hold behaviour as its own idea, worth capturing separately.
   - A placed task whose node has left the fleet gets no follow-up lap automatically; `h9k task assign --node` and `h9k pr review --since-my-review` remain the levers.
   - A queued or requeued review placed on a node that is down is not claimed by a peer: placement trades the automatic cross-node pickup an unplaced task has (`TaskAggregate.cs:2191-2195`) for the guarantee that no peer claims it. `h9k task assign --node` moves it, and the docs say so.
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-11-30 20:22:58Z
