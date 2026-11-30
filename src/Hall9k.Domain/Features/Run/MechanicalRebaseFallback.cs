@@ -7,13 +7,14 @@ namespace Hall9k.Domain.Features.Run;
 /// What closeout did after a mechanical rebase fell back, recorded on
 /// <see cref="Events.PullRequestMechanicalRebaseAttempted"/> so <c>h9k task show</c> reads it as a
 /// fact rather than inferring it from the detail text. The conflict path always takes the review
-/// lap; a semi-linear project's behind-base rebase at the merge bar parks instead, or abandons the
-/// attempt untouched when the task moved while it waited for the repository lock.
+/// lap. A semi-linear project's behind-base rebase at the merge bar takes it too when the rebase
+/// stopped on a conflict (a replay conflict); otherwise it parks, or abandons the attempt untouched
+/// when the task moved while it waited for the repository lock.
 /// </summary>
 [JsonConverter(typeof(MechanicalRebaseFallbackJsonConverter))]
 public sealed record MechanicalRebaseFallback
 {
-    /// <summary>The conflict path's fallback: the task reopens for a rebase follow-up. Every attempt recorded before this field existed reads as this.</summary>
+    /// <summary>The conflict path's fallback, and a behind-base rebase's that stopped on a conflict: the task reopens for a rebase follow-up. Every attempt recorded before this field existed reads as this.</summary>
     public static readonly MechanicalRebaseFallback ReviewLap = new("review-lap");
 
     /// <summary>A behind-base rebase that could not be completed: the run parked for a hand rebase.</summary>
