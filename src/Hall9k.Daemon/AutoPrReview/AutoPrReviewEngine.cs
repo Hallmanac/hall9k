@@ -1414,8 +1414,10 @@ public sealed class AutoPrReviewEngine(
                 "published and held but not queued by the membership gate — h9k task queue to run it", actor);
         }
 
+        // Placed on the minting node, so no peer of this owner's fleet claims it from the shared queue.
         TaskAssigned assigned = TaskDecider.Assign(
-            task, node.OwnerId, dependencies: [], now, node.OwnerId, ownerRootFingerprint);
+            task, node.OwnerId, dependencies: [], now, node.OwnerId, ownerRootFingerprint,
+            placedOnNodeId: Optional<Guid?>.Of(node.NodeId));
         task.Apply(assigned);
         events.Add(assigned);
 
@@ -2723,8 +2725,10 @@ public sealed class AutoPrReviewEngine(
                 taskId, "published and held but not queued by the membership gate — h9k task queue to run it");
         }
 
+        // Placed on the minting node, so no peer of this owner's fleet claims it from the shared queue.
         TaskAssigned assigned = TaskDecider.Assign(
-            task, node.OwnerId, dependencies: [], now, node.OwnerId, ownerRootFingerprint);
+            task, node.OwnerId, dependencies: [], now, node.OwnerId, ownerRootFingerprint,
+            placedOnNodeId: Optional<Guid?>.Of(node.NodeId));
         task.Apply(assigned);
         events.Add(assigned);
 

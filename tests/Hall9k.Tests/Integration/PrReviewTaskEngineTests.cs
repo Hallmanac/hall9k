@@ -901,6 +901,8 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             secondStream.Select(recorded => recorded.Data).OfType<TaskRevised>().Should().ContainSingle(
                 revised => revised.QueuePriority.HasValue && revised.QueuePriority.Value,
                 "a Now candidate beyond the cap still takes the queue-first marker rather than waiting a full poll interval");
+            second.PlacedOnNodeId.Should().Be(node.NodeId, "a Now mint deferred to the queue is placed on its minting node too");
+            first.PlacedOnNodeId.Should().Be(node.NodeId);
         }
         finally
         {
@@ -3532,6 +3534,49 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             row.NeedsYou.Should().BeFalse("a busy login is not nagged for work the daemon is already doing");
             row.Markup.Should().Contain($"a review of {repository}#{number} was requested of brian");
             row.Markup.Should().Contain("is created and reviewing");
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// A review the engine queues is placed on the node that minted it at every speed that mints,
+    /// so no peer of the owner's fleet claims it from the shared queue.
+    /// </summary>
+    [Theory]
+    [InlineData("normal", 9511)]
+    [InlineData("first", 9512)]
+    [InlineData("now", 9513)]
+    public async Task A_review_request_mint_is_placed_on_the_minting_node(string speed, int number)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        string repository = $"acme/placement-{speed}-test";
+
+        await SeedProjectAsync(
+            store, node, projectId, $"auto-pr-review-placement-{speed}", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.Of(AutoPrReviewSpeed.Parse(speed)), cts.Token);
+
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), OneRequestedPullRequest(repository, number, Now.AddMinutes(5)),
+            new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            await using IQuerySession query = store.QuerySession();
+            TaskListItem minted = (await query.Query<TaskListItem>()
+                .Where(task => task.ProjectId == projectId).ToListAsync(cts.Token)).Single();
+            minted.PlacedOnNodeId.Should().Be(node.NodeId);
+
+            IReadOnlyList<JasperFx.Events.IEvent> stream = await query.Events.FetchStreamAsync(minted.Id, token: cts.Token);
+            stream.Select(recorded => recorded.Data).OfType<TaskAssigned>().Should().ContainSingle()
+                .Which.PlacedOnNodeId.Should().Be(Optional<Guid?>.Of(node.NodeId));
         }
         finally
         {
