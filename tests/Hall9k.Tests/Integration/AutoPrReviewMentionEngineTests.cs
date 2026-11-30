@@ -431,7 +431,8 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
             Options.Create(new DaemonOptions()));
         return new RunSupervisor(store, node, processes, verification, review, prReview, spike,
             new PullRequestOpener(store, NullLogger<PullRequestOpener>.Instance),
-            primarySessionResumer, launchHold, Options.Create(new DaemonOptions()), NullLogger<RunSupervisor>.Instance);
+            primarySessionResumer, launchHold, FakeHostStartClock.NeverRestarted(), Options.Create(new DaemonOptions()),
+            NullLogger<RunSupervisor>.Instance);
     }
 
     /// <summary>

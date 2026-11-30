@@ -197,6 +197,7 @@ foreach (string message in DaemonOptionsBinding.DescribeConfigurationSourcesTheR
 builder.Services.AddSingleton(new DaemonConnection(connectionString));
 builder.Services.AddSingleton<NodeContext>();
 builder.Services.AddSingleton(ProcessManagers.ForCurrentPlatform());
+builder.Services.AddSingleton<IHostStartClock, OperatingSystemHostStartClock>();
 builder.Services.AddSingleton<IWorktreeManager, GitWorktreeManager>();
 builder.Services.AddSingleton<ILedger, GitLedger>();
 builder.Services.AddSingleton<ILedgerChainReader, GitLedgerChainReader>();

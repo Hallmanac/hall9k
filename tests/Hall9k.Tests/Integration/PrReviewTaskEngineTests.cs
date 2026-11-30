@@ -243,7 +243,8 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         RunSupervisor supervisor = new(
             store, node, processes, verification, review, prReview, spike,
             new PullRequestOpener(store, NullLogger<PullRequestOpener>.Instance), primarySessionResumer,
-            launchHold, Options.Create(new DaemonOptions()), NullLogger<RunSupervisor>.Instance);
+            launchHold, FakeHostStartClock.NeverRestarted(), Options.Create(new DaemonOptions()),
+            NullLogger<RunSupervisor>.Instance);
         BlockerContextAssembler blockerContext = new(
             store, new ClaudeExecutor(NullLogger<ClaudeExecutor>.Instance, processes, Options.Create(new DaemonOptions()), SessionContainment.Off),
             processes, Options.Create(new DaemonOptions()), NullLogger<BlockerContextAssembler>.Instance);
@@ -3369,7 +3370,8 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             Options.Create(new DaemonOptions()));
         return new RunSupervisor(store, node, processes, verification, review, prReview, spike,
             new PullRequestOpener(store, NullLogger<PullRequestOpener>.Instance),
-            primarySessionResumer, launchHold, Options.Create(new DaemonOptions()), NullLogger<RunSupervisor>.Instance);
+            primarySessionResumer, launchHold, FakeHostStartClock.NeverRestarted(), Options.Create(new DaemonOptions()),
+            NullLogger<RunSupervisor>.Instance);
     }
 
     // -------------------------------------------------------------------------------------
