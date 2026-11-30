@@ -3511,7 +3511,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
                 .Should().HaveCount(1, "exactly one Info line per pull request is what a log tail can rely on");
             logger.InformationLines.Should().ContainSingle(line =>
                 line.Contains($"{repository}#{number}")
-                && line.Contains("auto pr-review is on here (normal, default)")
+                && line.Contains("auto pr-review is on here (team normal (default); this node on (default))")
                 && line.Contains("is created and reviewing"),
                 "the line names the pull request, the project, the setting and the outcome");
 
@@ -3633,6 +3633,149 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         row.Markup.Should().Contain($"h9k project set {projectName} --auto-pr-review normal");
     }
 
+    /// <summary>Records this node's own <c>--auto-pr-review-here</c> switch for a project, the node-scoped half only.</summary>
+    private static async Task SwitchAutoPrReviewHereAsync(
+        DocumentStore store, Guid projectId, Guid ownerId, bool on, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = store.LightweightSession();
+        ProjectAggregate project = (await session.Events.AggregateStreamAsync<ProjectAggregate>(projectId, token: cancellationToken))!;
+        ProjectSettingsChanged changed = ProjectDecider.ChangeSettings(
+            project, Optional<IReadOnlyList<VerifyCommand>>.None, Optional<bool>.None,
+            Optional<IReadOnlyList<ContextLink>>.None, DateTimeOffset.UtcNow, ownerId,
+            autoPrReviewHere: Optional<bool>.Of(on));
+        ProjectTeamSettingsChanged.From(changed).Should().BeNull("the switch alone touches no team field");
+        session.Events.Append(projectId, changed);
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// This node's own switch off, with the team speed on: the request is recorded under its own
+    /// outcome, the log line and the status row say it is off on this node and name the command that
+    /// turns it back on here, and turning it back on mints the still-standing request on the next sweep.
+    /// </summary>
+    [Fact]
+    public async Task A_node_switched_off_records_the_request_without_minting_and_mints_once_switched_back_on()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/off-on-this-node-test";
+        const int number = 9611;
+        const string projectName = "auto-pr-review-off-on-this-node";
+
+        await SeedProjectAsync(
+            store, node, projectId, projectName, repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.None, cts.Token);
+        await SwitchAutoPrReviewHereAsync(store, projectId, node.OwnerId, on: false, cts.Token);
+
+        ListLogger<AutoPrReviewEngine> logger = new();
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), OneRequestedPullRequest(repository, number, Now.AddMinutes(5)),
+            new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), logger);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+            await engine.PollOnceAsync(cts.Token);
+
+            await using (IQuerySession query = store.QuerySession())
+            {
+                (await query.Query<TaskListItem>().Where(task => task.ProjectId == projectId).ToListAsync(cts.Token))
+                    .Should().BeEmpty("this node is switched out of automatic reviews for the project");
+
+                ObservedReviewRequest observed = (await query.LoadAsync<ObservedReviewRequest>(
+                    ObservedReviewRequest.ComputeId(node.NodeId, projectId, repository, number, "brian"), cts.Token))!;
+                observed.Outcome.Should().Be(ReviewRequestOutcome.HeldOffOnThisNode);
+                observed.Outcome.Should().NotBe(ReviewRequestOutcome.HeldSettingOff);
+
+                AutoPrReviewSetting setting = await AutoPrReviewSetting.ResolveAsync(query, projectId, cts.Token);
+                setting.Speed.Should().Be(AutoPrReviewSpeed.Normal, "the team speed is untouched");
+                setting.Recorded.Should().BeFalse();
+            }
+
+            logger.InformationLines.Where(line => line.Contains($"{repository}#{number}")).Should().ContainSingle(
+                "one line per pull request, not one per tick")
+                .Which.Should().Contain("auto pr-review is off on this node")
+                .And.Contain($"h9k project set {projectName} --auto-pr-review-here on");
+
+            ReviewRequestRow held = (await RowForAsync(store, repository, number, Now.AddMinutes(10), cts.Token))!;
+            held.NeedsYou.Should().BeTrue();
+            held.Markup.Should().Contain("auto pr-review is off on this node")
+                .And.Contain($"h9k project set {projectName} --auto-pr-review-here on");
+
+            await SwitchAutoPrReviewHereAsync(store, projectId, node.OwnerId, on: true, cts.Token);
+            await engine.PollOnceAsync(cts.Token);
+
+            await using (IQuerySession query = store.QuerySession())
+            {
+                TaskListItem minted = (await query.Query<TaskListItem>()
+                    .Where(task => task.ProjectId == projectId).ToListAsync(cts.Token)).Single();
+                minted.PlacedOnNodeId.Should().Be(node.NodeId);
+                ObservedReviewRequest observed = (await query.LoadAsync<ObservedReviewRequest>(
+                    ObservedReviewRequest.ComputeId(node.NodeId, projectId, repository, number, "brian"), cts.Token))!;
+                observed.Outcome.Should().Be(ReviewRequestOutcome.TaskCreated);
+                observed.TaskId.Should().Be(minted.Id);
+            }
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// The opted-in node when the opted-out one sorts lowest: the opted-out node's switch lives in its
+    /// own database, so the opted-in node still sees the lower peer and waits out its own mint hold
+    /// before minting, exactly as it does today.
+    /// </summary>
+    [Fact]
+    public async Task An_opted_in_node_still_waits_out_its_mint_hold_when_the_lowest_peer_never_mints()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/opted-in-follower-test";
+        const int number = 9612;
+        DateTimeOffset requestedAt = SecondsAgo(30);
+
+        await SeedProjectAsync(
+            store, node, projectId, "auto-pr-review-opted-in-follower", repository,
+            DateTimeOffset.UtcNow.AddDays(-2), DateTimeOffset.UtcNow.AddDays(-1), Optional<AutoPrReviewSpeed>.None, cts.Token);
+        // This node's own explicit on, the side of the fleet that reviews.
+        await SwitchAutoPrReviewHereAsync(store, projectId, node.OwnerId, on: true, cts.Token);
+        EnrolledNodeSnapshots snapshots = FleetOfThisNodeAnd(projectId, node, LowerRankedPeer);
+        ProcessRunner gh = OneRequestedPullRequest(repository, number, requestedAt);
+
+        try
+        {
+            await NewHoldingEngine(store, node, gh, new ListLogger<AutoPrReviewEngine>(), snapshots).PollOnceAsync(cts.Token);
+
+            await using (IQuerySession query = store.QuerySession())
+            {
+                (await query.Query<TaskListItem>().Where(task => task.ProjectId == projectId).CountAsync(cts.Token))
+                    .Should().Be(0);
+                (await query.LoadAsync<ObservedReviewRequest>(
+                    ObservedReviewRequest.ComputeId(node.NodeId, projectId, repository, number, "brian"), cts.Token))!
+                    .Outcome.Should().Be(ReviewRequestOutcome.HeldForPeer);
+            }
+
+            await NewHoldingEngine(store, node, gh, new ListLogger<AutoPrReviewEngine>(), snapshots, holdSeconds: 0)
+                .PollOnceAsync(cts.Token);
+
+            await using (IQuerySession query = store.QuerySession())
+            {
+                (await query.Query<TaskListItem>().Where(task => task.ProjectId == projectId).CountAsync(cts.Token))
+                    .Should().Be(1, "once its hold is over the opted-in node mints what the lowest peer never will");
+            }
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
     /// <summary>
     /// The no-backfill guard: a request GitHub recorded before a newly registered project's own
     /// cutoff never starts a task on its own, even with the setting on by default. This is the
@@ -3740,9 +3883,9 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             ReviewRequestPaneContents pane = await ReviewRequestPane.ComposeAllAsync(query, rows, Now, cts.Token);
 
             pane.SettingLines.Should().ContainSingle(line =>
-                line.Contains($"'{defaultProjectName}'") && line.Contains("normal, default"));
+                line.Contains($"'{defaultProjectName}'") && line.Contains("team normal (default); this node on (default)"));
             pane.SettingLines.Should().ContainSingle(line =>
-                line.Contains($"'{offProjectName}'") && line.Contains("off, explicit")
+                line.Contains($"'{offProjectName}'") && line.Contains("team off (explicit); this node on (default)")
                 && line.Contains($"h9k project set {offProjectName} --auto-pr-review normal"));
 
             ProjectDetails defaultProject = (await query.LoadAsync<ProjectDetails>(defaultProjectId, cts.Token))!;

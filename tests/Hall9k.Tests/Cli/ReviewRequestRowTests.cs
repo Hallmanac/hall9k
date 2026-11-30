@@ -39,6 +39,95 @@ public sealed class ReviewRequestRowTests
         row.Markup.Should().Contain("h9k project set sample-project --auto-pr-review normal");
     }
 
+    private static readonly AutoPrReviewSetting OffOnThisNode =
+        new(AutoPrReviewSpeed.Normal, Recorded: false, OnHere: false, HereRecorded: true);
+
+    [Fact]
+    public void A_request_held_off_on_this_node_asks_the_operator_and_names_the_switch_not_the_team_speed()
+    {
+        ReviewRequestRow row = ReviewRequestPane.Compose(
+            Observed(ReviewRequestOutcome.HeldOffOnThisNode, Now.AddMinutes(-5)),
+            "sample-project", OffOnThisNode, covering: null, Now);
+
+        row.NeedsYou.Should().BeTrue();
+        row.Markup.Should().Contain("auto pr-review is off on this node");
+        row.Markup.Should().Contain("h9k task add --project sample-project --from-pr 2033");
+        row.Markup.Should().Contain("h9k project set sample-project --auto-pr-review-here on");
+        row.Markup.Should().NotContain("--auto-pr-review normal", "the team speed is already on");
+    }
+
+    /// <summary>Re-graded at render: a row recorded while the node was on reads off once the switch is turned off.</summary>
+    [Fact]
+    public void A_row_recorded_while_on_reads_off_on_this_node_once_the_switch_is_off()
+    {
+        ReviewRequestRow row = ReviewRequestPane.Compose(
+            Observed(ReviewRequestOutcome.HeldMintCapReached, Now.AddMinutes(-5)),
+            "sample-project", OffOnThisNode, covering: null, Now);
+
+        row.NeedsYou.Should().BeTrue();
+        row.Markup.Should().Contain("auto pr-review is off on this node");
+    }
+
+    [Fact]
+    public void A_closed_covering_task_says_nothing_new_starts_here_while_the_node_is_off()
+    {
+        ReviewRequestRow row = ReviewRequestPane.Compose(
+            Observed(ReviewRequestOutcome.AlreadyCovered, Now.AddMinutes(-5)), "sample-project", OffOnThisNode,
+            new CoveringReview(DomainId.New(), Live: false, "Done", AutoCreated: false, GateParked: false), Now);
+
+        row.Markup.Should().Contain("nothing new starts on its own here: auto pr-review is off on this node");
+    }
+
+    [Fact]
+    public void A_mention_held_off_on_this_node_asks_the_operator_and_says_it_is_never_retried()
+    {
+        ReviewRequestRow row = ReviewRequestPane.ComposeMentionRow(
+            ObservedMention("HeldOffOnThisNode"), "sample-project", covering: null);
+
+        row.NeedsYou.Should().BeTrue();
+        row.Markup.Should().Contain("while auto pr-review was off on this node");
+        row.Markup.Should().Contain("never retried");
+        row.Markup.Should().Contain("h9k task add --project sample-project --from-pr 2033");
+    }
+
+    [Fact]
+    public void The_status_setting_line_reads_off_on_this_node_beside_the_team_speed()
+    {
+        IReadOnlyList<string> lines = ReviewRequestPane.SettingLines([("sample-project", OffOnThisNode)]);
+
+        lines.Should().ContainSingle().Which.Should().Contain("off on this node")
+            .And.Contain("team normal (default); this node off (explicit)")
+            .And.Contain("h9k project set sample-project --auto-pr-review-here on")
+            .And.NotContain("--auto-pr-review normal");
+        ReviewRequestPane.SettingLines([("sample-project", AutoPrReviewSetting.Unrecorded)]).Single()
+            .Should().Contain("team normal (default); this node on (default)");
+    }
+
+    [Fact]
+    public void The_project_show_row_states_the_team_speed_and_this_nodes_switch_side_by_side()
+    {
+        string onByDefault = ProjectShowCommand.AutoPrReviewRow(Project(), AutoPrReviewSetting.Unrecorded);
+        onByDefault.Should().Contain("team normal").And.Contain("this node on")
+            .And.Contain("h9k project set sample-project --auto-pr-review-here off");
+
+        string offHere = ProjectShowCommand.AutoPrReviewRow(Project(), OffOnThisNode);
+        offHere.Should().Contain("team normal").And.Contain("this node off").And.Contain("explicit")
+            .And.Contain("off here").And.Contain("h9k project set sample-project --auto-pr-review-here on");
+
+        Rendered(offHere).Should().Contain("this node off");
+        Rendered(onByDefault).Should().Contain("this node on");
+        Rendered(ProjectShowCommand.AutoPrReviewRow(
+            Project(), new AutoPrReviewSetting(AutoPrReviewSpeed.Off, Recorded: true))).Should().Contain("team off");
+        Rendered(ReviewRequestPane.SettingLines([("sample-project [beta]", OffOnThisNode)]).Single())
+            .Should().Contain("off on this node");
+        Rendered(ReviewRequestPane.Compose(
+            Observed(ReviewRequestOutcome.HeldOffOnThisNode, Now.AddMinutes(-5)),
+            "sample-project [beta]", OffOnThisNode, covering: null, Now).Markup).Should().Contain("off on this node");
+        Rendered(ReviewRequestPane.ComposeMentionRow(
+            ObservedMention("HeldOffOnThisNode"), "sample-project [beta]", covering: null).Markup)
+            .Should().Contain("off on this node");
+    }
+
     [Fact]
     public void A_request_held_for_a_fleet_peer_is_informational_and_names_the_leader_and_when_the_hold_ends()
     {

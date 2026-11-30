@@ -561,16 +561,28 @@ public sealed class ProjectShowCommand : Hall9kAsyncCommand<ProjectShowCommand.S
     internal static string AutoPrReviewRow(ProjectDetails project, AutoPrReviewSetting setting)
     {
         string name = project.Name.EscapeMarkup();
-        string value = $"{setting.Speed.Value.ToLowerInvariant().EscapeMarkup()} "
-            + $"[dim]({OriginNote(setting.Recorded)})[/]";
-        return setting.IsOn
-            ? $"{value} [dim]— a pull request GitHub assigns to this install's own login here mints, "
-              + "publishes, and starts a pr-review task automatically (idea e5e98a33); a request GitHub "
-              + "recorded before this project's own cutoff never starts on its own (no backfill). Turn it "
-              + $"off:[/] h9k project set {name} --auto-pr-review off"
-            : $"{value} [dim]— a GitHub reviewer assignment mints nothing here; every request GitHub makes "
-              + "of this install's own login is still recorded and shown as a needs-you row in h9k status. "
-              + $"Turn it on:[/] h9k project set {name} --auto-pr-review normal";
+        string value = $"team {setting.Speed.Value.ToLowerInvariant().EscapeMarkup()} "
+            + $"[dim]({OriginNote(setting.Recorded)})[/]; this node {setting.HereOnOff} "
+            + $"[dim]({setting.HereOrigin})[/]";
+        string hereSwitch = $"This node's own switch is recorded here only and never replicates:[/] "
+            + $"h9k project set {name} --auto-pr-review-here {(setting.OnHere ? "off" : "on")}";
+        return setting switch
+        {
+            { RunsHere: true } =>
+                $"{value} [dim]— a pull request GitHub assigns to this install's own login here mints, "
+                + "publishes, and starts a pr-review task automatically (idea e5e98a33); a request GitHub "
+                + "recorded before this project's own cutoff never starts on its own (no backfill). Turn it "
+                + $"off for the team:[/] h9k project set {name} --auto-pr-review off[dim]. {hereSwitch}",
+            { IsOffOnThisNodeOnly: true } =>
+                $"{value} [dim]— off here: this node mints no pr-review task and dispatches no follow-up lap "
+                + "for this project, while the team speed still governs every other node; every request and "
+                + "mention is still recorded and shown in h9k status. Turn it back on here:[/] "
+                + $"h9k project set {name} --auto-pr-review-here on",
+            _ =>
+                $"{value} [dim]— a GitHub reviewer assignment mints nothing here; every request GitHub makes "
+                + "of this install's own login is still recorded and shown as a needs-you row in h9k status. "
+                + $"Turn it on:[/] h9k project set {name} --auto-pr-review normal[dim]. {hereSwitch}",
+        };
     }
 
     /// <summary>
