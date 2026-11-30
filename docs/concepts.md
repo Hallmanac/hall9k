@@ -1511,13 +1511,25 @@ then waits for the rebased head exactly as for any freshly pushed one: pending c
 failing check takes the ordinary failing-checks path, the checks-registration window measures from
 the rebase push, and the eventual merge is pinned to the new head. Under the `after-human-review`
 mode the rebased head needs its approvals again. A clean rebase spends no merge attempt, so a queue
-of pre-approved pull requests can each be rebased as the one before it lands. Only when the rebase
-cannot be completed (it does not apply cleanly or changes nothing, the worktree is missing or
-unusable, the fetch or push fails, or GitHub reports a base other than the project's own) does the
-task park, with the branch and worktree left as they were, naming `h9k pr resolve <task> --rebase`,
-which dispatches the rebase. A pull request GitHub reads as conflicting takes the conflict path
-instead, and nothing is rebased while a human drives the task. A read that fails counts as a
-failed merge attempt. The base can still move in the seconds between that read and the merge;
+of pre-approved pull requests can each be rebased as the one before it lands. A rebase that stops on
+a conflict means the branch's tip merges cleanly, which is why GitHub reads it as mergeable, but one
+of its commits conflicts when replayed onto the base on its own. That is a replay conflict, and it
+takes the same rebase follow-up a pull request GitHub reads as conflicting takes. Any other rebase
+that cannot be completed (it changes nothing, the worktree is missing or unusable, the fetch or push
+fails, or GitHub reports a base other than the project's own) parks the task, with the branch and
+worktree left as they were, naming `h9k pr resolve <task> --rebase`, which dispatches the rebase.
+The default `rebase` method meets the same replay conflict as GitHub's refusal to rebase-merge,
+"This branch can't be rebased", on a branch it reads as mergeable. That refusal spends no merge
+attempt, since another attempt would meet it again. The branch takes the conflict path's steps
+instead: the daemon's mechanical rebase onto the project's base, a clean force-push that waits for
+the new head's checks with no reopen, and otherwise the rebase follow-up. On either method the
+replay-conflict follow-up says the branch could not be replayed commit by commit onto its base
+although GitHub reports it mergeable, says what saw it, and names `h9k pr resolve <task> --rebase`.
+It spends the automatic closeout budget like any conflict lap: the follow-up's branch still passes
+review and CI before it merges, and when the per-obstruction cap or the lifetime ceiling refuses
+another lap, the task parks with that same sentence at the head of the reason. A pull request
+GitHub reads as conflicting takes the conflict path unchanged, and nothing is rebased while a human
+drives the task. Any other merge failure, and a read that fails, counts as a failed merge attempt. The base can still move in the seconds between that read and the merge;
 GitHub's "Require branches to be up to date before merging" branch protection closes that window
 on the server, refusing the merge so the next sweep sees the branch as behind. A required human approval or
 an outstanding reviewer is a visible, self-resuming wait, never a park; every other human waypoint
