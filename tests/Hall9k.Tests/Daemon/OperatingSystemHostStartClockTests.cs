@@ -21,8 +21,8 @@ public sealed class OperatingSystemHostStartClockTests
         using Process current = Process.GetCurrentProcess();
         DateTimeOffset processStartedAt = new(current.StartTime.ToUniversalTime(), TimeSpan.Zero);
         hostStartedAt.Should().NotBeNull("every supported platform keeps a boot-time record");
-        hostStartedAt!.Value.Should().BeBefore(processStartedAt);
-        hostStartedAt.Value.Should().BeOnOrBefore(DateTimeOffset.UtcNow);
+        hostStartedAt.Should().BeBefore(processStartedAt);
+        hostStartedAt.Should().BeOnOrBefore(DateTimeOffset.UtcNow);
     }
 
     [Fact]

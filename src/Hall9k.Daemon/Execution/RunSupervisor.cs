@@ -972,7 +972,8 @@ public sealed class RunSupervisor(
     private async Task<bool> StopIfHostRestartedDuringStageAsync(
         IQuerySession query, RunDetails run, string stage, CancellationToken cancellationToken)
     {
-        HostRestartVerdict verdict = await HostRestartVerdictForStageAsync(query, run, cancellationToken);
+        (HostRestartVerdict verdict, ActiveGate? interruptedGate) =
+            await HostRestartVerdictForStageAsync(query, run, cancellationToken);
         if (verdict == HostRestartVerdict.NotRestarted)
         {
             return false;
@@ -986,7 +987,7 @@ public sealed class RunSupervisor(
                 run.Id, endedPids.Count == 0 ? "none" : string.Join(", ", endedPids));
         }
 
-        string interrupted = run.ActiveGate is { } gate ? $"its '{gate.GateName}' gate" : stage;
+        string interrupted = interruptedGate is { } gate ? $"its '{gate.GateName}' gate" : stage;
         string reason = verdict == HostRestartVerdict.Restarted
             ? $"The host restarted while the run was in {interrupted}. Stopped for a person instead of re-running it, "
                 + "in case the run is what took the host down; h9k task retry resumes its branch."
@@ -1006,7 +1007,7 @@ public sealed class RunSupervisor(
 
         foreach (ActiveSession session in run.ActiveSessions)
         {
-            if (session.Role != AgentRole.Interactive && session.StartedAt is { } startedAt
+            if (run.IsPipelineSession(session) && session.StartedAt is { } startedAt
                 && processManager.IsAlive(session.ProcessId, startedAt))
             {
                 yield return (session.ProcessId, startedAt);
@@ -1022,42 +1023,67 @@ public sealed class RunSupervisor(
     }
 
     /// <summary>
-    /// Whether the host started after the run's current stage began. The stage's start is the running
-    /// gate's start when one is recorded, the latest pipeline session's start otherwise, and otherwise
-    /// the latest fact on the run's stream recorded before this daemon started: a fact recorded after
-    /// it (a local-launch sweep's, for example) says nothing about whether the stage survived the host.
-    /// A stage that began under this daemon was never interrupted by a host restart.
+    /// Whether the host started after the run's current stage began, and the gate that stage was, when
+    /// it was one. Only facts recorded before this daemon started count: one recorded after it (a
+    /// local-launch sweep's, for example) says nothing about whether the stage survived the host, and a
+    /// stage that began under this daemon was never interrupted by a host restart.
     /// </summary>
-    private async Task<HostRestartVerdict> HostRestartVerdictForStageAsync(
+    private async Task<(HostRestartVerdict Verdict, ActiveGate? InterruptedGate)> HostRestartVerdictForStageAsync(
         IQuerySession query, RunDetails run, CancellationToken cancellationToken)
     {
         DateTimeOffset daemonStartedAt = hostStartClock.DaemonStartedAt;
-        DateTimeOffset? stageStartedAt = run.ActiveGate?.StartedAt
-            ?? run.ActiveSessions
-                .Where(session => session.Role != AgentRole.Interactive)
-                .Max(session => session.StartedAt)
-            ?? await LatestFactBeforeAsync(query, run.Id, daemonStartedAt, cancellationToken);
+        IReadOnlyList<IEvent> stream = await query.Events.FetchStreamAsync(run.Id, token: cancellationToken);
+        IEvent? latestFact = stream.LastOrDefault(fact => fact.Timestamp < daemonStartedAt);
+        (DateTimeOffset? stageStartedAt, ActiveGate? interruptedGate) = StageStart(run, latestFact);
         if (stageStartedAt is not { } anchor || anchor >= daemonStartedAt)
         {
-            return HostRestartVerdict.NotRestarted;
+            return (HostRestartVerdict.NotRestarted, null);
         }
 
-        return hostStartClock.ReadHostStartedAt() switch
+        HostRestartVerdict verdict = hostStartClock.ReadHostStartedAt() switch
         {
             null => HostRestartVerdict.Unreadable,
             { } hostStartedAt when hostStartedAt > anchor => HostRestartVerdict.Restarted,
             _ => HostRestartVerdict.NotRestarted,
         };
+        return (verdict, interruptedGate);
     }
 
-    private static async Task<DateTimeOffset?> LatestFactBeforeAsync(
-        IQuerySession query, Guid runId, DateTimeOffset before, CancellationToken cancellationToken)
+    /// <summary>
+    /// When the run's current stage began, read in this order:
+    /// <list type="bullet">
+    /// <item>A pipeline session recorded as running: the latest such session's start. Every stage-closing
+    /// event clears these, so one recorded is current.</item>
+    /// <item>A recorded gate whose own start is the latest fact before this daemon started: the gate's
+    /// start. The record alone is not enough, because a daemon shutdown mid-gate never writes
+    /// <see cref="GateEnded"/>, and a run resumed into review afterwards keeps the old gate's record for
+    /// the rest of its life (the same narrowing TaskPhaseComposer applies before naming a gate).</item>
+    /// <item>A wait on the operator's gate-set acceptance or on the node's host-coupled gate permit as
+    /// the latest fact: no stage at all. The run was holding its slot with nothing of its own running,
+    /// so it cannot be what took the host down, and it goes back to waiting.</item>
+    /// <item>Otherwise the latest fact itself: the run sat between steps, and nothing recorded since
+    /// says it moved on.</item>
+    /// </list>
+    /// </summary>
+    private static (DateTimeOffset? StartedAt, ActiveGate? Gate) StageStart(RunDetails run, IEvent? latestFact)
     {
-        IReadOnlyList<IEvent> stream = await query.Events.FetchStreamAsync(runId, token: cancellationToken);
-        return stream
-            .Where(fact => fact.Timestamp < before)
-            .Select(fact => (DateTimeOffset?)fact.Timestamp)
-            .Max();
+        DateTimeOffset? sessionStartedAt = run.ActiveSessions
+            .Where(run.IsPipelineSession)
+            .Max(session => session.StartedAt);
+        if (sessionStartedAt is not null)
+        {
+            return (sessionStartedAt, null);
+        }
+
+        return latestFact?.Data switch
+        {
+            null => (null, null),
+            GateStarted started when run.ActiveGate is { } gate
+                && started.ProcessId == gate.ProcessId && started.StartedAt == gate.StartedAt => (gate.StartedAt, gate),
+            RunGateSetAcceptanceWaitStarted or RunGateSetAcceptanceWaitEnded
+                or RunHostCoupledGateWaitStarted or RunHostCoupledGateWaitEnded => (null, null),
+            _ => (latestFact.Timestamp, null),
+        };
     }
 
     private static readonly string[] StrandedRunStates = [RunState.UnderReview.Value, RunState.Verifying.Value];
