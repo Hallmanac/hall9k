@@ -1670,10 +1670,20 @@ description with images reduced to links. A branch behind its base is rebased on
 by the daemon itself, in the run's retained worktree, and force-pushed; it spends no merge attempt.
 The merge then waits for the rebased head's own checks (and, with no check registered yet, for the
 checks-registration window measured from that push, even under `--ci none`), and is pinned to that
-head. The task parks naming `h9k pr resolve <task> --rebase` only when the rebase cannot be
-completed: it does not apply cleanly or changes nothing, the worktree is missing or unusable, the
-fetch or the push fails, or GitHub reports a base other than the project's own. The park reason
-gives the rebase's own reason. `--merge-method squash` collapses each pull request into one commit
+head. A rebase that stops on a conflict is a replay conflict: the branch's tip merges cleanly, so
+GitHub reads it as mergeable, but one of its commits conflicts when replayed onto the base. It takes
+the rebase follow-up a conflicting pull request takes, keyed on the inspected head. The task parks
+naming `h9k pr resolve <task> --rebase` only when the rebase cannot be completed for another reason:
+it changes nothing, the worktree is missing or unusable, the fetch or the push fails, or GitHub
+reports a base other than the project's own. The park reason gives the rebase's own reason. On the
+default `rebase` method the same replay conflict shows up as GitHub refusing the merge with "This
+branch can't be rebased". That refusal spends no merge attempt; the daemon tries its mechanical
+rebase onto the project's base, force-pushes a clean result with no reopen, and otherwise
+dispatches the same rebase follow-up. Either way the follow-up's reason says the branch could not
+be replayed commit by commit onto its base although GitHub reports it mergeable, says which read
+saw it, and names `h9k pr resolve <task> --rebase`. When the per-obstruction cap or the lifetime
+automatic-closeout ceiling refuses that follow-up, the run parks with the same sentence at the head
+of its reason. `--merge-method squash` collapses each pull request into one commit
 on the base, with the same subject and body, written onto the base's current tip, so a branch
 behind its base still merges and needs no rebase or up-to-date protection. GitHub completes every
 merge, and the daemon never pushes to
@@ -2288,10 +2298,13 @@ described above, spending the same budget it always has (PLAN.md Decisions Log #
 is always recorded, whichever way it goes: `h9k task show` prints a **Mechanical rebase** line —
 `clean-pushed` when it needed no reopen, or `fell back to the full review lap` with the reason —
 so nothing about a rewritten branch history under an open pull request is invisible to whoever
-reads the task next. The same line records a semi-linear project's behind-base rebase at the merge
-bar, which never takes a review lap: its fallback reads `could not be completed, so the run parked
-for a hand rebase`, or `abandoned untouched, the next sweep decides afresh` when the task moved
-while the rebase waited for the repository lock.
+reads the task next. The rebase a rebase-method pull request takes after GitHub refuses to
+rebase-merge it ("This branch can't be rebased") is recorded on the same line and reads the same
+way. So does a semi-linear project's behind-base rebase at the merge bar: one that stops on a
+conflict is a replay conflict and reads `fell back to the full review lap`, since it dispatches the
+rebase follow-up, and any other behind-base fallback reads `could not be completed, so the run parked for a hand rebase`, or
+`abandoned untouched, the next sweep decides afresh` when the task moved while the rebase waited
+for the repository lock.
 
 Two parks take `review resolve` differently, and they are the only places in the platform where
 your answer is what another person hears.
