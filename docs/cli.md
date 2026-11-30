@@ -808,6 +808,24 @@ claims it or launches a run; `h9k pr review --since-my-review` is the manual lev
 comment id already handled never fires again, and a comment the install's own login wrote
 never counts. `--auto-pr-review off` silences mentions too; there is no separate switch.
 
+`--auto-pr-review` is a team field: it replicates, so `off` on one node is off on every node of your
+fleet and on every teammate's. To take only one node out, for example a build node beside a review
+node, run `h9k project set <name> --auto-pr-review-here off` on that node. It is recorded on that node
+only and never replicates, so each node sets its own and a node that never set it reads `on`. With it
+off, the node still observes and records every review request and mention for the project, but it
+mints no pr-review task and dispatches no mention follow-up lap, including for a review placed on that
+node; the request is recorded as held off on this node (a different outcome from the team setting
+being off), and `h9k status` and the daemon log name `--auto-pr-review-here on` as the command that
+turns it back on there. Turning it back on lets a standing review request mint on that node's next
+sweep; a mention already seen is never retried. The team speed still governs every other node, which
+mints, places, claims and runs its reviews as before. When the opted-out node's id sorts lowest in
+your fleet, the reviewing node still waits out its own mint hold before minting (set
+`--auto-pr-review-mint-hold 0` on it to remove the wait), and a review task with no placement gets no
+automatic follow-up lap from any node, since the lowest-id fallback falls on the node that opted out;
+`h9k pr review --since-my-review` is the manual lever. Reviews you start by hand are unaffected. The
+daemon's start-up line, the auto pr-review row of `h9k project show`, and `h9k status` print the team
+speed and this node's switch side by side, each with whether it is explicit or the default.
+
 A mention on a pull request your own login wrote never mints a review of your own work. It mints a
 pr-review task whose only run is the bounded answer lap: it reads the one comment against the
 checkout and drafts a reply for you to walk, because the review-request trigger can never reach a
@@ -1730,7 +1748,8 @@ none|github-issues|jira|linear`) and its routing guidance, the review re-request
 project-level review-cycle-cap overrides, the review stage composition (`--review-stage-composition`,
 below), the branch-name template (`--branch-template`,
 [below](#branch-naming)), the auto-pr-review speed (`--auto-pr-review
-off|normal|first|now`, [above](#pull-request-review)), the claim gate (`--claim-gate
+off|normal|first|now`, [above](#pull-request-review)) and this node's own switch for it
+(`--auto-pr-review-here on|off`, node-local, same section), the claim gate (`--claim-gate
 off|tracker-assignee`, [above](#the-claim-gate)), whether the design review drives the running
 product (`--design-review-drive on|off`, below), whether a QA review may launch and drive it
 (`--qa-review-drive on|off`, default off, below), the close-linked-issue rule (`--close-linked-issue

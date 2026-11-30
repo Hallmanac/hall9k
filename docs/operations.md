@@ -1509,6 +1509,7 @@ h9k project set myproject --ci none                         # this project runs 
 h9k project set myproject --merge-method semi-linear        # close each pre-approved branch with a merge commit; 'rebase' is the default
 h9k project set myproject --merge-method squash             # collapse each pre-approved pull request into one commit on the base
 h9k project set myproject --auto-pr-review first            # off, normal (the default), first, or now: what a review request assigned to you starts
+h9k project set myproject --auto-pr-review-here off         # this node only, never replicates: it keeps recording requests and mentions but mints no review and dispatches no follow-up lap; the team speed above still governs every other node
 h9k project set myproject --review-requires-membership on   # require a declared hall9k team member on a public repo, for review requests, mentions and a watched pull request's review feedback (h9k pr feedback); 'default' reads the repository's own visibility fresh every sweep
 h9k project set myproject --rerequest-review on
 h9k project set myproject --branch-template "{key}-{slug}"
