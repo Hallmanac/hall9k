@@ -440,6 +440,19 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             + "(h9k task revise --queue-first, h9k task start).")]
         public string? AutoPrReview { get; init; }
 
+        [CommandOption("--auto-pr-review-here <on|off>")]
+        [Description(
+            "Whether THIS node takes part in automatic pull request reviews for this project. Recorded on this "
+            + "node only: it never replicates to another node of your fleet or to a teammate's, so each node "
+            + "sets its own, and a node that never set it reads 'on'. 'off' makes this node keep observing and "
+            + "recording every review request and mention for the project (h9k status still shows them) while "
+            + "it mints no pr-review task and dispatches no mention follow-up lap, including for a review placed "
+            + "on this node. The project's team --auto-pr-review speed is left unchanged and still governs every "
+            + "other node, so an owner with a build node and a review node turns it off on the build node "
+            + "alone. 'on' lets a review request that is still standing mint on this node's next sweep. A "
+            + "review you start by hand (h9k pr review, h9k task add --from-pr) is unaffected.")]
+        public string? AutoPrReviewHere { get; init; }
+
         [CommandOption("--design-review-drive <on|off>")]
         [Description(
             "Whether the designer persona's review may stand this project's product up and drive it "
@@ -1062,7 +1075,11 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             claudeCodeConnectionId: claudeCodeConnectionId,
             mergeMethod: settings.MergeMethod is { } mergeMethod
                 ? Optional<MergeMethod>.Of(MergeMethod.Parse(mergeMethod))
-                : Optional<MergeMethod>.None);
+                : Optional<MergeMethod>.None,
+            // No clearing word, the --require-challenge shape: a plain two-state switch where 'on' is the default.
+            autoPrReviewHere: settings.AutoPrReviewHere is { } autoPrReviewHere
+                ? Optional<bool>.Of(AutoPrReviewSetting.ParseOnOffHere(autoPrReviewHere, "--auto-pr-review-here"))
+                : Optional<bool>.None);
 
         ProjectSettingsChanged changed = BuildChangedEvent(acceptedBrokenGateValue: false);
 
@@ -1203,6 +1220,12 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
         if (settings.AutoPrReview is not null && AutoPrReviewSpeed.Parse(settings.AutoPrReview) is { } speed)
         {
             AnsiConsole.MarkupLine(AutoPrReviewConsequence(speed));
+        }
+
+        if (settings.AutoPrReviewHere is not null)
+        {
+            AnsiConsole.MarkupLine(AutoPrReviewHereConsequence(
+                AutoPrReviewSetting.ParseOnOffHere(settings.AutoPrReviewHere, "--auto-pr-review-here"), details.Name));
         }
 
         // The same discipline, for the other setting that decides how much of the product a
@@ -1588,6 +1611,22 @@ public sealed class ProjectSetCommand : Hall9kAsyncCommand<ProjectSetCommand.Set
             + "--max-concurrent-task-runs enforces and this project's own --max-parallel-tasks cap.[/]",
         _ => string.Empty,
     };
+
+    /// <summary>
+    /// What this node's own switch just did. Off names the mint hold, because a peer node that sorts
+    /// after this one still waits out its own hold before minting a request this node no longer mints.
+    /// </summary>
+    private static string AutoPrReviewHereConsequence(bool onHere, string projectName) => onHere
+        ? "[yellow]From now on, this node mints and dispatches automatic pull request reviews for this project "
+          + "again, at the project's team --auto-pr-review speed. A review request that is still standing mints "
+          + "on its next sweep. Recorded on this node only.[/]"
+        : "[yellow]From now on, this node mints no pr-review task and dispatches no mention follow-up lap for "
+          + "this project. It still records every review request and mention, and h9k status shows them. The "
+          + "team --auto-pr-review speed is unchanged, so your other nodes and your teammates' keep reviewing. "
+          + "Recorded on this node only. If this node's id sorts lowest in your fleet, a peer that reviews still "
+          + "waits out its own mint hold before minting; h9k config set --auto-pr-review-mint-hold 0 on that "
+          + $"node removes the wait. Turn it back on here with: h9k project set {projectName.EscapeMarkup()} "
+          + "--auto-pr-review-here on[/]";
 
     /// <summary>
     /// What a tier change just did, in the terms the operator will judge it by (Decisions Log

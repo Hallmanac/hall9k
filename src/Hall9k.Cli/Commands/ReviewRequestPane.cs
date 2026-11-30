@@ -94,11 +94,22 @@ internal static class ReviewRequestPane
         [
             .. projects
                 .OrderBy(project => project.Project, StringComparer.OrdinalIgnoreCase)
-                .Select(project => project.Setting.IsOn
-                    ? $"[dim]auto pr-review: [/][green]on[/][dim] for project "
-                      + $"'{project.Project.EscapeMarkup()}' ({project.Setting.Speed.Value.ToLowerInvariant()}, "
-                      + $"{project.Setting.Origin}) — a review GitHub requests of this install's own login, or "
-                      + "a comment that mentions it, here mints a pr-review task[/]"
+                .Select(project => project.Setting switch
+                {
+                    { RunsHere: true } =>
+                      $"[dim]auto pr-review: [/][green]on[/][dim] for project "
+                      + $"'{project.Project.EscapeMarkup()}' ({project.Setting.SideBySide}) — a review GitHub "
+                      + "requests of this install's own login, or a comment that mentions it, here mints a "
+                      + "pr-review task[/]",
+                    // On for the team and off here: the lever is this node's own switch, never the
+                    // team speed, which would change nothing here and every other node besides.
+                    { IsOffOnThisNodeOnly: true } =>
+                      $"[dim]auto pr-review: [/][yellow]off on this node[/][dim] for project "
+                      + $"'{project.Project.EscapeMarkup()}' ({project.Setting.SideBySide}) — this node mints "
+                      + "nothing and dispatches no follow-up lap; a review request here waits for you or "
+                      + "another node:[/] "
+                      + $"h9k project set {project.Project.EscapeMarkup()} --auto-pr-review-here on"
+                      + "[dim] turns it back on here[/]",
                     // Turning the setting back on only retries a held REQUEST — a standing request
                     // is re-graded every sweep, so the lever named here genuinely clears it. A held
                     // MENTION is a one-shot dedupe (ObservedReviewMention's own class doc: a comment
@@ -106,11 +117,13 @@ internal static class ReviewRequestPane
                     // does nothing for one already seen while off — it stays yours to take by hand
                     // from the comment itself (independent pre-PR review, cycle 1, adversarial
                     // lens, low: the line used to promise this lever cleared both).
-                    : $"[dim]auto pr-review: [/][yellow]off[/][dim] for project "
-                      + $"'{project.Project.EscapeMarkup()}' ({project.Setting.Speed.Value.ToLowerInvariant()}, "
-                      + $"{project.Setting.Origin}) — a review request here waits for you:[/] "
+                    _ =>
+                      $"[dim]auto pr-review: [/][yellow]off[/][dim] for project "
+                      + $"'{project.Project.EscapeMarkup()}' ({project.Setting.SideBySide}) — a review request "
+                      + "here waits for you:[/] "
                       + $"h9k project set {project.Project.EscapeMarkup()} --auto-pr-review normal"
-                      + "[dim] (a mention seen while off is not retried by this — answer it by hand)[/]"),
+                      + "[dim] (a mention seen while off is not retried by this — answer it by hand)[/]",
+                }),
         ];
 
     /// <summary>
@@ -428,6 +441,16 @@ internal static class ReviewRequestPane
                 $"{byHand} [dim]or turn it on with:[/] h9k project set {project} --auto-pr-review normal");
         }
 
+        // Re-graded at render like the team setting above, so a switch turned back on clears the
+        // row before the next sweep mints, and a switch turned off claims a row recorded while on.
+        if (!setting.OnHere)
+        {
+            return NeedsYou(
+                request.Repository, request.Number,
+                $"{opening}{age}; auto pr-review is off on this node",
+                $"{byHand} [dim]or turn it back on here with:[/] h9k project set {project} --auto-pr-review-here on");
+        }
+
         if (outcome == ReviewRequestOutcome.MintFailed)
         {
             return NeedsYou(
@@ -634,6 +657,15 @@ internal static class ReviewRequestPane
                 byHand);
         }
 
+        if (outcome == ReviewMentionOutcome.HeldOffOnThisNode)
+        {
+            return NeedsYou(
+                mention.Repository, mention.Number,
+                $"{opening} while auto pr-review was off on this node, so nothing started on its own; a "
+                + "mention already seen is never retried",
+                byHand);
+        }
+
         if (outcome == ReviewMentionOutcome.HeldSettingOff)
         {
             return NeedsYou(
@@ -726,11 +758,12 @@ internal static class ReviewRequestPane
     /// </list>
     /// </summary>
     private static string ClosedTaskHold(AutoPrReviewSetting setting, CoveringReview task) =>
-        (setting.IsOn, task.AutoCreated) switch
+        (setting.IsOn, setting.OnHere, task.AutoCreated) switch
         {
-            (false, _) => "nothing new starts on its own: auto pr-review is off here",
-            (true, true) => "nothing new starts on its own unless GitHub requests the review again",
-            (true, false) => "auto pr-review does not count a task adopted by hand as one of its own, so it "
+            (false, _, _) => "nothing new starts on its own: auto pr-review is off here",
+            (true, false, _) => "nothing new starts on its own here: auto pr-review is off on this node",
+            (true, true, true) => "nothing new starts on its own unless GitHub requests the review again",
+            (true, true, false) => "auto pr-review does not count a task adopted by hand as one of its own, so it "
                 + "may start one of its own on the next sweep",
         };
 
