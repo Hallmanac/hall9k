@@ -618,6 +618,7 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
         // auto-pr-review's own for the duplicate-convergence sweep and the hourly mint cap query,
         // exactly as a review-requested mint always has.
         minted.WasAutoPrReviewCreated.Should().BeTrue();
+        minted.PlacedOnNodeId.Should().Be(node.NodeId, "a mention mint is placed on the node that minted it");
 
         TaskDetails details = (await query.LoadAsync<TaskDetails>(minted.Id, cts.Token))!;
         details.LatestMentionBody.Should().Be("@brian what do you think of this approach?");
@@ -666,6 +667,7 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
         minted.Objective.Should().Be($"Answer reviewer-b's comment on your own pull request {repository}#{number}");
         minted.Objective.Should().NotContain("Review pull request");
         minted.WasAutoPrReviewCreated.Should().BeTrue("the mint caps and convergence count it like any other auto-pr-review task");
+        minted.PlacedOnNodeId.Should().Be(node.NodeId, "an answer-only mint is placed on the node that minted it too");
 
         TaskDetails details = (await query.LoadAsync<TaskDetails>(minted.Id, cts.Token))!;
         details.AnswersMentionOnly.Should().BeTrue("every dispatch of this task is the answer lap, never the review");
