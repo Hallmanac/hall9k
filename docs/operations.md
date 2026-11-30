@@ -192,6 +192,18 @@ the same as a plain `h9k daemon stop` would. On a node whose daemon was already 
 no daemon left supervising a gate for the wait to protect, so it is skipped the same as `--now` —
 the restart runs straight through to the doctor step and the daemon start.
 
+**After a host restart, a run found mid-gate or mid-review stops for a person.** Adoption compares
+the host's boot time, read from the record the operating system keeps, with when the run's current
+stage began. If the host started later, a run found in verification or in its review loop does not
+re-run its gate, review pass, or fix session: it fails with a reason naming the interrupted stage
+(the gate's name when one was running) and the restart, and its task waits for a person. The run
+may be what took the host down, and re-running it unattended could do so again on every boot.
+`h9k task retry` resumes its branch once it is safe to. If the boot time cannot be read, adoption
+assumes the worst and stops the run the same way, saying so. A daemon restart on a host that stayed
+up, or that only slept, adopts exactly as described above, and a parked or held run keeps its park
+or hold either way. A run whose agent session died with the host fails on adoption as it always
+has, with a reason that says the host restarted.
+
 **How `--restart` restarts.** The process running `h9k update --restart` (and
 `h9k install --restart`, the same finish path) is the *old* binary, and it keeps executing its own
 code after the new files land at the old paths. So the restart is split across the swap, and the
