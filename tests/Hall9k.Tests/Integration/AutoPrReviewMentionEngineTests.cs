@@ -1293,6 +1293,103 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
         observed.Outcome.Should().Be(ReviewMentionOutcome.HeldSettingOff);
     }
 
+    /// <summary>Records this node's own <c>--auto-pr-review-here</c> switch for a project, the node-scoped half only.</summary>
+    private static async Task SwitchAutoPrReviewHereAsync(
+        DocumentStore store, Guid projectId, Guid ownerId, bool on, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = store.LightweightSession();
+        ProjectAggregate project = (await session.Events.AggregateStreamAsync<ProjectAggregate>(projectId, token: cancellationToken))!;
+        session.Events.Append(projectId, ProjectDecider.ChangeSettings(
+            project, Optional<IReadOnlyList<VerifyCommand>>.None, Optional<bool>.None,
+            Optional<IReadOnlyList<ContextLink>>.None, DateTimeOffset.UtcNow, ownerId,
+            autoPrReviewHere: Optional<bool>.Of(on)));
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    [Fact]
+    public async Task A_node_switched_off_mints_nothing_for_a_mention_and_records_it_off_on_this_node()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/mention-off-on-this-node-test";
+        const int number = 4211;
+        const string projectName = "auto-pr-review-mention-off-on-this-node";
+
+        await SeedProjectAsync(
+            store, node, projectId, projectName, repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.None, cts.Token);
+        await SwitchAutoPrReviewHereAsync(store, projectId, node.OwnerId, on: false, cts.Token);
+
+        ProcessRunner gh = MentionScriptedGh(
+            repository, number, "brian",
+            [("IC_1", "reviewer-a", "@brian could you take a look?", Now.AddMinutes(5))]);
+        ListLogger<AutoPrReviewEngine> logger = new();
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node, new RefusingWorktreeManager(), new RefusingExecutor("off on this node"), gh),
+            gh, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), logger);
+
+        await engine.PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        (await query.Query<TaskListItem>().Where(task => task.ProjectId == projectId).ToListAsync(cts.Token))
+            .Should().BeEmpty("a node switched out mints nothing for a mention either");
+
+        ObservedReviewMention observed = (await query.LoadAsync<ObservedReviewMention>(
+            ObservedReviewMention.ComputeId(node.NodeId, projectId, repository, number, "brian", "IC_1"), cts.Token))!;
+        observed.Outcome.Should().Be(ReviewMentionOutcome.HeldOffOnThisNode);
+        observed.OutcomeDetail.Should().Contain($"h9k project set {projectName} --auto-pr-review-here on");
+        logger.InformationLines.Should().Contain(line =>
+            line.Contains($"{repository}#{number}") && line.Contains("auto pr-review is off on this node"));
+    }
+
+    /// <summary>
+    /// A task placed on this very node dispatches no follow-up once the node is switched out: the
+    /// switch is checked ahead of placement, the mention still attaches, and the detail says why.
+    /// </summary>
+    [Fact]
+    public async Task A_node_switched_off_attaches_a_mention_without_dispatching_even_for_a_task_placed_on_it()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/mention-attach-off-on-this-node-test";
+        const int number = 4212;
+
+        await SeedProjectAsync(
+            store, node, projectId, "auto-pr-review-mention-attach-off-on-this-node", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.None, cts.Token);
+        await SwitchAutoPrReviewHereAsync(store, projectId, node.OwnerId, on: false, cts.Token);
+        Guid watchedTaskId = await SeedWaitingReviewAsync(
+            store, node, projectId, repository, number, cts.Token, placedOnNodeId: node.NodeId);
+
+        ProcessRunner gh = MentionScriptedGh(
+            repository, number, "brian",
+            [("IC_1", "reviewer-a", "@brian one more question about this", Now.AddMinutes(5))]);
+        AutoPrReviewEngine engine = new(
+            store, node,
+            NewLauncher(store, node, new RefusingWorktreeManager(), new RefusingExecutor("off on this node silences the follow-up"), gh),
+            gh, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance,
+            clock: new FixedClock(Now));
+
+        await SeedSafePrReviewPreflightAsync(store, watchedTaskId, node.NodeId, cts.Token);
+        await engine.PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        TaskDetails watched = (await query.LoadAsync<TaskDetails>(watchedTaskId, cts.Token))!;
+        watched.LatestMentionCommentId.Should().Be("IC_1", "the mention is still recorded on the task");
+        watched.State.Should().Be(TaskState.AwaitingAuthor, "no follow-up claim was made");
+
+        ObservedReviewMention observed = (await query.LoadAsync<ObservedReviewMention>(
+            ObservedReviewMention.ComputeId(node.NodeId, projectId, repository, number, "brian", "IC_1"), cts.Token))!;
+        observed.Outcome.Should().Be(ReviewMentionOutcome.AttachedNoFollowUp);
+        observed.TaskId.Should().Be(watchedTaskId);
+        observed.OutcomeDetail.Should().Contain("auto pr-review is off on this node")
+            .And.Contain("h9k pr review --since-my-review");
+    }
+
     /// <summary>
     /// Off silences a follow-up dispatch onto an existing, already-covered task exactly as it
     /// silences a mint (independent pre-PR review, cycle 1, both lenses: the attach path used to

@@ -190,6 +190,20 @@ public sealed class AutoPrReviewObservationTests
     }
 
     [Fact]
+    public void The_off_on_this_node_outcome_is_its_own_and_names_the_command_that_turns_it_back_on_here()
+    {
+        string described = AutoPrReviewObservation.Describe(
+            ReviewRequestOutcome.HeldOffOnThisNode, AutoPrReviewObservation.TurnBackOnHere("hall9k"), null);
+
+        described.Should().Contain("nothing was created");
+        described.Should().Contain("auto pr-review is off on this node");
+        described.Should().Contain("h9k project set hall9k --auto-pr-review-here on");
+        described.Should().NotBe(AutoPrReviewObservation.Describe(ReviewRequestOutcome.HeldSettingOff, null, null));
+        ReviewRequestOutcome.FromInput("HeldOffOnThisNode").Should().Be(ReviewRequestOutcome.HeldOffOnThisNode);
+        ReviewMentionOutcome.FromInput("HeldOffOnThisNode").Should().Be(ReviewMentionOutcome.HeldOffOnThisNode);
+    }
+
+    [Fact]
     public void The_no_backfill_outcome_names_the_guard_that_held_it()
     {
         string described = AutoPrReviewObservation.Describe(ReviewRequestOutcome.HeldBeforeCutoff, null, null);

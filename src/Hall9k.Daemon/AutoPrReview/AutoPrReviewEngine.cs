@@ -137,6 +137,13 @@ internal static class AutoPrReviewObservation
         return now >= endsAt ? null : new PeerHold(leader, endsAt);
     }
 
+    /// <summary>What every "off on this node" outcome and detail says.</summary>
+    public const string OffOnThisNode = "auto pr-review is off on this node, so this one is yours to take by hand";
+
+    /// <summary>The command that turns this node's own switch back on, recorded as the outcome's detail.</summary>
+    public static string TurnBackOnHere(string projectName) =>
+        $"h9k project set {projectName} --auto-pr-review-here on turns it back on here";
+
     /// <summary>
     /// Whether this node is the fleet's own leader for the follow-up lap of a task with no placement
     /// (task 7ae690f5; <see cref="DecideFollowUpDispatchNode"/> routes a placed task instead): the
@@ -370,6 +377,8 @@ internal static class AutoPrReviewObservation
                 $"task {task} already covers it; nothing new was created",
             { } known when known == ReviewRequestOutcome.HeldSettingOff =>
                 "nothing was created: auto pr-review is off here, so this one is yours to take by hand",
+            { } known when known == ReviewRequestOutcome.HeldOffOnThisNode =>
+                $"nothing was created: {AutoPrReviewObservation.OffOnThisNode}",
             { } known when known == ReviewRequestOutcome.HeldBeforeCutoff =>
                 "nothing was created: the request predates this project's own auto-pr-review cutoff, so it "
                 + "never starts on its own (the no-backfill guard) and is yours to take by hand",
@@ -622,10 +631,11 @@ public sealed class AutoPrReviewEngine(
         {
             AutoPrReviewSetting setting = settings[project.Id];
             logger.LogInformation(
-                "Auto pr-review is {State} for project {Project} — {Speed} ({Origin}) — covering both a "
-                + "review request and a GitHub mention of the install's own login; change it with "
-                + "h9k project set {Project} --auto-pr-review off|normal|first|now",
-                setting.OnOff, project.Name, setting.Speed.Value.ToLowerInvariant(), setting.Origin, project.Name);
+                "Auto pr-review is {State} for project {Project} on this node — {Setting} — covering both a "
+                + "review request and a GitHub mention of the install's own login; change the team speed with "
+                + "h9k project set {Project} --auto-pr-review off|normal|first|now, or this node's own switch "
+                + "with h9k project set {Project} --auto-pr-review-here on|off",
+                setting.OnOffHere, project.Name, setting.SideBySide, project.Name, project.Name);
         }
     }
 
@@ -1008,6 +1018,14 @@ public sealed class AutoPrReviewEngine(
             return new MintAttempt(ReviewRequestOutcome.HeldSettingOff, null, null, actor);
         }
 
+        // This node's own switch, after the team setting so an off team still reads as the team's
+        // answer, and ahead of the mint hold: a node that never mints holds nothing for anyone.
+        if (!setting.OnHere)
+        {
+            return new MintAttempt(
+                ReviewRequestOutcome.HeldOffOnThisNode, null, AutoPrReviewObservation.TurnBackOnHere(project.Name), actor);
+        }
+
         // The membership gate (security review idea 6be68ee2, finding 1): matched on the pull
         // request author's own numeric id, read at zero new calls off the identical timeline query
         // actor above already paid for — never the login, so a renamed account still matches.
@@ -1132,9 +1150,8 @@ public sealed class AutoPrReviewEngine(
         {
             logger.LogInformation(
                 "Auto-pr-review observed a review request: {Repository}#{Number} in project {Project} — "
-                + "auto pr-review is {State} here ({Speed}, {Origin}) — {Outcome}",
-                repository, candidate.Number, project.Name, setting.OnOff,
-                setting.Speed.Value.ToLowerInvariant(), setting.Origin,
+                + "auto pr-review is {State} here ({Setting}) — {Outcome}",
+                repository, candidate.Number, project.Name, setting.OnOffHere, setting.SideBySide,
                 AutoPrReviewObservation.Describe(outcome, observed.OutcomeDetail, observed.TaskId));
         }
     }
@@ -2126,6 +2143,8 @@ public sealed class AutoPrReviewEngine(
                 + "recorded here and answered on GitHub",
             { } known when known == ReviewMentionOutcome.HeldSettingOff =>
                 "nothing was created: auto pr-review is off here, so this one is yours to take by hand",
+            { } known when known == ReviewMentionOutcome.HeldOffOnThisNode =>
+                $"nothing was created: {AutoPrReviewObservation.OffOnThisNode}",
             { } known when known == ReviewMentionOutcome.HeldBeforeCutoff =>
                 "nothing was created: the comment predates this project's own auto-pr-review cutoff, so it "
                 + "never starts on its own (the no-backfill guard) and is yours to take by hand",
@@ -2185,7 +2204,7 @@ public sealed class AutoPrReviewEngine(
         {
             case MentionRoute.Attach when likelyCoverage.Task is { } likelyCovering:
                 return await AttachMentionAsync(
-                    session, likelyCovering, setting, pastCutoff, candidate, login, comment, prAuthor, isPrivate,
+                    session, likelyCovering, project.Name, setting, pastCutoff, candidate, login, comment, prAuthor, isPrivate,
                     membershipSetting, cancellationToken);
             // Decided ahead of the cutoff and the setting, because nothing here starts anything for
             // either to hold back: the pull request is a teammate's review, and this mention is
@@ -2202,6 +2221,11 @@ public sealed class AutoPrReviewEngine(
         if (!setting.IsOn)
         {
             return (ReviewMentionOutcome.HeldSettingOff, null, null);
+        }
+
+        if (!setting.OnHere)
+        {
+            return (ReviewMentionOutcome.HeldOffOnThisNode, null, AutoPrReviewObservation.TurnBackOnHere(project.Name));
         }
 
         // The membership gate (security review idea 6be68ee2, finding 1), applied to BOTH the
@@ -2332,7 +2356,7 @@ public sealed class AutoPrReviewEngine(
     /// </para>
     /// </summary>
     private async Task<(ReviewMentionOutcome Outcome, Guid? TaskId, string? Detail)?> AttachMentionAsync(
-        IDocumentSession session, TaskListItem existing, AutoPrReviewSetting setting, bool pastCutoff,
+        IDocumentSession session, TaskListItem existing, string projectName, AutoPrReviewSetting setting, bool pastCutoff,
         ReviewRequestedPullRequest candidate, string login, PullRequestMentionComment comment,
         PullRequestAuthor? prAuthor, bool? isPrivate, ReviewMembershipGateSetting membershipSetting,
         CancellationToken cancellationToken)
@@ -2410,6 +2434,18 @@ public sealed class AutoPrReviewEngine(
             return (
                 ReviewMentionOutcome.AttachedNoFollowUp, existing.Id,
                 "recorded; auto-pr-review is off here, so no follow-up was dispatched — yours to take by hand");
+        }
+
+        // Ahead of the placement check below, so a task placed on this very node still dispatches
+        // nothing here once this node is switched out.
+        if (!setting.OnHere)
+        {
+            session.Events.Append(existing.Id, expectedVersion: fence.Version + 1, observed);
+            await session.SaveChangesAsync(cancellationToken);
+            return (
+                ReviewMentionOutcome.AttachedNoFollowUp, existing.Id,
+                $"recorded; no follow-up was dispatched: {AutoPrReviewObservation.OffOnThisNode} with "
+                + $"h9k pr review --since-my-review; {AutoPrReviewObservation.TurnBackOnHere(projectName)}");
         }
 
         // The membership gate, applied to the COMMENT's own author rather than the pull request's
@@ -2641,13 +2677,13 @@ public sealed class AutoPrReviewEngine(
         // The canonical dedup caught a live task the guessed-reference fast path in
         // DecideMentionAsync missed (a casing mismatch), and answers to the same owner rule: attach
         // to this owner's own, never mint over or attach to a teammate's. pastCutoff is already
-        // known true and setting.IsOn already known on here: DecideMentionAsync only reaches this
-        // method after both gates passed.
+        // known true and setting.RunsHere already known true here: DecideMentionAsync only reaches
+        // this method after those gates passed.
         switch (OwnerScopedCoverage.Decide(thisOwnerRoot, liveCandidates))
         {
             case { Kind: ReviewCoverageKind.Own, Task: { } existing }:
                 return await AttachMentionAsync(
-                    session, existing, setting, pastCutoff, candidate, login, comment, prAuthor, isPrivate,
+                    session, existing, project.Name, setting, pastCutoff, candidate, login, comment, prAuthor, isPrivate,
                     membershipSetting, cancellationToken);
             case { Kind: ReviewCoverageKind.Teammate or ReviewCoverageKind.Unattributable }:
                 return CoveredByTeammate();
