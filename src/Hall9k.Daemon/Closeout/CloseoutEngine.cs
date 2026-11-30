@@ -1226,81 +1226,9 @@ public sealed class CloseoutEngine(
                 return InspectionOutcome.Inspected;
             }
 
-            // Recommendation 3 (idea fc85f609, amended by Brian 2026-09-04): a mechanical
-            // fetch+rebase+push, no model session and no local gates, is tried first — GitHub's
-            // own CI on the push is the authoritative gate here, so a local build/test run would
-            // only duplicate it. A clean apply is never reopened for; anything else (a real
-            // conflict, a missing or unusable worktree, a refused push) falls back byte-for-byte
-            // to the reopen-and-review lap below, unchanged.
-            //
-            // GitHub's own CONFLICTING read is against the pull request's ACTUAL base, which a
-            // human can retarget away from project.BaseBranch on GitHub itself (the stacked-PR
-            // shape this platform now declares explicitly, Decisions Log #144). Rebasing onto
-            // project.BaseBranch in that case would not address what GitHub reads as conflicting,
-            // could still "make progress" and force-push (the no-progress guard below only catches
-            // the narrower case where the branch already contains origin/<base>'s tip), and would
-            // silently rewrite the branch onto a base it was never meant to be on — so the
-            // mechanical attempt is skipped outright, without ever fetching or rebasing, whenever
-            // GitHub reports a base other than the project's own (independent pre-PR review,
-            // cycle 1, adversarial lens).
-            // BaseRefName null (a provider read that predates this field) proceeds exactly as
-            // before rather than guessing at a mismatch that was never observed.
-            MechanicalRebaseOutcome mechanical =
-                snapshot.BaseRefName is not null && snapshot.BaseRefName != project.BaseBranch
-                    ? new MechanicalRebaseOutcome(
-                        false,
-                        $"the pull request's actual base is {snapshot.BaseRefName}, not this project's own base "
-                        + $"branch {project.BaseBranch} — a mechanical rebase onto {project.BaseBranch} would not "
-                        + "address what GitHub reads as conflicting",
-                        null)
-                    : await TryMechanicalRebaseAsync(
-                        session, fenceVersion, project, run, task, MechanicalRebaseTrigger.Conflict, cancellationToken);
-            session.Events.Append(run.Id, new PullRequestMechanicalRebaseAttempted(
-                run.Id, mechanical.Succeeded, mechanical.Detail, mechanical.PushedCommit, now,
-                mechanical.Succeeded ? null : MechanicalRebaseFallback.ReviewLap));
-
-            if (mechanical.Succeeded)
-            {
-                // Records the tip this path just force-pushed on the task's own durable stream, the
-                // same as PullRequestOpener.RecordBranchPushedAsync does for its own push: without
-                // this, the task's recorded tip goes stale the moment this path runs, and the
-                // guard's recorded-tip door — the one this fix just wired into the call above — can
-                // never recognize this path's own next push (conformance + adversarial review,
-                // cycle 1). mechanical.Succeeded always carries a non-null PushedCommit (both
-                // success returns above set it from a resolved HEAD), but the null-check stays
-                // rather than trusting that pairing blindly.
-                if (mechanical.PushedCommit is not null)
-                {
-                    session.Events.Append(
-                        run.TaskId, new TaskBranchPushed(run.TaskId, run.Branch, mechanical.PushedCommit, now));
-                }
-
-                // The run stays exactly where it was (AwaitingReview): the very next sweep
-                // re-inspects the newly pushed head and naturally observes whatever GitHub's CI
-                // reports for it — all green needs nothing further here, a failing check reopens
-                // through the ordinary failing-checks obstruction below, unchanged.
-                await session.SaveChangesAsync(cancellationToken);
-                logger.LogInformation(
-                    "Task {TaskId}: pull request {Url} rebased mechanically onto its base and force-pushed "
-                    + "cleanly — no reopen, watching for GitHub's own check result",
-                    task.Id, task.PullRequestUrl);
-                return InspectionOutcome.Inspected;
-            }
-
-            session.Events.Append(run.Id, new PullRequestConflictObserved(run.Id, now));
-            await DispatchFollowUpOrParkAsync(
-                session, task, run, fenceVersion,
-                FollowUpKind.Rebase,
-                [snapshot.HeadCommit ?? "unknown-head"],
-                snapshot,
-                $"The pull request's branch conflicts with its base branch. The mechanical rebase "
-                + $"fell back to a full review lap: {mechanical.Detail}",
-                // Rebase is excluded from the opening-cycle review scope seed (Brian's 2026-09-04
-                // triage ruling governs that path unchanged): the follow-up's own job is resolving
-                // the conflict, not a diff a reviewer would read against a prior push.
-                now, pullRequestHeadSha: null, stackReplayUpstreamCommit: null, stackReplayOntoCommit: null,
-                predecided: null, changesRequestedReviews: null,
-                cancellationToken);
+            // The mechanical rebase first, then the review lap: see RebaseOrDispatchConflictAsync.
+            await RebaseOrDispatchConflictAsync(
+                session, task, run, project, fenceVersion, snapshot, replayTrigger: null, now, cancellationToken);
             return InspectionOutcome.Inspected;
         }
 
@@ -1932,6 +1860,23 @@ public sealed class CloseoutEngine(
                     cancellationToken);
             }
         }
+        catch (Exception exception) when (exception is not OperationCanceledException
+            && !project.MergeMethod.IsSemiLinear && !project.MergeMethod.IsSquash
+            && ReplayConflict.IsRebaseRefusal(exception.Message))
+        {
+            // GitHub reads the branch as mergeable because its tip merges cleanly, but one of its
+            // commits conflicts when replayed onto the base on its own (origin: PR #810). Another
+            // attempt would meet the same refusal, so none is spent: the branch takes the openly
+            // conflicting path's steps instead.
+            session.Events.Append(run.Id, new PullRequestAutoMergeAttempted(run.Id, false, exception.Message, now));
+            logger.LogInformation(
+                "Run {RunId}: GitHub refused to rebase-merge {Url} ({Reason}); taking the rebase path",
+                run.Id, task.PullRequestUrl, exception.Message);
+            await RebaseOrDispatchConflictAsync(
+                session, task, run, project, taskFenceVersion, snapshot, ReplayConflictTrigger.GitHubRebaseRefusal,
+                now, cancellationToken);
+            return InspectionOutcome.Inspected;
+        }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             session.Events.Append(run.Id, new PullRequestAutoMergeAttempted(run.Id, false, exception.Message, now));
@@ -1967,6 +1912,135 @@ public sealed class CloseoutEngine(
     }
 
     /// <summary>
+    /// The steps a pull request whose branch will not rebase onto its base takes: GitHub's own
+    /// CONFLICTING read, or, through <paramref name="replayTrigger"/>, GitHub refusing the rebase merge
+    /// of a branch it reads as mergeable. The mechanical rebase first; a clean force-push leaves the run
+    /// AwaitingReview with no reopen, and anything else records <see cref="PullRequestConflictObserved"/>
+    /// and dispatches the rebase follow-up (<see cref="RecordConflictAndDispatchAsync"/>).
+    /// </summary>
+    private async Task RebaseOrDispatchConflictAsync(
+        IDocumentSession session,
+        TaskAggregate task,
+        RunDetails run,
+        ProjectDetails project,
+        long fenceVersion,
+        PullRequestSnapshot snapshot,
+        ReplayConflictTrigger? replayTrigger,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        // Recommendation 3 (idea fc85f609, amended by Brian 2026-09-04): a mechanical
+        // fetch+rebase+push, no model session and no local gates, is tried first — GitHub's
+        // own CI on the push is the authoritative gate here, so a local build/test run would
+        // only duplicate it. A clean apply is never reopened for; anything else (a real
+        // conflict, a missing or unusable worktree, a refused push) falls back byte-for-byte
+        // to the reopen-and-review lap below, unchanged.
+        //
+        // GitHub's own CONFLICTING read is against the pull request's ACTUAL base, which a
+        // human can retarget away from project.BaseBranch on GitHub itself (the stacked-PR
+        // shape this platform now declares explicitly, Decisions Log #144). Rebasing onto
+        // project.BaseBranch in that case would not address what GitHub reads as conflicting,
+        // could still "make progress" and force-push (the no-progress guard below only catches
+        // the narrower case where the branch already contains origin/<base>'s tip), and would
+        // silently rewrite the branch onto a base it was never meant to be on — so the
+        // mechanical attempt is skipped outright, without ever fetching or rebasing, whenever
+        // GitHub reports a base other than the project's own (independent pre-PR review,
+        // cycle 1, adversarial lens).
+        // BaseRefName null (a provider read that predates this field) proceeds exactly as
+        // before rather than guessing at a mismatch that was never observed.
+        MechanicalRebaseOutcome mechanical =
+            snapshot.BaseRefName is not null && snapshot.BaseRefName != project.BaseBranch
+                ? new MechanicalRebaseOutcome(
+                    false,
+                    $"the pull request's actual base is {snapshot.BaseRefName}, not this project's own base "
+                    + $"branch {project.BaseBranch} — a mechanical rebase onto {project.BaseBranch} would not "
+                    + (replayTrigger is null
+                        ? "address what GitHub reads as conflicting"
+                        : "address what GitHub refused to rebase"),
+                    null)
+                : await TryMechanicalRebaseAsync(
+                    session, fenceVersion, project, run, task, MechanicalRebaseTrigger.Conflict, cancellationToken);
+        session.Events.Append(run.Id, new PullRequestMechanicalRebaseAttempted(
+            run.Id, mechanical.Succeeded, mechanical.Detail, mechanical.PushedCommit, now,
+            mechanical.Succeeded ? null : MechanicalRebaseFallback.ReviewLap));
+
+        if (mechanical.Succeeded)
+        {
+            // Records the tip this path just force-pushed on the task's own durable stream, the
+            // same as PullRequestOpener.RecordBranchPushedAsync does for its own push: without
+            // this, the task's recorded tip goes stale the moment this path runs, and the
+            // guard's recorded-tip door — the one this fix just wired into the call above — can
+            // never recognize this path's own next push (conformance + adversarial review,
+            // cycle 1). mechanical.Succeeded always carries a non-null PushedCommit (both
+            // success returns above set it from a resolved HEAD), but the null-check stays
+            // rather than trusting that pairing blindly.
+            if (mechanical.PushedCommit is not null)
+            {
+                session.Events.Append(
+                    run.TaskId, new TaskBranchPushed(run.TaskId, run.Branch, mechanical.PushedCommit, now));
+            }
+
+            // The run stays exactly where it was (AwaitingReview): the very next sweep
+            // re-inspects the newly pushed head and naturally observes whatever GitHub's CI
+            // reports for it — all green needs nothing further here, a failing check reopens
+            // through the ordinary failing-checks obstruction below, unchanged.
+            await session.SaveChangesAsync(cancellationToken);
+            logger.LogInformation(
+                "Task {TaskId}: pull request {Url} rebased mechanically onto its base and force-pushed "
+                + "cleanly — no reopen, watching for GitHub's own check result",
+                task.Id, task.PullRequestUrl);
+            return;
+        }
+
+        await RecordConflictAndDispatchAsync(
+            session, task, run, fenceVersion, snapshot, replayTrigger, mechanical.Detail, now, cancellationToken);
+    }
+
+    /// <summary>
+    /// Records <see cref="PullRequestConflictObserved"/> and dispatches the rebase follow-up keyed on
+    /// the inspected head commit, or parks when the per-obstruction cap or the lifetime ceiling refuses
+    /// it. A replay conflict (<paramref name="replayTrigger"/> non-null) records its own reason and
+    /// obstruction summary, so neither the follow-up nor a park describes the branch as conflicting
+    /// with its base.
+    /// </summary>
+    private async Task RecordConflictAndDispatchAsync(
+        IDocumentSession session,
+        TaskAggregate task,
+        RunDetails run,
+        long fenceVersion,
+        PullRequestSnapshot snapshot,
+        ReplayConflictTrigger? replayTrigger,
+        string fallbackDetail,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> obstructionIdentity = [snapshot.HeadCommit ?? "unknown-head"];
+        string reason = replayTrigger is { } trigger
+            ? ReplayConflict.Reason(trigger, DomainId.Short(task.Id), fallbackDetail)
+            : $"The pull request's branch conflicts with its base branch. The mechanical rebase "
+              + $"fell back to a full review lap: {fallbackDetail}";
+        FollowUpDecision? predecided = replayTrigger is null
+            ? null
+            : await DecideFollowUpAsync(
+                session, task, run, FollowUpKind.Rebase, obstructionIdentity, snapshot, reason,
+                ReplayConflict.ObstructionSummary, cancellationToken);
+
+        session.Events.Append(run.Id, new PullRequestConflictObserved(run.Id, now, ReplayConflict: replayTrigger is not null));
+        await DispatchFollowUpOrParkAsync(
+            session, task, run, fenceVersion,
+            FollowUpKind.Rebase,
+            obstructionIdentity,
+            snapshot,
+            reason,
+            // Rebase is excluded from the opening-cycle review scope seed (Brian's 2026-09-04
+            // triage ruling governs that path unchanged): the follow-up's own job is resolving
+            // the conflict, not a diff a reviewer would read against a prior push.
+            now, pullRequestHeadSha: null, stackReplayUpstreamCommit: null, stackReplayOntoCommit: null,
+            predecided: predecided, changesRequestedReviews: null,
+            cancellationToken);
+    }
+
+    /// <summary>
     /// The inspected head a crafted-message merge is pinned to; a snapshot without one throws, which
     /// the caller counts as a failed attempt rather than sending the merge unpinned.
     /// </summary>
@@ -1985,8 +2059,11 @@ public sealed class CloseoutEngine(
     /// pinned to it. Nothing here spends the merge-attempt budget: a queue of pre-approved pull
     /// requests rebases each one again as the one before it lands, and that is progress.
     /// <para>
-    /// A rebase that cannot be completed parks naming the hand rebase, with the branch and worktree
-    /// left as they were. The one exception is an attempt abandoned on a stale fence:
+    /// A rebase that stops on a conflict is a replay conflict: it records
+    /// <see cref="PullRequestConflictObserved"/> and dispatches the rebase follow-up, as an openly
+    /// conflicting branch does. Any other rebase that cannot be completed parks naming the hand
+    /// rebase, with the branch and worktree left as they were. The one exception is an attempt
+    /// abandoned on a stale fence:
     /// <see cref="ParkAsync"/> appends unfenced, so it must not park over whatever moved the task, and
     /// the next sweep decides afresh.
     /// </para>
@@ -2032,12 +2109,8 @@ public sealed class CloseoutEngine(
                     session, taskFenceVersion, project, run, task, MechanicalRebaseTrigger.BehindBase,
                     cancellationToken);
 
-        MechanicalRebaseFallback? fallback = rebase switch
-        {
-            { Succeeded: true } => null,
-            { Abandoned: true } => MechanicalRebaseFallback.Abandoned,
-            _ => MechanicalRebaseFallback.Parked,
-        };
+        MechanicalRebaseFallback? fallback =
+            ReplayConflict.BehindBaseFallback(rebase.Succeeded, rebase.Abandoned, rebase.Conflicted);
         session.Events.Append(run.Id, new PullRequestMechanicalRebaseAttempted(
             run.Id, rebase.Succeeded, rebase.Detail, rebase.PushedCommit, now, fallback));
 
@@ -2065,6 +2138,17 @@ public sealed class CloseoutEngine(
             logger.LogInformation(
                 "Task {TaskId}: behind-base rebase abandoned, {Detail}; the next sweep decides afresh",
                 task.Id, rebase.Detail);
+            return InspectionOutcome.Inspected;
+        }
+
+        if (fallback == MechanicalRebaseFallback.ReviewLap)
+        {
+            // The rebase stopped on a conflict although GitHub reads the branch as mergeable: a
+            // commit-by-commit replay conflict, so the rebase follow-up resolves it, as it would an
+            // openly conflicting branch.
+            await RecordConflictAndDispatchAsync(
+                session, task, run, taskFenceVersion, snapshot, ReplayConflictTrigger.BehindBaseRebase,
+                rebase.Detail, now, cancellationToken);
             return InspectionOutcome.Inspected;
         }
 
@@ -3994,7 +4078,7 @@ public sealed class CloseoutEngine(
         // caller that already asked (predecided), which is how the stacked retarget knows not to
         // move a pull request's base it would then park with the replay undone.
         FollowUpDecision decision = predecided ?? await DecideFollowUpAsync(
-            session, task, run, kind, obstructionIdentity, snapshot, reason, cancellationToken);
+            session, task, run, kind, obstructionIdentity, snapshot, reason, obstructionSummaryOverride: null, cancellationToken);
         if (decision.ParkReason is { } parkReason)
         {
             await ParkAsync(session, run, parkReason, now, cancellationToken);
@@ -4113,10 +4197,11 @@ public sealed class CloseoutEngine(
         IReadOnlyList<string> obstructionIdentity,
         PullRequestSnapshot snapshot,
         string reason,
+        string? obstructionSummaryOverride,
         CancellationToken cancellationToken)
     {
         string obstructionKey = ObstructionKey(kind, obstructionIdentity);
-        string obstructionSummary = DescribeObstruction(kind, obstructionIdentity);
+        string obstructionSummary = obstructionSummaryOverride ?? DescribeObstruction(kind, obstructionIdentity);
 
         // TaskAggregate.Apply(TaskReopened) never clears _unmetDependencies (only Assign does),
         // so a task claimed with h9k task start --acknowledge-unmet-dependencies that reached
@@ -4498,7 +4583,7 @@ public sealed class CloseoutEngine(
             // own retarget). The same decision is handed to the dispatch below rather than re-asked.
             FollowUpDecision alignedDecision = await DecideFollowUpAsync(
                 session, task, run, FollowUpKind.StackReplay,
-                [observation.BoundaryCommit], snapshot, alignedReason, cancellationToken);
+                [observation.BoundaryCommit], snapshot, alignedReason, obstructionSummaryOverride: null, cancellationToken);
             if (alignedDecision.ParkReason is { } alignedParkReason)
             {
                 await ParkAsync(session, run, alignedParkReason, now, cancellationToken);
@@ -4597,7 +4682,7 @@ public sealed class CloseoutEngine(
         // permitted the retarget is exactly the one enforced after it.
         FollowUpDecision decision = await DecideFollowUpAsync(
             session, task, run, FollowUpKind.StackReplay,
-            [observation.BoundaryCommit], snapshot, replayReason, cancellationToken);
+            [observation.BoundaryCommit], snapshot, replayReason, obstructionSummaryOverride: null, cancellationToken);
         if (decision.ParkReason is { } parkReason)
         {
             await ParkAsync(session, run, parkReason, now, cancellationToken);
@@ -4729,10 +4814,12 @@ public sealed class CloseoutEngine(
     /// <summary>
     /// What the mechanical rebase attempt actually did, for the caller to record and act on.
     /// <paramref name="Abandoned"/> marks the one fallback that touched nothing because the task's
-    /// fence moved while the attempt waited for the repository lock.
+    /// fence moved while the attempt waited for the repository lock. <paramref name="Conflicted"/>
+    /// marks a rebase that stopped on unmerged paths (<see cref="ReplayConflict.StoppedOnUnmergedPaths"/>),
+    /// as distinct from every other fallback.
     /// </summary>
     private readonly record struct MechanicalRebaseOutcome(
-        bool Succeeded, string Detail, string? PushedCommit, bool Abandoned = false);
+        bool Succeeded, string Detail, string? PushedCommit, bool Abandoned = false, bool Conflicted = false);
 
     /// <summary>Why closeout is rebasing: GitHub reads the branch as conflicting, or a semi-linear merge found it behind its base.</summary>
     private enum MechanicalRebaseTrigger
@@ -4881,6 +4968,12 @@ public sealed class CloseoutEngine(
                 "git", ["rebase", $"origin/{project.BaseBranch}"], worktreePath, cancellationToken);
             if (rebase.ExitCode != 0)
             {
+                // Read before the abort below clears them: unmerged paths are what tells a rebase that
+                // stopped on a conflict apart from one that failed for any other reason.
+                ProcessResult unmergedPaths = await git(
+                    "git", ["diff", "--name-only", "--diff-filter=U"], worktreePath, cancellationToken);
+                bool conflicted = ReplayConflict.StoppedOnUnmergedPaths(rebase, unmergedPaths);
+
                 // No hard reset here: git rebase --abort already restores the worktree fully when
                 // a rebase actually started, and when it didn't (rebase refused to start against a
                 // dirty tree it did not create — see RestoreWorktreeBestEffortAsync's own doc
@@ -4891,7 +4984,8 @@ public sealed class CloseoutEngine(
                 return new MechanicalRebaseOutcome(
                     false,
                     $"git rebase onto origin/{project.BaseBranch} did not apply cleanly: {FirstLine(rebase.StandardError)}",
-                    null);
+                    null,
+                    Conflicted: conflicted);
             }
 
             rebaseApplied = true;

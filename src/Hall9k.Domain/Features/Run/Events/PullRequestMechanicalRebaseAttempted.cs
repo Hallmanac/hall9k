@@ -20,8 +20,10 @@ namespace Hall9k.Domain.Features.Run.Events;
 /// </para>
 /// <para>
 /// A semi-linear project's pre-approved pull request that reaches the merge bar behind its base
-/// takes the same attempt, with <see cref="Fallback"/> recording that a fallback parked (or was
-/// abandoned) rather than reopening, and no <see cref="PullRequestConflictObserved"/> follows.
+/// takes the same attempt. A rebase that stopped on a conflict is a replay conflict: it records
+/// the review lap and is followed by a <see cref="PullRequestConflictObserved"/> marked as one. Any
+/// other fallback records that it parked (or was abandoned) rather than reopening, and no
+/// <see cref="PullRequestConflictObserved"/> follows.
 /// </para>
 /// </summary>
 /// <param name="Succeeded">Whether the rebase applied cleanly onto origin/&lt;base&gt; and was pushed.</param>

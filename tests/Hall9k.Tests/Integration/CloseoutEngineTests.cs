@@ -991,9 +991,10 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
     /// <summary>
     /// A behind-base rebase that cannot be completed leaves the branch on GitHub and the worktree as
     /// they were and parks naming the hand rebase, with the rebase's own reason and no review lap.
+    /// One that stops on a conflict takes the rebase follow-up instead
+    /// (<see cref="A_semi_linear_behind_base_rebase_that_stops_on_a_conflict_dispatches_the_rebase_follow_up"/>).
     /// </summary>
     [Theory]
-    [InlineData("conflicting-rebase")]
     [InlineData("missing-worktree")]
     [InlineData("other-base")]
     public async Task A_behind_base_rebase_that_cannot_be_completed_parks_and_leaves_the_branch_as_it_was(string shape)
@@ -1010,7 +1011,6 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         SeedGenuineConflictOnMain(repoPath);
         string expectedDetail = shape switch
         {
-            "conflicting-rebase" => "did not apply cleanly",
             "missing-worktree" => "retained worktree is missing",
             _ => "actual base is release",
         };
@@ -1055,6 +1055,229 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         task.CloseoutAttempts.Should().Be(0, "a behind-base fallback parks; it takes no review lap");
         task.MechanicalResolutionAttempts.Should().Be(0);
     }
+
+    /// <summary>
+    /// A semi-linear behind-base rebase that stops on a conflict, though GitHub reads the branch as
+    /// mergeable, is a replay conflict: it takes the rebase follow-up an openly conflicting branch
+    /// takes, keyed on the inspected head, rather than parking, and leaves the branch as it was.
+    /// </summary>
+    [Fact]
+    public async Task A_semi_linear_behind_base_rebase_that_stops_on_a_conflict_dispatches_the_rebase_follow_up()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        Guid projectId = await SeedSemiLinearProjectAsync(store, node, repoPath, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On, existingProjectId: projectId);
+        string oldHead = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        SeedGenuineConflictOnMain(repoPath);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = oldHead, BaseRefName = "main" },
+            HeadContainsBaseTip = false,
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        inspector.MergeCommitHeadCommits.Should().BeEmpty();
+        TryGit(repoPath, $"ls-remote origin refs/heads/{worktree.Branch}").Output.Trim().Split('\t')[0]
+            .Should().Be(oldHead, "nothing was pushed");
+        TryGit(worktree.Path, "rev-parse HEAD").Output.Trim().Should().Be(oldHead);
+        TryGit(worktree.Path, "status --porcelain").Output.Trim().Should().BeEmpty();
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.Superseded, "the follow-up hands the pull request to a successor");
+        run.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.ReviewLap);
+        run.LastMechanicalRebaseDetail.Should().Contain("did not apply cleanly");
+        run.LastConflictWasReplay.Should().BeTrue();
+
+        (await query.Events.FetchStreamAsync(runId, token: cts.Token))
+            .Should().ContainSingle(e => e.Data is PullRequestConflictObserved)
+            .Which.Data.Should().BeOfType<PullRequestConflictObserved>()
+            .Which.ReplayConflict.Should().BeTrue();
+
+        TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!;
+        task.State.Should().Be(TaskState.Queued);
+        task.FollowUpKind.Should().Be(FollowUpKind.Rebase);
+        task.FollowUpReason.Should().Contain("could not be replayed commit by commit onto its base")
+            .And.Contain("behind-base rebase stopped on a conflict")
+            .And.Contain($"h9k pr resolve {DomainId.Short(taskId)} --rebase")
+            .And.NotContain("conflicts with its base");
+
+        TaskAggregate aggregate = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        aggregate.LastAutomaticObstructionKey.Should().Be($"Rebase:{oldHead}");
+        aggregate.CloseoutAttempts.Should().Be(1);
+        aggregate.MechanicalResolutionAttempts.Should().Be(0);
+    }
+
+    /// <summary>
+    /// On the rebase method, GitHub's "This branch can't be rebased" refusal of a branch it reads as
+    /// mergeable (origin: PR #810) spends no merge attempt. The mechanical rebase that fails sends it
+    /// down the openly conflicting path's rebase follow-up, keyed on the inspected head.
+    /// </summary>
+    [Fact]
+    public async Task A_rebase_refusal_whose_mechanical_rebase_fails_dispatches_the_rebase_follow_up_without_spending_a_merge_attempt()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On);
+        string head = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        SeedGenuineConflictOnMain(repoPath);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = head },
+            MergeFailureMessage = RebaseRefusal,
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        inspector.MergeAttempts.Should().Be(1);
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.Superseded);
+        run.LastAutoMergeSucceeded.Should().BeFalse();
+        run.LastAutoMergeFailureReason.Should().Contain("can't be rebased");
+        run.LastMechanicalRebaseFallback.Should().Be(MechanicalRebaseFallback.ReviewLap);
+        run.LastConflictWasReplay.Should().BeTrue();
+
+        TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!;
+        task.State.Should().Be(TaskState.Queued);
+        task.FollowUpKind.Should().Be(FollowUpKind.Rebase);
+        task.FollowUpReason.Should().Contain("could not be replayed commit by commit onto its base")
+            .And.Contain("GitHub refused the rebase merge")
+            .And.Contain($"h9k pr resolve {DomainId.Short(taskId)} --rebase");
+
+        IReadOnlyList<IEvent> taskEvents = await query.Events.FetchStreamAsync(taskId, token: cts.Token);
+        taskEvents.Should().NotContain(e => e.Data is TaskEvents.TaskMechanicalResolutionAttempted);
+        TaskAggregate aggregate = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        aggregate.MechanicalResolutionAttempts.Should().Be(0, "a refusal another attempt would meet again spends none");
+        aggregate.LastAutomaticObstructionKey.Should().Be($"Rebase:{head}");
+    }
+
+    /// <summary>
+    /// GitHub's rebase refusal whose mechanical rebase applies cleanly force-pushes the rebased
+    /// branch and leaves the run watching it, with no reopen and no merge attempt spent.
+    /// </summary>
+    [Fact]
+    public async Task A_rebase_refusal_whose_mechanical_rebase_applies_cleanly_force_pushes_without_a_reopen()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+
+        (Guid taskId, Guid runId, Worktree worktree) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On);
+        string head = TryGit(worktree.Path, "rev-parse HEAD").Output.Trim();
+        MoveMainWithoutOverlap(repoPath, "refused");
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = head },
+            MergeFailureMessage = RebaseRefusal,
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.AwaitingReview);
+        run.LastMechanicalRebaseSucceeded.Should().BeTrue();
+        TryGit(repoPath, $"ls-remote origin refs/heads/{worktree.Branch}").Output.Trim().Split('\t')[0]
+            .Should().Be(run.LastMechanicalRebasePushedCommit);
+
+        (await query.Events.FetchStreamAsync(runId, token: cts.Token))
+            .Should().NotContain(e => e.Data is PullRequestConflictObserved);
+        TaskAggregate aggregate = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        aggregate.State.Should().Be(TaskState.Done, "a clean force-push is never reopened for");
+        aggregate.MechanicalResolutionAttempts.Should().Be(0);
+        aggregate.CloseoutAttempts.Should().Be(0);
+
+        await RetireWatchAsync(store, runId, cts.Token);
+    }
+
+    /// <summary>
+    /// A replay conflict repeating on the same head parks on the existing per-obstruction cap, with
+    /// the replay reason at the head of the park reason rather than the branch conflicting with its base.
+    /// </summary>
+    [Fact]
+    public async Task A_replay_conflict_on_the_same_head_parks_on_the_per_obstruction_cap_with_the_replay_reason()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On,
+            priorAutomaticReopens: 2, priorObstructionKey: "Rebase:deadbeef");
+        SeedGenuineConflictOnMain(repoPath);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet() with { HeadCommit = "deadbeef" },
+            MergeFailureMessage = RebaseRefusal,
+        };
+        await NewEngine(
+            store, node, inspector, worktrees,
+            maxAutomaticCloseoutRuns: 10, maxCloseoutLapsPerObstruction: 2).PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.CloseoutParked);
+        run.ParkedReason.Should().StartWith(
+                "The pull request's branch could not be replayed commit by commit onto its base, although GitHub "
+                + "reports it mergeable")
+            .And.Contain("survived 2 automatic lap(s)")
+            .And.Contain($"h9k pr resolve {DomainId.Short(taskId)} --rebase")
+            .And.NotContain("conflicting with its base");
+
+        TaskAggregate aggregate = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        aggregate.MechanicalResolutionAttempts.Should().Be(0);
+        (await query.LoadAsync<TaskListItem>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
+    }
+
+    /// <summary>A merge failure that is not GitHub's rebase refusal still spends a merge attempt, and takes no rebase path.</summary>
+    [Fact]
+    public async Task An_unrecognised_merge_failure_still_spends_a_merge_attempt()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, _, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+
+        (Guid taskId, Guid runId, _) = await SeedAwaitingReviewAsync(
+            store, node, worktrees, repoPath, cts.Token, preApproval: PreApprovalMode.On);
+
+        FakeInspector inspector = new()
+        {
+            Snapshot = FakeInspector.Quiet(),
+            MergeFailureMessage = "gh pr merge exited 1: Pull Request is not mergeable",
+        };
+        await NewEngine(store, node, inspector, worktrees).PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+        run.State.Should().Be(RunState.AwaitingReview);
+        run.LastMechanicalRebaseAt.Should().BeNull("no rebase path is taken");
+        (await query.Events.FetchStreamAsync(runId, token: cts.Token))
+            .Should().NotContain(e => e.Data is PullRequestConflictObserved);
+        TaskAggregate aggregate = (await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token))!;
+        aggregate.MechanicalResolutionAttempts.Should().Be(1);
+
+        await RetireWatchAsync(store, runId, cts.Token);
+    }
+
+    /// <summary>GitHub's GraphQL refusal of a rebase merge it cannot replay, as <c>gh pr merge --rebase</c> reports it.</summary>
+    private const string RebaseRefusal =
+        "gh pr merge exited 1: GraphQL: This branch can't be rebased (mergePullRequest)";
 
     /// <summary>
     /// The task advancing while the behind-base rebase waits for the repository lock abandons the
