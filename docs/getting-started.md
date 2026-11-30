@@ -411,7 +411,8 @@ h9k project add --name <name> --repo-url <the-user's-own-repo-url>
   ```
 
 - **A reboot orphans live runs.** With autostart off, a reboot leaves agent processes dead and the
-  daemon down; the next `h9k daemon start` fails those runs as orphaned rather than resuming them.
+  daemon down; the next `h9k daemon start` fails those runs as orphaned rather than resuming them,
+  including a run that was in its verification gates or review loop.
   Expect to retry, resolve, or abandon each one afterward.
 
   ```bash

@@ -900,6 +900,11 @@ alive, that process tree is ended (`ProcessManagerBase.TerminateTree`) before th
 and re-runs the gate from the start — a gate the old daemon left running is ended, never raced with
 a freshly spawned one, which is what closes off a stale process still holding the gate's own log
 file locked out from under the new attempt.
+That holds only when the host itself stayed up. When the host's recorded boot time is later than
+the start of the run's current stage, a run found mid-gate or mid-review stops for a person instead
+of re-running: it fails with a reason naming the interrupted stage and the restart, because a run
+that took the machine down would otherwise take it down again on every reboot. `h9k task retry`
+resumes its surviving branch.
 
 Depth: [PLAN.md §6.2](../PLAN.md), Decisions Log #7, #12, #29, #69, #70.
 
