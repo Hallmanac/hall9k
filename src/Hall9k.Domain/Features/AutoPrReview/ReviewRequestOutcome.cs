@@ -38,6 +38,13 @@ public sealed record ReviewRequestOutcome
     /// <summary>Nothing was minted: this project explicitly recorded <c>--auto-pr-review off</c>.</summary>
     public static readonly ReviewRequestOutcome HeldSettingOff = new("HeldSettingOff");
 
+    /// <summary>
+    /// Nothing was minted: the project's team speed is on, but this node's own
+    /// <c>--auto-pr-review-here off</c> takes it out. Re-graded every sweep, so turning the switch back on
+    /// lets a standing request mint on this node's next one.
+    /// </summary>
+    public static readonly ReviewRequestOutcome HeldOffOnThisNode = new("HeldOffOnThisNode");
+
     /// <summary>Nothing was minted: the request predates this project's own cutoff (the no-backfill guard).</summary>
     public static readonly ReviewRequestOutcome HeldBeforeCutoff = new("HeldBeforeCutoff");
 
@@ -82,6 +89,7 @@ public sealed record ReviewRequestOutcome
         "taskcreatedparked" => TaskCreatedParked,
         "alreadycovered" => AlreadyCovered,
         "heldsettingoff" => HeldSettingOff,
+        "heldoffonthisnode" => HeldOffOnThisNode,
         "heldbeforecutoff" => HeldBeforeCutoff,
         "heldrequesttimeunknown" => HeldRequestTimeUnknown,
         "heldforpeer" => HeldForPeer,

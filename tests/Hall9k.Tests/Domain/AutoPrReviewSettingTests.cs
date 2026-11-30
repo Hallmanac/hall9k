@@ -149,10 +149,110 @@ public sealed class AutoPrReviewSettingTests
             "nothing proves it postdates the cutoff, and an unobserved fact is never filled in");
     }
 
+    // ---- this node's own switch (--auto-pr-review-here) ----
+
+    [Fact]
+    public void A_node_that_never_set_its_own_switch_resolves_on_by_default()
+    {
+        AutoPrReviewSetting setting = AutoPrReviewSetting.From(ProjectSettingsHistory.Empty);
+
+        setting.OnHere.Should().BeTrue();
+        setting.HereRecorded.Should().BeFalse();
+        setting.RunsHere.Should().BeTrue();
+        setting.HereOrigin.Should().Be("default");
+        setting.SideBySide.Should().Be("team normal (default); this node on (default)");
+    }
+
+    [Fact]
+    public void Switching_this_node_off_leaves_the_team_speed_alone_and_reads_off_here_only()
+    {
+        AutoPrReviewSetting setting = AutoPrReviewSetting.From(ProjectSettingsHistory.FromChanges(
+        [
+            Changed(Now, speed: AutoPrReviewSpeed.First),
+            Changed(Now.AddMinutes(1), here: false),
+        ]));
+
+        setting.Speed.Should().Be(AutoPrReviewSpeed.First, "the switch never touches the team speed");
+        setting.IsOn.Should().BeTrue();
+        setting.OnHere.Should().BeFalse();
+        setting.HereRecorded.Should().BeTrue();
+        setting.RunsHere.Should().BeFalse();
+        setting.IsOffOnThisNodeOnly.Should().BeTrue();
+        setting.OnOffHere.Should().Be("off");
+        setting.SideBySide.Should().Be("team first (explicit); this node off (explicit)");
+    }
+
+    [Fact]
+    public void Switching_this_node_back_on_is_explicit_and_runs_here_again()
+    {
+        AutoPrReviewSetting setting = AutoPrReviewSetting.From(ProjectSettingsHistory.FromChanges(
+            [Changed(Now, here: false), Changed(Now.AddMinutes(1), here: true)]));
+
+        setting.OnHere.Should().BeTrue();
+        setting.HereRecorded.Should().BeTrue();
+        setting.RunsHere.Should().BeTrue();
+        setting.HereOrigin.Should().Be("explicit");
+    }
+
+    [Fact]
+    public void A_team_off_is_not_read_as_off_on_this_node_only()
+    {
+        AutoPrReviewSetting setting = AutoPrReviewSetting.From(ProjectSettingsHistory.FromChanges(
+            [Changed(Now, speed: AutoPrReviewSpeed.Off, here: false)]));
+
+        setting.RunsHere.Should().BeFalse();
+        setting.IsOffOnThisNodeOnly.Should().BeFalse("the team setting is the answer when it is off itself");
+    }
+
+    /// <summary>
+    /// The switch replicates nowhere: the team half of a change never carries it, so a peer node of
+    /// the same fleet, which receives only the team half, still resolves the switch as on for itself.
+    /// </summary>
+    [Fact]
+    public void The_switch_never_rides_the_team_half_so_a_peer_still_resolves_it_on()
+    {
+        ProjectSettingsChanged switchedOff = Changed(Now, here: false);
+
+        ProjectTeamSettingsChanged.From(switchedOff)
+            .Should().BeNull("a change of this node's switch alone touches no team field, so nothing replicates");
+
+        ProjectTeamSettingsChanged? team = ProjectTeamSettingsChanged.From(
+            Changed(Now, speed: AutoPrReviewSpeed.Normal, here: false));
+        team.Should().NotBeNull();
+        typeof(ProjectTeamSettingsChanged).GetProperties().Select(property => property.Name)
+            .Should().NotContain(nameof(ProjectSettingsChanged.AutoPrReviewHere));
+
+        AutoPrReviewSetting onThePeer = AutoPrReviewSetting.From(ProjectSettingsHistory.FromEveryChange([team!]));
+        onThePeer.Speed.Should().Be(AutoPrReviewSpeed.Normal);
+        onThePeer.OnHere.Should().BeTrue("the peer holds only what replicated, and the switch did not");
+        onThePeer.HereRecorded.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("on", true)]
+    [InlineData(" OFF ", false)]
+    public void The_switch_parses_on_and_off(string typed, bool expected)
+    {
+        AutoPrReviewSetting.ParseOnOffHere(typed, "--auto-pr-review-here").Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("default")]
+    [InlineData("normal")]
+    public void The_switch_refuses_anything_but_on_or_off_by_name(string typed)
+    {
+        Action parse = () => AutoPrReviewSetting.ParseOnOffHere(typed, "--auto-pr-review-here");
+
+        parse.Should().Throw<Hall9k.Domain.Shared.Exceptions.DomainValidationException>()
+            .WithMessage("*--auto-pr-review-here takes 'on' or 'off'*never replicates*");
+    }
+
     private static ProjectSettingsChanged Changed(
         DateTimeOffset changedAt,
         Optional<AutoPrReviewSpeed> speed = default,
-        Optional<CommitStyle> commitStyle = default) =>
+        Optional<CommitStyle> commitStyle = default,
+        Optional<bool> here = default) =>
         new(
             DomainId.New(),
             VerifyCommands: Optional<IReadOnlyList<VerifyCommand>>.None,
@@ -162,5 +262,6 @@ public sealed class AutoPrReviewSettingTests
             ChangedAt: changedAt,
             ChangedByOwnerId: DomainId.New(),
             CommitStyle: commitStyle,
-            AutoPrReview: speed);
+            AutoPrReview: speed,
+            AutoPrReviewHere: here);
 }
