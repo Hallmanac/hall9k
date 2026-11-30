@@ -201,7 +201,9 @@ may be what took the host down, and re-running it unattended could do so again o
 `h9k task retry` resumes its branch once it is safe to. If the boot time cannot be read, adoption
 assumes the worst and stops the run the same way, saying so. A daemon restart on a host that stayed
 up, or that only slept, adopts exactly as described above, and a parked or held run keeps its park
-or hold either way. A run whose agent session died with the host fails on adoption as it always
+or hold either way. So does a run that was only waiting, whether for the operator to accept its gate
+set or for the node's host-coupled gate slot: nothing of its own was running, so it goes back to
+waiting. A run whose agent session died with the host fails on adoption as it always
 has, with a reason that says the host restarted.
 
 **How `--restart` restarts.** The process running `h9k update --restart` (and

@@ -1082,6 +1082,84 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
     }
 
     /// <summary>
+    /// A daemon shutdown mid-gate never writes GateEnded, so a run resumed into review keeps the old
+    /// gate's record. The review work recorded after the host started is what the stage began with, not
+    /// that gate, so a later daemon-only restart resumes the run.
+    /// </summary>
+    [Fact]
+    public async Task A_gate_record_left_from_before_the_host_restart_does_not_stop_a_run_that_moved_on()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid _, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(runId, new RunProcessStarted(runId, 111117, Now));
+            session.Events.Append(runId, new AgentSessionCompleted(runId, Now));
+            session.Events.Append(runId, new GateStarted(runId, "test", 444445, Now, Now));
+            session.Events.Append(runId, new ReviewDispatched(
+                runId, DomainId.New(), 1, 555556, Now, Now, Lens: ReviewLens.Conformance));
+            session.Events.Append(runId, new ReviewPassCompleted(
+                runId, 1, ReviewLens.Conformance, ReviewVerdict.NeedsFixes, Now));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        (await store.QuerySession().LoadAsync<RunDetails>(runId, cts.Token))!.ActiveGate.Should().NotBeNull(
+            "the stale gate record is the shape under test");
+        DateTimeOffset reviewRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+        ListLogger<RunSupervisor> logger = new();
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(), logger,
+            hostStartClock: new FakeHostStartClock(Now.AddMinutes(5), reviewRecordedAt.AddSeconds(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        logger.Lines.Should().Contain(line => line.Contains($"Adopting run {runId} stranded in UnderReview"));
+        RunDetails details = (await store.QuerySession().LoadAsync<RunDetails>(runId, cts.Token))!;
+        (details.FailureReason ?? "").Should().NotContain("host");
+    }
+
+    /// <summary>
+    /// A run waiting for the operator to accept its gate set, or for the node's host-coupled gate
+    /// permit, has nothing of its own running, so a host restart during the wait sends it back to
+    /// waiting rather than stopping it. The wait's end is written on the way down, before the boot.
+    /// </summary>
+    [Theory]
+    [InlineData("gate-set acceptance")]
+    [InlineData("host-coupled permit")]
+    public async Task A_host_restart_during_a_wait_resumes_the_run(string wait)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid _, Guid runId) = await SeedRunBetweenStepsAsync(store, "Verifying", cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            if (wait == "gate-set acceptance")
+            {
+                session.Events.Append(runId, new RunGateSetAcceptanceWaitStarted(runId, Now));
+                session.Events.Append(runId, new RunGateSetAcceptanceWaitEnded(runId, Now));
+            }
+            else
+            {
+                session.Events.Append(runId, new RunHostCoupledGateWaitStarted(runId, Now));
+                session.Events.Append(runId, new RunHostCoupledGateWaitEnded(runId, Now));
+            }
+
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        DateTimeOffset waitEndedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+        ListLogger<RunSupervisor> logger = new();
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(), logger,
+            hostStartClock: new FakeHostStartClock(waitEndedAt.AddMilliseconds(1), waitEndedAt.AddSeconds(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        logger.Lines.Should().Contain(line => line.Contains($"Adopting run {runId} stranded in Verifying"));
+        RunDetails details = (await store.QuerySession().LoadAsync<RunDetails>(runId, cts.Token))!;
+        (details.FailureReason ?? "").Should().NotContain("host");
+    }
+
+    /// <summary>
     /// The pending build-session error retry is stopped before the launch-hold join could take it
     /// over, since a held run is later resumed with no person involved.
     /// </summary>
