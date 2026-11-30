@@ -46,3 +46,7 @@ context: |-
   - The mint hold being measured from GitHub's requested-at time, which lets every node mint at once when a long-standing request first becomes mintable. That is its own idea. Where the opted-out node sorts lowest, the opted-in node still waits out its mint hold; `h9k config set --auto-pr-review-mint-hold 0` on the reviewing node is the existing lever, and the build may name it in the command's output.
   - `h9k pr review` and other by-hand review starts on the opted-out node are unaffected; the switch governs only what the daemon starts on its own.
   - Hand-off of a review between nodes or members is the third draft of this plan.
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-11-30 21:07:33Z
