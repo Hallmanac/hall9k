@@ -48,6 +48,7 @@ public sealed class RunSupervisor(
     PullRequestOpener pullRequests,
     PrimarySessionResumer primarySessionResumer,
     LaunchHoldEngine launchHold,
+    IHostStartClock hostStartClock,
     IOptions<DaemonOptions> options,
     ILogger<RunSupervisor> logger)
 {
@@ -761,6 +762,14 @@ public sealed class RunSupervisor(
 
             if (run.State == RunState.Verifying && run.PendingBuildSessionErrorRetry)
             {
+                // Ahead of the launch-hold join and the account hold below: both hand the run to a
+                // monitor that later resumes the build session with no person involved.
+                if (await StopIfHostRestartedDuringStageAsync(query, run, "verification", cancellationToken))
+                {
+                    failed++;
+                    continue;
+                }
+
                 // AgentSessionCompleted moved this run to Verifying the instant the errored
                 // build session's own completion was recorded — before the retry's resumed
                 // spawn ever happened, let alone landed — so reading Verifying here as "the
@@ -820,6 +829,15 @@ public sealed class RunSupervisor(
 
             if (run.State == RunState.Verifying || run.State == RunState.UnderReview)
             {
+                // A host restart mid-stage is what a run that took the machine down looks like, so
+                // re-running the same gate or review pass could take it down again on every boot.
+                string stage = run.State == RunState.Verifying ? "verification" : "the review loop";
+                if (await StopIfHostRestartedDuringStageAsync(query, run, stage, cancellationToken))
+                {
+                    failed++;
+                    continue;
+                }
+
                 // A gate the previous daemon lifetime left mid-flight is ended here, never
                 // raced with a freshly re-run one: adopting this run and letting the resumed
                 // pipeline re-run the SAME gate from the start while the old daemon's own
@@ -934,12 +952,112 @@ public sealed class RunSupervisor(
             }
             else
             {
-                await FailRunAsync(run.Id, run.TaskId, "Agent process died without a result while the daemon was down.", cancellationToken);
+                string reason = hostStartClock.ReadHostStartedAt() > run.ProcessStartedAt.Value
+                    ? "Agent process died without a result: the host restarted while the run was in its agent session."
+                    : "Agent process died without a result while the daemon was down.";
+                await FailRunAsync(run.Id, run.TaskId, reason, cancellationToken);
                 failed++;
             }
         }
 
         return new OrphanAdoption(adopted, failed);
+    }
+
+    /// <summary>
+    /// Startup adoption's host-restart stop for a run found in Verifying or UnderReview: when the host
+    /// started after the run's current stage began, or its start time cannot be read, the run is failed
+    /// for a person rather than re-run, ending whatever gate or pipeline session of it is still alive.
+    /// A retry resumes the surviving branch. Returns whether the run was stopped.
+    /// </summary>
+    private async Task<bool> StopIfHostRestartedDuringStageAsync(
+        IQuerySession query, RunDetails run, string stage, CancellationToken cancellationToken)
+    {
+        HostRestartVerdict verdict = await HostRestartVerdictForStageAsync(query, run, cancellationToken);
+        if (verdict == HostRestartVerdict.NotRestarted)
+        {
+            return false;
+        }
+
+        foreach ((int processId, DateTimeOffset startedAt) in LivePipelineProcesses(run))
+        {
+            IReadOnlyList<int> endedPids = processManager.TerminateTree(processId, startedAt);
+            logger.LogWarning(
+                "Run {RunId}: ended pid(s) {Pids} before stopping it for a person",
+                run.Id, endedPids.Count == 0 ? "none" : string.Join(", ", endedPids));
+        }
+
+        string interrupted = run.ActiveGate is { } gate ? $"its '{gate.GateName}' gate" : stage;
+        string reason = verdict == HostRestartVerdict.Restarted
+            ? $"The host restarted while the run was in {interrupted}. Stopped for a person instead of re-running it, "
+                + "in case the run is what took the host down; h9k task retry resumes its branch."
+            : $"The host's start time could not be read, so the run, found in {interrupted}, is treated as interrupted "
+                + "by a host restart and stopped for a person instead of re-running it; h9k task retry resumes its branch.";
+        logger.LogWarning("Run {RunId}: {Reason}", run.Id, reason);
+        await FailRunAsync(run.Id, run.TaskId, reason, cancellationToken);
+        return true;
+    }
+
+    private IEnumerable<(int ProcessId, DateTimeOffset StartedAt)> LivePipelineProcesses(RunDetails run)
+    {
+        if (run.ActiveGate is { } gate && processManager.IsAlive(gate.ProcessId, gate.StartedAt))
+        {
+            yield return (gate.ProcessId, gate.StartedAt);
+        }
+
+        foreach (ActiveSession session in run.ActiveSessions)
+        {
+            if (session.Role != AgentRole.Interactive && session.StartedAt is { } startedAt
+                && processManager.IsAlive(session.ProcessId, startedAt))
+            {
+                yield return (session.ProcessId, startedAt);
+            }
+        }
+    }
+
+    private enum HostRestartVerdict
+    {
+        NotRestarted,
+        Restarted,
+        Unreadable,
+    }
+
+    /// <summary>
+    /// Whether the host started after the run's current stage began. The stage's start is the running
+    /// gate's start when one is recorded, the latest pipeline session's start otherwise, and otherwise
+    /// the latest fact on the run's stream recorded before this daemon started: a fact recorded after
+    /// it (a local-launch sweep's, for example) says nothing about whether the stage survived the host.
+    /// A stage that began under this daemon was never interrupted by a host restart.
+    /// </summary>
+    private async Task<HostRestartVerdict> HostRestartVerdictForStageAsync(
+        IQuerySession query, RunDetails run, CancellationToken cancellationToken)
+    {
+        DateTimeOffset daemonStartedAt = hostStartClock.DaemonStartedAt;
+        DateTimeOffset? stageStartedAt = run.ActiveGate?.StartedAt
+            ?? run.ActiveSessions
+                .Where(session => session.Role != AgentRole.Interactive)
+                .Max(session => session.StartedAt)
+            ?? await LatestFactBeforeAsync(query, run.Id, daemonStartedAt, cancellationToken);
+        if (stageStartedAt is not { } anchor || anchor >= daemonStartedAt)
+        {
+            return HostRestartVerdict.NotRestarted;
+        }
+
+        return hostStartClock.ReadHostStartedAt() switch
+        {
+            null => HostRestartVerdict.Unreadable,
+            { } hostStartedAt when hostStartedAt > anchor => HostRestartVerdict.Restarted,
+            _ => HostRestartVerdict.NotRestarted,
+        };
+    }
+
+    private static async Task<DateTimeOffset?> LatestFactBeforeAsync(
+        IQuerySession query, Guid runId, DateTimeOffset before, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<IEvent> stream = await query.Events.FetchStreamAsync(runId, token: cancellationToken);
+        return stream
+            .Where(fact => fact.Timestamp < before)
+            .Select(fact => (DateTimeOffset?)fact.Timestamp)
+            .Max();
     }
 
     private static readonly string[] StrandedRunStates = [RunState.UnderReview.Value, RunState.Verifying.Value];

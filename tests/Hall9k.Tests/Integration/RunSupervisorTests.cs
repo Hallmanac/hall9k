@@ -27,6 +27,7 @@ using Hall9k.Domain.Infrastructure.Storage;
 using Hall9k.Domain.Shared.ValueObjects;
 using Hall9k.Tests.Fakes;
 using Hall9k.Tests.TestSupport;
+using JasperFx.Events;
 using Marten;
 using Marten.Linq.MatchesSql;
 using Microsoft.Extensions.Logging;
@@ -920,6 +921,271 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
         details.Should().NotBeNull();
         details!.ActiveGate.Should().NotBeNull(
             "a stale record is left for the resumed pipeline's own fresh GateStarted to overwrite, not cleared here");
+    }
+
+    /// <summary>
+    /// A host restart while a run sat between gates or between review passes stops it for a person
+    /// instead of re-running the stage that may have taken the host down, and the dispatch loop's
+    /// stranded-pipeline sweep leaves the stopped run alone afterwards.
+    /// </summary>
+    [Theory]
+    [InlineData("Verifying")]
+    [InlineData("UnderReview")]
+    public async Task A_host_restart_after_the_stage_began_stops_the_run_for_a_person(string stage)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedRunBetweenStepsAsync(store, stage, cts.Token);
+        DateTimeOffset stageRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+
+        ListLogger<RunSupervisor> logger = new();
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(), logger,
+            hostStartClock: new FakeHostStartClock(stageRecordedAt.AddMilliseconds(1), stageRecordedAt.AddSeconds(1)));
+        int factsBefore = (await FetchRunStreamAsync(store, runId, cts.Token)).Count;
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        string stageName = stage == "Verifying" ? "verification" : "the review loop";
+        await AssertStoppedForAPersonAsync(store, taskId, runId, $"The host restarted while the run was in {stageName}.", cts.Token);
+        logger.Lines.Should().NotContain(line => line.Contains($"Adopting run {runId} stranded"));
+        IReadOnlyList<IEvent> afterAdoption = await FetchRunStreamAsync(store, runId, cts.Token);
+        afterAdoption.Skip(factsBefore).Select(fact => fact.Data).Should().ContainSingle()
+            .Which.Should().BeOfType<RunFailed>("nothing but the stop is recorded: no gate, no review pass, no session");
+
+        await supervisor.ResumeStrandedPipelinesAsync(cts.Token);
+
+        (await FetchRunStreamAsync(store, runId, cts.Token)).Should().HaveCount(
+            afterAdoption.Count, "a stopped run is no longer stranded mid-pipeline, so the sweep has nothing to resume");
+        (await store.QuerySession().LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Failed);
+    }
+
+    [Theory]
+    [InlineData("Verifying")]
+    [InlineData("UnderReview")]
+    public async Task A_host_that_did_not_restart_resumes_the_stage_as_before(string stage)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid _, Guid runId) = await SeedRunBetweenStepsAsync(store, stage, cts.Token);
+        DateTimeOffset stageRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+
+        ListLogger<RunSupervisor> logger = new();
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(), logger,
+            hostStartClock: new FakeHostStartClock(stageRecordedAt.AddHours(-1), stageRecordedAt.AddSeconds(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        logger.Lines.Should().Contain(line => line.Contains($"Adopting run {runId} stranded in {stage}"));
+        RunDetails details = (await store.QuerySession().LoadAsync<RunDetails>(runId, cts.Token))!;
+        (details.FailureReason ?? "").Should().NotContain("host");
+    }
+
+    [Theory]
+    [InlineData("Verifying")]
+    [InlineData("UnderReview")]
+    public async Task An_unreadable_host_start_time_stops_the_run_for_a_person(string stage)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedRunBetweenStepsAsync(store, stage, cts.Token);
+        DateTimeOffset stageRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(),
+            hostStartClock: new FakeHostStartClock(null, stageRecordedAt.AddSeconds(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        await AssertStoppedForAPersonAsync(store, taskId, runId, "The host's start time could not be read", cts.Token);
+    }
+
+    /// <summary>
+    /// A fact appended after this daemon started (the local-launch sweep runs alongside startup) is
+    /// not evidence the stage survived the host, so it does not move the stage's start past the boot.
+    /// </summary>
+    [Theory]
+    [InlineData("Verifying")]
+    [InlineData("UnderReview")]
+    public async Task A_fact_recorded_after_the_daemon_started_does_not_hide_a_host_restart(string stage)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedRunBetweenStepsAsync(store, stage, cts.Token);
+        DateTimeOffset stageRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+
+        await Task.Delay(TimeSpan.FromMilliseconds(100), cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(runId, new LocalLaunchStopped(
+                runId, DomainId.New(), LocalLaunchStopReason.WorktreeRemoved, [], DateTimeOffset.UtcNow));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        DateTimeOffset lateFactRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+        TimeSpan gap = lateFactRecordedAt - stageRecordedAt;
+        gap.Should().BePositive("the late fact must be recorded after the stage's own facts for this test to prove anything");
+
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(),
+            hostStartClock: new FakeHostStartClock(stageRecordedAt + (gap / 4), stageRecordedAt + (gap / 2)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        await AssertStoppedForAPersonAsync(store, taskId, runId, "The host restarted while the run was in", cts.Token);
+    }
+
+    [Fact]
+    public async Task A_host_restart_mid_gate_names_the_gate_and_starts_nothing()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(runId, new RunProcessStarted(runId, 111113, Now));
+            session.Events.Append(runId, new AgentSessionCompleted(runId, Now));
+            session.Events.Append(runId, new GateStarted(runId, "test", 444444, Now, Now));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        FakeProcessManager processManager = new();
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, processManager,
+            hostStartClock: new FakeHostStartClock(Now.AddMinutes(5), DateTimeOffset.UtcNow.AddYears(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        await AssertStoppedForAPersonAsync(
+            store, taskId, runId, "The host restarted while the run was in its 'test' gate.", cts.Token);
+        processManager.TreeTerminations.Should().BeEmpty("the gate's process died with the host");
+    }
+
+    [Fact]
+    public async Task A_host_restart_mid_review_pass_stops_the_run_for_a_person()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(runId, new RunProcessStarted(runId, 111114, Now));
+            session.Events.Append(runId, new AgentSessionCompleted(runId, Now));
+            session.Events.Append(runId, new ReviewDispatched(
+                runId, DomainId.New(), 1, 555555, Now, Now, Lens: ReviewLens.Conformance));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(),
+            hostStartClock: new FakeHostStartClock(Now.AddMinutes(5), DateTimeOffset.UtcNow.AddYears(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        await AssertStoppedForAPersonAsync(
+            store, taskId, runId, "The host restarted while the run was in the review loop.", cts.Token);
+    }
+
+    /// <summary>
+    /// The pending build-session error retry is stopped before the launch-hold join could take it
+    /// over, since a held run is later resumed with no person involved.
+    /// </summary>
+    [Fact]
+    public async Task A_host_restart_stops_a_pending_build_session_retry_before_a_standing_launch_hold_takes_it()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskWithProjectAsync(store, cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(runId, new AgentSessionCompleted(runId, Now));
+            session.Events.Append(runId, new RunSessionErrorRetried(
+                runId, RunSessionLeg.Build, Cycle: null, Lens: null, "Internal server error", Now));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        DateTimeOffset stageRecordedAt = await LatestRecordedAtAsync(store, runId, cts.Token);
+        LaunchHoldEngine launchHold = new(store, NullLogger<LaunchHoldEngine>.Instance);
+        await launchHold.RaiseOrJoinAsync(node.NodeId, DomainId.New(), "Failed to authenticate", cts.Token);
+
+        ScriptedResumeExecutor resumeExecutor = new(ResultLine);
+        RunSupervisor restarted = NewSupervisor(
+            store, node, executor: resumeExecutor,
+            hostStartClock: new FakeHostStartClock(stageRecordedAt.AddMilliseconds(1), stageRecordedAt.AddSeconds(1)));
+        await restarted.AdoptOrphansAsync(cts.Token);
+
+        resumeExecutor.Spawns.Should().BeEmpty();
+        await AssertStoppedForAPersonAsync(
+            store, taskId, runId, "The host restarted while the run was in verification.", cts.Token);
+        NodeDetails? hold = await launchHold.CurrentHoldAsync(node.NodeId, cts.Token);
+        hold!.LaunchHoldRunIds.Should().NotContain(runId);
+    }
+
+    [Theory]
+    [InlineData(true, "Agent process died without a result: the host restarted while the run was in its agent session.")]
+    [InlineData(false, "Agent process died without a result while the daemon was down.")]
+    public async Task A_dead_agent_session_names_the_host_restart_only_when_the_host_restarted(bool hostRestarted, string reason)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(1));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(runId, new RunProcessStarted(runId, 111115, Now));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        DateTimeOffset hostStartedAt = hostRestarted ? Now.AddMinutes(5) : Now.AddMinutes(-5);
+        RunSupervisor supervisor = NewSupervisor(
+            store, node, new FakeProcessManager(),
+            hostStartClock: new FakeHostStartClock(hostStartedAt, DateTimeOffset.UtcNow.AddYears(1)));
+        await supervisor.AdoptOrphansAsync(cts.Token);
+
+        RunDetails details = (await store.QuerySession().LoadAsync<RunDetails>(runId, cts.Token))!;
+        details.State.Should().Be(RunState.Failed);
+        details.FailureReason.Should().Be(reason);
+    }
+
+    /// <summary>
+    /// A claimed run moved to Verifying, or on to UnderReview with its one review pass finished, so it
+    /// sits between steps with no gate and no session recorded as running.
+    /// </summary>
+    private async Task<(NodeContext Node, Guid TaskId, Guid RunId)> SeedRunBetweenStepsAsync(
+        DocumentStore store, string stage, CancellationToken cancellationToken)
+    {
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cancellationToken);
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.Append(runId, new RunProcessStarted(runId, 111116, Now));
+        session.Events.Append(runId, new AgentSessionCompleted(runId, Now));
+        if (stage == "UnderReview")
+        {
+            session.Events.Append(runId, new ReviewDispatched(
+                runId, DomainId.New(), 1, 666666, Now, Now, Lens: ReviewLens.Conformance));
+            session.Events.Append(runId, new ReviewPassCompleted(
+                runId, 1, ReviewLens.Conformance, ReviewVerdict.NeedsFixes, Now));
+        }
+
+        await session.SaveChangesAsync(cancellationToken);
+        return (node, taskId, runId);
+    }
+
+    private static async Task<IReadOnlyList<IEvent>> FetchRunStreamAsync(
+        DocumentStore store, Guid runId, CancellationToken cancellationToken)
+    {
+        await using IQuerySession query = store.QuerySession();
+        return await query.Events.FetchStreamAsync(runId, token: cancellationToken);
+    }
+
+    /// <summary>When the store recorded the run stream's latest fact, the clock adoption compares against.</summary>
+    private static async Task<DateTimeOffset> LatestRecordedAtAsync(
+        DocumentStore store, Guid runId, CancellationToken cancellationToken) =>
+        (await FetchRunStreamAsync(store, runId, cancellationToken)).Max(fact => fact.Timestamp);
+
+    private static async Task AssertStoppedForAPersonAsync(
+        DocumentStore store, Guid taskId, Guid runId, string reasonStart, CancellationToken cancellationToken)
+    {
+        await using IQuerySession query = store.QuerySession();
+        RunDetails run = (await query.LoadAsync<RunDetails>(runId, cancellationToken))!;
+        run.State.Should().Be(RunState.Failed, "only a person leaves Failed");
+        run.FailureReason.Should().StartWith(reasonStart);
+        TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cancellationToken))!;
+        task.State.Should().Be(TaskState.Failed, "the task waits for a person rather than returning to the queue");
+        task.FailureReason.Should().StartWith(reasonStart);
     }
 
     /// <summary>
@@ -4585,7 +4851,7 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
 
     private static RunSupervisor NewSupervisor(
         DocumentStore store, NodeContext node, IProcessManager? processManager = null, ILogger<RunSupervisor>? logger = null,
-        IExecutor? executor = null, DaemonOptions? options = null)
+        IExecutor? executor = null, DaemonOptions? options = null, IHostStartClock? hostStartClock = null)
     {
         processManager ??= ProcessManagers.ForCurrentPlatform();
         options ??= new DaemonOptions();
@@ -4628,7 +4894,8 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
         PrimarySessionResumer primarySessionResumer = new(resolvedExecutor, resolvedOptions);
         return new RunSupervisor(store, node, processManager, verification, review, prReview, spike,
             new PullRequestOpener(store, NullLogger<PullRequestOpener>.Instance),
-            primarySessionResumer, launchHold, resolvedOptions, logger ?? NullLogger<RunSupervisor>.Instance);
+            primarySessionResumer, launchHold, hostStartClock ?? FakeHostStartClock.NeverRestarted(), resolvedOptions,
+            logger ?? NullLogger<RunSupervisor>.Instance);
     }
 
     public Task InitializeAsync() => Task.CompletedTask;
