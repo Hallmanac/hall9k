@@ -138,10 +138,10 @@ internal static class AutoPrReviewObservation
     }
 
     /// <summary>
-    /// Whether this node is the fleet's own leader for a follow-up lap's own dispatch (task
-    /// 7ae690f5): the identical lowest-Guid ordering <see cref="DecideMintHold"/> already ranks a
-    /// fresh mint by, but with no timeout or takeover — a follow-up lap answers one specific
-    /// comment rather than a standing request that keeps being true, so there is no "the leader had
+    /// Whether this node is the fleet's own leader for the follow-up lap of a task with no placement
+    /// (task 7ae690f5; <see cref="DecideFollowUpDispatchNode"/> routes a placed task instead): the
+    /// identical lowest-Guid ordering <see cref="DecideMintHold"/> already ranks a fresh mint by,
+    /// but with no timeout or takeover — a follow-up lap answers one specific comment rather than a standing request that keeps being true, so there is no "the leader had
     /// a whole hold to replicate a task" moment for a peer to eventually take over from; every
     /// non-leader node simply never dispatches one, and the manual lever
     /// (<c>h9k pr review --since-my-review</c>) is what actually answers a comment the leader never
@@ -150,6 +150,25 @@ internal static class AutoPrReviewObservation
     /// </summary>
     public static bool IsFleetLeader(Guid thisNodeId, IReadOnlyCollection<Guid>? enrolledNodeIds) =>
         enrolledNodeIds is null || enrolledNodeIds.Append(thisNodeId).Min() == thisNodeId;
+
+    /// <summary>
+    /// Why this node does not dispatch a mention follow-up lap on a task, or null when it does. A
+    /// placed task dispatches only on the node it is placed on, wherever that node ranks; an unplaced
+    /// one (queued before mints carried placement, or by hand without <c>--node</c>) falls back to
+    /// <see cref="IsFleetLeader"/>.
+    /// </summary>
+    public static string? DecideFollowUpDispatchNode(
+        Guid thisNodeId, Guid? placedOnNodeId, IReadOnlyCollection<Guid>? enrolledNodeIds) =>
+        placedOnNodeId switch
+        {
+            { } placed when placed == thisNodeId => null,
+            not null => "recorded; the task is placed on another node, so only that node dispatches its "
+                + "follow-up and this node never claims or launches one; yours to take by hand with "
+                + "h9k pr review --since-my-review",
+            null when IsFleetLeader(thisNodeId, enrolledNodeIds) => null,
+            null => "recorded; a fleet peer ranks first for this project's own follow-up dispatch, so this "
+                + "node never claims or launches one — yours to take by hand with h9k pr review --since-my-review",
+        };
 
     /// <summary>
     /// Whether a mention on this owner's own task is the pull request's author answering the
@@ -2430,20 +2449,17 @@ public sealed class AutoPrReviewEngine(
                 + "(security review idea 6be68ee2, finding 1)");
         }
 
-        // Only the fleet's own leader dispatches a follow-up (task 7ae690f5): the identical
-        // lowest-Guid ordering DecideMintHold already ranks a fresh mint by, with no timeout or
-        // takeover — a follow-up answers one specific comment, not a standing request, so a
-        // non-leader never claims it at all. Without this, every node sharing the fleet's own
-        // database claims with the identical ceiling-exempt sentinel and launches its own run
-        // against the same task.
-        if (!AutoPrReviewObservation.IsFleetLeader(node.NodeId, enrolledNodes?.TryGet(existing.ProjectId)?.FleetNodeIds))
+        // Only one node dispatches a follow-up: the node the task is placed on, or for an unplaced
+        // task the fleet's lowest-id node (task 7ae690f5). ClaimForMentionFollowUp checks neither, so
+        // without this every node sharing the fleet's database would launch its own run against the
+        // same task. Read off the fenced aggregate, not the board row.
+        if (AutoPrReviewObservation.DecideFollowUpDispatchNode(
+            node.NodeId, task.PlacedOnNodeId, enrolledNodes?.TryGet(existing.ProjectId)?.FleetNodeIds)
+            is { } elsewhereDetail)
         {
             session.Events.Append(existing.Id, expectedVersion: fence.Version + 1, observed);
             await session.SaveChangesAsync(cancellationToken);
-            return (
-                ReviewMentionOutcome.AttachedNoFollowUp, existing.Id,
-                "recorded; a fleet peer ranks first for this project's own follow-up dispatch, so this node "
-                + "never claims or launches one — yours to take by hand with h9k pr review --since-my-review");
+            return (ReviewMentionOutcome.AttachedNoFollowUp, existing.Id, elsewhereDetail);
         }
 
         // The LIFETIME cap and the cooldown between laps (task 7ae690f5, Opus verdict 2026-09-27),

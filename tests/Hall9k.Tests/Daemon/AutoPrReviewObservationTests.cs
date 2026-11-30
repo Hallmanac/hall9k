@@ -511,6 +511,43 @@ public sealed class AutoPrReviewObservationTests
             .Should().BeTrue("no chain computed yet is today's behaviour, which is to dispatch");
     }
 
+    // The follow-up dispatch node: a placed task dispatches on its placed node whatever the
+    // ranking, and an unplaced one falls back to the lowest-id node.
+
+    [Fact]
+    public void A_task_placed_on_this_node_dispatches_here_though_a_peer_has_the_lowest_id()
+    {
+        AutoPrReviewObservation.DecideFollowUpDispatchNode(Middle, Middle, [Lowest, Middle, Highest])
+            .Should().BeNull("the placed node dispatches whether or not it leads the fleet");
+    }
+
+    [Fact]
+    public void A_task_placed_on_a_peer_never_dispatches_here_though_this_node_has_the_lowest_id()
+    {
+        AutoPrReviewObservation.DecideFollowUpDispatchNode(Lowest, Middle, [Lowest, Middle, Highest])
+            .Should().Contain("placed on another node").And.Contain("h9k pr review --since-my-review");
+    }
+
+    [Fact]
+    public void An_unplaced_task_dispatches_on_this_node_when_it_leads_the_fleet()
+    {
+        AutoPrReviewObservation.DecideFollowUpDispatchNode(Lowest, null, [Lowest, Middle, Highest]).Should().BeNull();
+    }
+
+    [Fact]
+    public void An_unplaced_task_never_dispatches_here_when_a_peer_leads_the_fleet()
+    {
+        AutoPrReviewObservation.DecideFollowUpDispatchNode(Middle, null, [Lowest, Middle, Highest])
+            .Should().Contain("fleet peer ranks first").And.Contain("h9k pr review --since-my-review");
+    }
+
+    [Fact]
+    public void An_unplaced_task_on_an_unknowable_fleet_dispatches_here()
+    {
+        AutoPrReviewObservation.DecideFollowUpDispatchNode(Highest, null, null)
+            .Should().BeNull("an unknowable fleet still reads as leader");
+    }
+
     // The mention follow-up's own LIFETIME cap and cooldown (task 7ae690f5, Opus verdict
     // 2026-09-27): decided purely over this node's own prior Attached dispatches for the task.
 

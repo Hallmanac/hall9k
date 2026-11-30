@@ -218,7 +218,7 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
     /// <summary>A live pr-review task already waiting on its pull request (AwaitingAuthor) — the shape a mention attaches to instead of minting a second task.</summary>
     private static async Task<Guid> SeedWaitingReviewAsync(
         DocumentStore store, NodeContext node, Guid projectId, string repository, int number,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Guid? placedOnNodeId = null)
     {
         Guid taskId = DomainId.New();
         await using IDocumentSession session = store.LightweightSession();
@@ -239,8 +239,15 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
         PullRequestReviewFollowThroughOpened opened = TaskDecider.OpenPrReviewFollowThrough(
             task, runId, $"https://github.com/{repository}/pull/{number}", headSha: null, Now.AddHours(-1));
         task.Apply(opened);
+        List<object> events = [added, published, assigned, claimed, opened];
 
-        session.Events.StartStream<TaskAggregate>(taskId, [added, published, assigned, claimed, opened]);
+        // Placed after the review ran, the way h9k task assign --node, a forced take or a grant moves it.
+        if (placedOnNodeId is { } placed)
+        {
+            events.Add(TaskDecider.SetPlacement(task, placed, Now.AddMinutes(-30), node.OwnerId));
+        }
+
+        session.Events.StartStream<TaskAggregate>(taskId, [.. events]);
         await session.SaveChangesAsync(cancellationToken);
         return taskId;
     }
@@ -2043,6 +2050,92 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
             ObservedReviewMention.ComputeId(node.NodeId, projectId, repository, number, "brian", "IC_1"), cts.Token))!;
         observed.Outcome.Should().Be(ReviewMentionOutcome.AttachedNoFollowUp);
         observed.OutcomeDetail.Should().Contain("fleet peer ranks first");
+    }
+
+    /// <summary>
+    /// A task placed on this node dispatches its follow-up here even though a fleet peer has the
+    /// lowest id: placement replaces the leader check.
+    /// </summary>
+    [Fact]
+    public async Task A_task_placed_on_this_node_dispatches_its_follow_up_though_a_peer_leads_the_fleet()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/mention-placed-here-test";
+        const int number = 4404;
+
+        await SeedProjectAsync(
+            store, node, projectId, "auto-pr-review-mention-placed-here", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.None, cts.Token);
+        Guid watchedTaskId = await SeedWaitingReviewAsync(
+            store, node, projectId, repository, number, cts.Token, placedOnNodeId: node.NodeId);
+
+        ProcessRunner gh = MentionScriptedGh(
+            repository, number, "brian",
+            [("IC_1", "reviewer-a", "@brian one more question", Now.AddMinutes(5))]);
+        CapturingExecutor executor = new();
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node, new StubWorktreeManager(), executor, gh),
+            gh, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance,
+            enrolledNodes: FleetOfThisNodeAnd(projectId, node, LowerRankedPeer), clock: new FixedClock(Now));
+
+        await SeedSafePrReviewPreflightAsync(store, watchedTaskId, node.NodeId, cts.Token);
+        await engine.PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        TaskDetails watched = (await query.LoadAsync<TaskDetails>(watchedTaskId, cts.Token))!;
+        watched.State.Should().Be(TaskState.Claimed, "the placed node claims the task for the follow-up lap");
+        executor.Request.Should().NotBeNull("the placed node dispatches the follow-up whatever its rank");
+
+        ObservedReviewMention observed = (await query.LoadAsync<ObservedReviewMention>(
+            ObservedReviewMention.ComputeId(node.NodeId, projectId, repository, number, "brian", "IC_1"), cts.Token))!;
+        observed.Outcome.Should().Be(ReviewMentionOutcome.Attached);
+    }
+
+    /// <summary>
+    /// A task moved onto a peer after this node ran its review never dispatches its follow-up here,
+    /// even though this node would lead the fleet: the lap follows the current placement, the
+    /// mention is recorded, and the detail names the manual lever.
+    /// </summary>
+    [Fact]
+    public async Task A_task_placed_on_a_peer_attaches_a_mention_without_dispatching_though_this_node_leads()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/mention-placed-elsewhere-test";
+        const int number = 4405;
+        Guid higherRankedPeer = Guid.Parse("ffffffff-ffff-7fff-bfff-ffffffffffff");
+
+        await SeedProjectAsync(
+            store, node, projectId, "auto-pr-review-mention-placed-elsewhere", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.None, cts.Token);
+        Guid watchedTaskId = await SeedWaitingReviewAsync(
+            store, node, projectId, repository, number, cts.Token, placedOnNodeId: higherRankedPeer);
+
+        ProcessRunner gh = MentionScriptedGh(
+            repository, number, "brian",
+            [("IC_1", "reviewer-a", "@brian one more question", Now.AddMinutes(5))]);
+        AutoPrReviewEngine engine = new(
+            store, node,
+            NewLauncher(store, node, new RefusingWorktreeManager(), new RefusingExecutor("a task placed on a peer never dispatches here"), gh),
+            gh, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance,
+            enrolledNodes: FleetOfThisNodeAnd(projectId, node, higherRankedPeer), clock: new FixedClock(Now));
+
+        await engine.PollOnceAsync(cts.Token);
+
+        await using IQuerySession query = store.QuerySession();
+        TaskDetails watched = (await query.LoadAsync<TaskDetails>(watchedTaskId, cts.Token))!;
+        watched.LatestMentionCommentId.Should().Be("IC_1", "the mention still attaches to the task's own stream");
+        watched.State.Should().Be(TaskState.AwaitingAuthor);
+
+        ObservedReviewMention observed = (await query.LoadAsync<ObservedReviewMention>(
+            ObservedReviewMention.ComputeId(node.NodeId, projectId, repository, number, "brian", "IC_1"), cts.Token))!;
+        observed.Outcome.Should().Be(ReviewMentionOutcome.AttachedNoFollowUp);
+        observed.OutcomeDetail.Should().Contain("placed on another node").And.Contain("h9k pr review --since-my-review");
     }
 
     /// <summary>
