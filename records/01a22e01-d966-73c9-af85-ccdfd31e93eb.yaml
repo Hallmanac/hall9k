@@ -1,0 +1,48 @@
+hall9k-task-record: 1
+task-id: 01a22e01-d966-73c9-af85-ccdfd31e93eb
+project: hall9k
+type: feature
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#908
+objective: An owner can turn automatic pull request reviews off for one project on one of their own fleet's nodes only, through a node-local `h9k project set` option that never replicates, so that node keeps observing and recording review requests and mentions for the project but mints no pr-review task and dispatches no follow-up lap, while the project's team auto-pr-review speed still governs every other node, and the start-up announcement, `h9k project show`, and `h9k status` name the node's own setting beside the team speed.
+criteria:
+  - |-
+    `h9k project set <project>` gains a node-local option (for example `--auto-pr-review-here on|off`) that turns automatic pull request reviews off or back on for that project on the node where it is run. A project that never set it resolves to on. Setting it leaves the project's team `--auto-pr-review` speed unchanged on every node, and the choice is carried only by an event that never replicates to another node or to a teammate's node, so a peer node of the same fleet still resolves the switch as on for itself. The option's `--help` description says it is recorded on this node only and never replicates, and the command carries an example using it.
+  - With the switch off on a node and the project's team speed on, a review request of the install's own login that would otherwise mint is not minted on that node. The request is still recorded as observed, with an outcome distinct from the team setting being off, and on that node `h9k status` and the once-per-pull-request log line say that auto pr-review is off on this node and name the command that turns it back on here.
+  - With the switch off on a node, a mention of the install's own login on a pull request no task covers mints nothing there and is recorded with the same "off on this node" reason. A mention on a pull request whose review task already exists is recorded against that task with no follow-up lap dispatched by that node, including when the task is placed on that node, and the recorded detail says auto pr-review is off on this node.
+  - Turning the switch back on lets a review request that is still standing mint on that node's next sweep, the same way turning the team setting back on already does.
+  - |-
+    A node of the same fleet whose switch is on behaves as it does today for the project: it mints, places, claims, and runs the reviews, and dispatches follow-up laps for the tasks placed on it. This holds when the opted-out node is the fleet node whose id sorts lowest; in that case the opted-in node still waits out its own mint hold before minting a request, as it does today when it is not the lowest. A pr-review task with no placement (one created or queued by hand without `--node`) gets no automatic follow-up lap from any node while the opted-out node sorts lowest, and the mention is recorded on the opted-in node with a detail that names `h9k pr review --since-my-review` as the manual lever.
+  - The daemon's start-up announcement line for each project, the auto pr-review row of `h9k project show`, and the per-project auto pr-review line of `h9k status` each state the team speed and this node's own switch side by side, including whether the switch was set explicitly or is the default, so a project that is on for the team but off here reads as off here.
+  - |-
+    `docs/cli.md`, `docs/operations.md`, `docs/scope.md`, and the `hall9k-cli-reference` skill describe the new option, that it is node-local, and how it differs from the team `--auto-pr-review` speed.
+dependencies: [01a22e01-d962-7300-808e-f0574af40920]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/d31e93eb-an-owner-can-turn-automatic-pu
+published: 2026-11-30 20:22:37Z
+context: |-
+  ## Why
+
+  An owner with two nodes (one for build work, one for reviews) cannot today say "this node does not run automatic reviews for this project". `--auto-pr-review` is a team field, so off on one node is off on every node and every teammate's node. The incident behind this: switching a project's speed to `first` made both nodes of one fleet mint every pending review, and the two then claimed each other's tasks and superseded runs mid-review. The placement draft this one is blocked by ends the cross-node claiming; this draft adds the switch.
+
+  Read the discovery report for the full reasoning, including the recorded RECOMMENDATION/AGAINST on reintroducing a node-local review setting: `ideas/b17e2587-per-node-auto-pr-review-opt-out-let-one-node-in-an-owner-s-f/workspace/discovery-cbad537c.md` (relative to the project home).
+
+  ## Where things are (commit da39832ab)
+
+  - The team speed: `AutoPrReview` on `ProjectTeamSettingsChanged` (`src/Hall9k.Domain/Features/Project/Events/ProjectTeamSettingsChanged.cs`), resolved by `AutoPrReviewSetting.From` through `ProjectSettingsHistory.LastRecordedTeamField` (`src/Hall9k.Domain/Features/Project/AutoPrReviewSetting.cs`). Leave the speed a team field.
+  - Node scope: `ProjectSettingsChanged` is `NodeScoped` and `ProjectTeamSettingsChanged` is `ProjectScoped` (`src/Hall9k.Domain/Infrastructure/Persistence/EventScopeRegistry.cs:356-357`). A new node-only field must not be copied by `ProjectTeamSettingsChanged.From`, which copies an explicit field list. `ProjectSettingsHistory.LastRecorded` (`src/Hall9k.Domain/Features/Project/Queries/ProjectSettingsHistory.cs:78`) reads the node half only. A fleet's nodes each keep their own database (`docs/concepts.md:54`, `:1992`), so a node-scoped field resolves for the node that recorded it, the same way the other node-local project settings do.
+  - Engine gates in `src/Hall9k.Daemon/AutoPrReview/AutoPrReviewEngine.cs`: the review-request gate `if (!setting.IsOn)` at 987-989, the fresh-mention gate at 2181-2183 (the answer-only mint passes through it too), the attached-mention gate at 2385, and the follow-up dispatch gate at 2437 (which the blocking draft changes from fleet leadership to placement; check the node switch before placement). The mention coverage query at 2150-2156 matches any live pr-review task for the pull request, including one made by hand. The start-up announcement is `AnnounceSettingsAsync` at 586. The mint hold is `DecideMintHold` (118-138), 300 seconds by default.
+  - Outcome vocabularies: `src/Hall9k.Domain/Features/AutoPrReview/ReviewRequestOutcome.cs` and `ReviewMentionOutcome.cs`, rendered by the engine's `Describe` and re-graded at render by `h9k status`.
+  - Surfaces: `ProjectShowCommand.AutoPrReviewRow` (`src/Hall9k.Cli/Commands/ProjectShowCommand.cs:561`), `ReviewRequestPane.SettingLines` (`src/Hall9k.Cli/Commands/ReviewRequestPane.cs:92`), and the `--auto-pr-review` option of `src/Hall9k.Cli/Commands/ProjectSetCommand.cs` (422). Existing node-local options in the same file (for example the effort option near line 203) already use the wording "Recorded on this node only: it never replicates to a teammate's, so each node sets its own."
+  - Docs: `docs/scope.md` (around 876-903) describes `--auto-pr-review` and how it silences mentions. The placement draft edits `docs/cli.md`, `docs/operations.md`, and `docs/scope.md` too, so expect textual overlap.
+
+  ## Out of scope
+
+  - Refusing to claim an unplaced auto-created review on the opted-out node. Auto-minted tasks are placed once the placement draft ships; a task made by hand without `--node` stays unplaced, and its follow-up laps fall to the lowest-id node as today.
+  - A replicated "review node" designation for the fleet, and a node-wide (all projects) form of the switch.
+  - Tying node-scoped project settings to the node that recorded them, for installs on two machines that share one database. No node-local project setting does that today; if that topology matters, it is its own idea covering all of them.
+  - The mint hold being measured from GitHub's requested-at time, which lets every node mint at once when a long-standing request first becomes mintable. That is its own idea. Where the opted-out node sorts lowest, the opted-in node still waits out its mint hold; `h9k config set --auto-pr-review-mint-hold 0` on the reviewing node is the existing lever, and the build may name it in the command's output.
+  - `h9k pr review` and other by-hand review starts on the opted-out node are unaffected; the switch governs only what the daemon starts on its own.
+  - Hand-off of a review between nodes or members is the third draft of this plan.
