@@ -907,6 +907,19 @@ not counted toward the cap, and shown as a needs-you row with the reply's first 
 own login wrote never counts. `--auto-pr-review off` silences mentions exactly as it silences
 review requests, with no separate switch for either trigger.
 
+`--auto-pr-review` is a team field and replicates to every node of the fleet and to every
+teammate's. `h9k project set <name> --auto-pr-review-here off` is its node-local companion: recorded
+on the node where it is run, never replicated, and `on` wherever it was never set. A node switched
+off still observes and records every review request and mention for the project, with an outcome
+that says auto pr-review is off on this node (distinct from the team setting being off), but it
+mints no pr-review task and dispatches no follow-up lap, even for a review placed on it. Every other
+node keeps the team speed and behaves as before. Turning the switch back on lets a standing request
+mint on the next sweep. The daemon's start-up line, `h9k project show` and `h9k status` print the
+team speed and the node's own switch side by side. What it deliberately does not do: refuse to claim
+an unplaced review queued by hand (that still falls to the lowest-id node's follow-up fallback, so
+while the opted-out node sorts lowest such a task gets no automatic follow-up lap from anyone), offer
+a node-wide form covering every project, or designate a replicated "review node" for the fleet.
+
 A mention on a pull request this install's own login wrote is the one exception to "mints the
 identical task type a review request does": the task it mints runs only the bounded answer lap,
 which drafts a reply to that one comment for the owner to walk, and never the two-lens review of the
