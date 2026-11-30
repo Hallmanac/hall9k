@@ -266,6 +266,16 @@ public sealed class TaskNextTests
     }
 
     [Fact]
+    public void A_replay_conflict_is_not_described_as_a_conflict_with_the_base_branch()
+    {
+        string text = Text(Closeout(RunState.Conflicting, replayConflict: true));
+
+        text.Should().Contain(
+                "a branch that could not be replayed commit by commit onto its base, though GitHub reports it mergeable")
+            .And.NotContain("a conflict with the base branch");
+    }
+
+    [Fact]
     public void A_pull_request_with_no_review_recorded_is_the_owners_to_read_and_merge()
     {
         Fixture delivered = Closeout(RunState.AwaitingReview, externalReview: ExternalReviewState.None);
@@ -500,7 +510,8 @@ public sealed class TaskNextTests
                 ParkedIsHumanGate: humanGate)));
     }
 
-    private static Fixture Closeout(RunState state, bool withEvent = true, ExternalReviewState? externalReview = null)
+    private static Fixture Closeout(
+        RunState state, bool withEvent = true, ExternalReviewState? externalReview = null, bool replayConflict = false)
     {
         Guid runId = DomainId.New();
         TaskListItem task = StatusFixtures.Task(TaskState.Done, runId, PullRequest);
@@ -517,7 +528,7 @@ public sealed class TaskNextTests
             {
                 "ChecksFailing" => new PullRequestChecksFailed(runId, ["build", "lint"], Recorded),
                 "ReviewPending" => new ReviewFeedbackReceived(runId, 3, Recorded),
-                "Conflicting" => new PullRequestConflictObserved(runId, Recorded),
+                "Conflicting" => new PullRequestConflictObserved(runId, Recorded, replayConflict),
                 "CloseoutParked" => new CloseoutParked(runId, "automatic follow-ups gave up after 3 laps", Recorded),
                 _ => new PullRequestOpened(runId, PullRequest, 7, Recorded),
             };

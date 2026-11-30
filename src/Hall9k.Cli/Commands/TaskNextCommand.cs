@@ -439,7 +439,10 @@ internal static class CloseoutObservations
         ReviewErrored errored when state == RunState.ReviewPending =>
             ($"a review errored ({errored.ReviewUrl})", errored.ObservedAt),
         PullRequestConflictObserved conflict when state == RunState.Conflicting =>
-            ("a conflict with the base branch", conflict.ObservedAt),
+            (conflict.ReplayConflict
+                ? "a branch that could not be replayed commit by commit onto its base, though GitHub reports it mergeable"
+                : "a conflict with the base branch",
+                conflict.ObservedAt),
         CloseoutParked parked when state == RunState.CloseoutParked => (parked.Reason, parked.ParkedAt),
         _ => null,
     };

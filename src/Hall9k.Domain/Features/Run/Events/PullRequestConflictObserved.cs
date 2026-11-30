@@ -8,4 +8,10 @@ namespace Hall9k.Domain.Features.Run.Events;
 /// CloseoutParked, when the automatic budget is spent) is appended in the same transaction,
 /// exactly like <see cref="PullRequestChecksFailed"/>.
 /// </summary>
-public sealed record PullRequestConflictObserved(Guid Id, DateTimeOffset ObservedAt);
+/// <param name="ReplayConflict">
+/// True when GitHub reported the pull request mergeable, but its branch could not be replayed
+/// commit by commit onto its base: GitHub refused the rebase merge, or the daemon's own
+/// behind-base rebase stopped on a conflict. False, and on every event recorded before this field
+/// existed, for GitHub's own CONFLICTING read.
+/// </param>
+public sealed record PullRequestConflictObserved(Guid Id, DateTimeOffset ObservedAt, bool ReplayConflict = false);

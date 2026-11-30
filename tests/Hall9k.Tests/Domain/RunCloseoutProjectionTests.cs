@@ -31,6 +31,11 @@ public sealed class RunCloseoutProjectionTests
         projection.Apply(new FakeEvent<PullRequestConflictObserved>(
             new PullRequestConflictObserved(id, Now.AddMinutes(-5))), view);
         view.State.Should().Be(RunState.Conflicting, "a conflicting branch is its own obstruction, distinct from checks and threads (backlog 44)");
+        view.LastConflictWasReplay.Should().BeFalse("an event recorded without the fact reads as GitHub's CONFLICTING read");
+
+        projection.Apply(new FakeEvent<PullRequestConflictObserved>(
+            new PullRequestConflictObserved(id, Now.AddMinutes(-4), ReplayConflict: true)), view);
+        view.LastConflictWasReplay.Should().BeTrue();
 
         projection.Apply(new FakeEvent<PullRequestChecksFailed>(
             new PullRequestChecksFailed(id, ["build (ubuntu-latest)", "test (windows-latest)"], Now)), view);
