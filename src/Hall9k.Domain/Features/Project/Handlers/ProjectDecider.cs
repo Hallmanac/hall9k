@@ -100,7 +100,8 @@ public static class ProjectDecider
         Optional<bool> requireChallenge = default,
         Optional<bool> takesFeedbackStep = default,
         Optional<Guid?> claudeCodeConnectionId = default,
-        Optional<MergeMethod> mergeMethod = default)
+        Optional<MergeMethod> mergeMethod = default,
+        Optional<bool> autoPrReviewHere = default)
     {
         if (repositoryPath.HasValue)
         {
@@ -542,7 +543,8 @@ public static class ProjectDecider
             RequireChallenge: requireChallenge,
             TakesFeedbackStep: takesFeedbackStep,
             ClaudeCodeConnectionId: claudeCodeConnectionId,
-            MergeMethod: mergeMethod);
+            MergeMethod: mergeMethod,
+            AutoPrReviewHere: autoPrReviewHere);
     }
 
     /// <summary>

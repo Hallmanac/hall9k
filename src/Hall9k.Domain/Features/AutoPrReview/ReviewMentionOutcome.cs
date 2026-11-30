@@ -87,6 +87,12 @@ public sealed record ReviewMentionOutcome
     /// <summary>Nothing was minted: this project explicitly recorded <c>--auto-pr-review off</c>.</summary>
     public static readonly ReviewMentionOutcome HeldSettingOff = new("HeldSettingOff");
 
+    /// <summary>
+    /// Nothing was minted: the project's team speed is on, but this node's own <c>--auto-pr-review-here off</c>
+    /// takes it out. A comment id is decided once, so turning the switch back on does not retry it.
+    /// </summary>
+    public static readonly ReviewMentionOutcome HeldOffOnThisNode = new("HeldOffOnThisNode");
+
     /// <summary>Nothing was minted: the comment predates this project's own cutoff (the no-backfill guard).</summary>
     public static readonly ReviewMentionOutcome HeldBeforeCutoff = new("HeldBeforeCutoff");
 
@@ -114,6 +120,7 @@ public sealed record ReviewMentionOutcome
         "coveredbyteammate" => CoveredByTeammate,
         "authorreplied" => AuthorReplied,
         "heldsettingoff" => HeldSettingOff,
+        "heldoffonthisnode" => HeldOffOnThisNode,
         "heldbeforecutoff" => HeldBeforeCutoff,
         "mintfailed" => MintFailed,
         _ => Unknown,

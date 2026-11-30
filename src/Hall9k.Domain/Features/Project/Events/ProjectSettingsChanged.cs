@@ -397,4 +397,13 @@ public sealed record ProjectSettingsChanged(
     /// <see cref="Project.MergeMethod.Rebase"/>. Trailing and optional so every stream written before it
     /// replays unchanged.
     /// </summary>
-    Optional<MergeMethod> MergeMethod = default);
+    Optional<MergeMethod> MergeMethod = default,
+    /// <summary>
+    /// Whether this node mints auto pr-review tasks and dispatches mention follow-up laps for this project,
+    /// set by <c>h9k project set --auto-pr-review-here on|off</c>. A node field and never a team one: it is
+    /// not mirrored into <see cref="ProjectTeamSettingsChanged"/>, so it never replicates, and a peer node of
+    /// the same fleet resolves its own. Absent reads on. The team <see cref="AutoPrReview"/> speed still
+    /// governs every node; this only takes this node out (<see cref="Project.AutoPrReviewSetting"/>).
+    /// Trailing and optional so every stream written before it replays unchanged.
+    /// </summary>
+    Optional<bool> AutoPrReviewHere = default);
