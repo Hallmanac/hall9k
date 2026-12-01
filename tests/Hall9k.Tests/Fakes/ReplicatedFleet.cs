@@ -137,18 +137,19 @@ internal sealed class ReplicatedFleet : IAsyncDisposable
             OneOwnerChain(), cancellationToken);
     }
 
-    /// <summary>
-    /// One owner root vouching for both A and B's own real node keys (the ones
-    /// <see cref="SeedNodeFileAsync"/> wrote), each one an Owner-role project member: the shape a
-    /// genuine one-owner fleet has today (every node under the same root, the Mac and Windows),
-    /// which is what the trust chain <see cref="EventReplicationInbox"/>'s own gate now requires
-    /// before it ever applies a project-settings-shaped event. A null chain, as this used to pass,
-    /// would gate every one of those out unconditionally rather than exercise the ordinary,
-    /// already-trusted case this fleet stands in for.
-    /// </summary>
     /// <summary>The one root <see cref="OneOwnerChain"/> vouches for both nodes under.</summary>
     public const string OwnerRoot = "fleet-owner-root-fingerprint";
 
+    /// <summary>
+    /// One owner root vouching for both A and B's own real node keys (the ones
+    /// <see cref="SeedNodeFileAsync"/> wrote), a project member in the role the fleet was started
+    /// with (Owner unless a test passes another to <see cref="StartAsync"/>): the shape a genuine one-owner
+    /// fleet has today (every node under the same root, the Mac and Windows), which is what the trust
+    /// chain <see cref="EventReplicationInbox"/>'s own gate now requires before it ever applies a
+    /// project-settings-shaped event. A null chain, as this used to pass, would gate every one of
+    /// those out unconditionally rather than exercise the ordinary, already-trusted case this fleet
+    /// stands in for.
+    /// </summary>
     private TrustChain OneOwnerChain()
     {
         const string root = OwnerRoot;
