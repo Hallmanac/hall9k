@@ -104,7 +104,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         if (!settings.Force)
         {
-            return await RunCooperativeAsync(store, session, taskId, reason, take, cancellationToken);
+            return await RunCooperativeAsync(store, session, taskId, reason, ledger, take, cancellationToken);
         }
 
         StreamState? fence = await session.Events.FetchStreamStateAsync(taskId, cancellationToken)
@@ -600,8 +600,8 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
     /// the daemon's own message sweep sends it, the same <c>h9k message send</c> convention.
     /// </summary>
     private static async Task<int> RunCooperativeAsync(
-        IDocumentStore store, IDocumentSession session, Guid taskId, string reason, TrackerAssignmentTake? take,
-        CancellationToken cancellationToken)
+        IDocumentStore store, IDocumentSession session, Guid taskId, string reason, ILedger ledger,
+        TrackerAssignmentTake? take, CancellationToken cancellationToken)
     {
         StreamState? fence = await session.Events.FetchStreamStateAsync(taskId, cancellationToken)
             ?? throw new DomainNotFoundException($"No task {taskId}.");
@@ -614,8 +614,19 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         string? ownerRootFingerprint = await OwnerRootFingerprintResolver.ResolveAsync(session, context.OwnerId, cancellationToken);
 
-        if (task.HolderNodeId is not { } holderNodeId)
+        if (TaskDecider.TakeRequestAddressee(task) is not { } holderNodeId)
         {
+            if (task.State == TaskState.Queued
+                && task.PlacedOnNodeId is { } placedOnNodeId
+                && placedOnNodeId != context.NodeId
+                && TaskDecider.IsGrantedToThisOwner(
+                    task.AssignedOwnerId, task.AssignedOwnerFingerprint, context.OwnerId, ownerRootFingerprint))
+            {
+                return await TakeQueuedFromSiblingAsync(
+                    store, session, task, fence, placedOnNodeId, context, ownerRootFingerprint, reason, ledger, take,
+                    cancellationToken);
+            }
+
             // The ordinary dispatch sweep claims a Queued task granted to the claiming node's
             // owner — by a bare AssignedOwnerId match, or, for a task assigned on a sibling node
             // of the same owner, by the recorded root fingerprint (idea f72138e1, widening
@@ -720,6 +731,112 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
             ?? throw new DomainNotFoundException($"No project {task.ProjectId}.");
+        return await AskAsync(
+            store, session, task, project, holderNodeId, context, ownerRootFingerprint, reason, take, cancellationToken);
+    }
+
+    /// <summary>
+    /// A Queued task of this node's own owner, placed on a sibling node: nothing claims it there
+    /// until that node's dispatch does, so the take re-places it here, the same act
+    /// <c>h9k task assign --node</c> permits this owner. Whether anything holds it is the ledger
+    /// record's call, read fresh, since a sibling's claim lands in its own database first and
+    /// reaches this node only by replication; the stream fence below catches only a change that has
+    /// already replicated. A ledger holder means the take moves nothing and asks that node instead.
+    /// A sibling claim landing after this re-placement but before it replicates there is settled by
+    /// the ledger's conditional write: this node's dispatch stands down on that holder. A task with
+    /// no ledger record has no such write to settle it, so the take refuses to move one.
+    /// </summary>
+    private static async Task<int> TakeQueuedFromSiblingAsync(
+        IDocumentStore store, IDocumentSession session, TaskAggregate task, StreamState fence, Guid placedOnNodeId,
+        BootstrapContext context, string? ownerRootFingerprint, string reason, ILedger ledger,
+        TrackerAssignmentTake? take, CancellationToken cancellationToken)
+    {
+        ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
+            ?? throw new DomainNotFoundException($"No project {task.ProjectId}.");
+        MemberLabelLookup labels = await MemberLabelling.LoadAsync(session, project.Id, ownerRootFingerprint, cancellationToken);
+        string placedLabel = MemberLabelling.NodeMarkup(placedOnNodeId, labels);
+
+        string recordPath = LedgerRefRegistry.RecordPath(task.Id);
+        LedgerFile record = await ledger.ReadAsync(
+            project.RepositoryPath, LedgerRefRegistry.Records.RefspecSource, recordPath, cancellationToken);
+        if (record.FetchFailed)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is placed on {placedLabel}, but its ledger record could not be read to check "
+                + "whether that node already holds it: the fetch failed. Nothing moved; re-run once the "
+                + "remote is reachable.");
+        }
+
+        if (!record.Exists)
+        {
+            // Without a record there is no conditional write for either node's claim to lose:
+            // DispatchEngine.TryClaimLedgerHolderAsync lets a claim through on a confirmed absence, so
+            // a sibling that claims before this re-placement replicates to it would run alongside this
+            // node. Auto-created reviews are never published and carry no record, so this is the
+            // ordinary shape for them, not an edge.
+            throw new DomainConflictException(
+                $"Task {task.Id} is placed on {placedLabel}, but it has no ledger record, so nothing would stop "
+                + "that node's dispatch and this one's from both claiming it while the move replicates. Nothing "
+                + "moved. Once that node claims it, h9k task take asks it for the task instead.");
+        }
+
+        TaskRecord parsed = TaskRecord.TryParse(record.Content)
+            ?? throw new DomainConflictException(
+                $"Task {task.Id}'s ledger record at {recordPath} could not be read back as a task record, so "
+                + "this take cannot tell whether a node holds it. Nothing moved.");
+
+        if (parsed.Holder is { } holder)
+        {
+            if (holder.NodeId == context.NodeId)
+            {
+                AnsiConsole.MarkupLine(
+                    $"[green]The ledger already names this node as task {task.Id}'s holder[/]; its claim here is "
+                    + "in flight. Nothing moved.");
+                return ExitCodes.Ok;
+            }
+
+            AnsiConsole.MarkupLine(
+                $"[yellow]Task {task.Id} is held by {MemberLabelling.NodeMarkup(holder.NodeId, labels)}[/]: the ledger "
+                + $"names it as the holder since {holder.Since:u}, so nothing moved. Asking that node for it instead.");
+            return await AskAsync(
+                store, session, task, project, holder.NodeId, context, ownerRootFingerprint, reason, take,
+                cancellationToken);
+        }
+
+        TaskPlacementChanged placed = TaskDecider.SetPlacement(task, context.NodeId, DateTimeOffset.UtcNow, context.OwnerId);
+        session.Events.Append(task.Id, expectedVersion: fence.Version + 1, placed);
+        try
+        {
+            await session.SaveChangesAsync(cancellationToken);
+        }
+        catch (EventStreamUnexpectedMaxEventIdException)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} changed while this take was placing it, so nothing moved. Check h9k task show "
+                + $"{task.Id} and re-run h9k task take once that settles.");
+        }
+
+        await Doorbell.RingAsync($"task-assigned:{task.Id}", cancellationToken);
+        AnsiConsole.MarkupLine(
+            $"[green]Task {task.Id} moved to this node[/] from {placedLabel}, where nothing held it. Reason: "
+            + $"{reason.Trim().EscapeMarkup()}");
+        AnsiConsole.MarkupLine(
+            "[dim]It is placed on this node now, and this node's next dispatch sweep claims it. If "
+            + $"{placedLabel} claimed it before the move reached it, the ledger names that node and this "
+            + "node's dispatch stands down, so it still runs on one node only.[/]");
+        return ExitCodes.Ok;
+    }
+
+    /// <summary>
+    /// Queues a claim request to <paramref name="holderNodeId"/>, the node that answers for this
+    /// task: its ledger holder, or the placed node of a review claimed at the now speed.
+    /// </summary>
+    private static async Task<int> AskAsync(
+        IDocumentStore store, IDocumentSession session, TaskAggregate task, ProjectDetails project, Guid holderNodeId,
+        BootstrapContext context, string? ownerRootFingerprint, string reason, TrackerAssignmentTake? take,
+        CancellationToken cancellationToken)
+    {
+        Guid taskId = task.Id;
         if (ownerRootFingerprint is null)
         {
             throw new DomainValidationException(
@@ -769,6 +886,13 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
             "[dim]Waiting — the daemon's next message sweep sends it, and its own reaction on "
             + $"{holderLabel} answers it. Check h9k task show {taskId} or h9k status for the "
             + $"answer; no answer within {timeoutMinutes} minute(s) means --force is the way on.[/]");
+        if (task.Type == TaskType.PrReview)
+        {
+            AnsiConsole.MarkupLine(
+                "[dim]Once granted, the review is placed on the asking node and runs again from the start there; "
+                + "the earlier run's findings report stays with that run.[/]");
+        }
+
         return ExitCodes.Ok;
     }
 
