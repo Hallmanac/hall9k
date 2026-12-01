@@ -1611,6 +1611,172 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
     }
 
     /// <summary>
+    /// A review this owner's fleet minted for Brian's request and then granted to a teammate is
+    /// the teammate's, so it is no coverage of Brian's, but the request it was minted from still
+    /// stands on GitHub. The sweep mints nothing over it, live or closed, and records that the
+    /// review was handed to the teammate.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_review_handed_to_a_teammate_still_covers_the_givers_standing_request(bool closed)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        string ownRoot = await EnsureOwnRootAsync(store, node, cts.Token);
+        Guid projectId = DomainId.New();
+        string repository = closed ? "acme/handed-cover-closed" : "acme/handed-cover-live";
+        const int number = 9101;
+        await SeedProjectAsync(
+            store, node, projectId, $"handed-cover-{closed}", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.Of(AutoPrReviewSpeed.Normal), cts.Token);
+        Guid moved = await SeedHandedReviewAsync(store, node, projectId, repository, number, ownRoot, closed, cts.Token);
+
+        // The same request the moved review was minted from: GitHub's requested-at is unchanged.
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), OneRequestedPullRequest(repository, number, Now.AddHours(-1)),
+            new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            await using IQuerySession query = store.QuerySession();
+            string reference = $"{WorkItemProvider.GitHubPullRequest.Value}:{repository}#{number}";
+            (await query.Query<TaskListItem>().Where(task => task.ExternalReference == reference).ToListAsync(cts.Token))
+                .Should().ContainSingle().Which.Id.Should().Be(moved, "the giver's fleet mints no second review");
+
+            ObservedReviewRequest observed = (await query.LoadAsync<ObservedReviewRequest>(
+                ObservedReviewRequest.ComputeId(node.NodeId, projectId, repository, number, "brian"), cts.Token))!;
+            observed.Outcome.Should().Be(ReviewRequestOutcome.HandedToTeammate);
+            observed.TaskId.Should().Be(moved);
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// A review handed to a teammate and then handed back is Brian's own again, so the standing
+    /// request reads as already covered by it, never as handed to a teammate named as Brian.
+    /// </summary>
+    [Fact]
+    public async Task A_review_handed_away_and_back_covers_the_standing_request_as_its_owners_own()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        string ownRoot = await EnsureOwnRootAsync(store, node, cts.Token);
+        Guid projectId = DomainId.New();
+        const string repository = "acme/handed-back";
+        const int number = 9103;
+        await SeedProjectAsync(
+            store, node, projectId, "handed-back", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.Of(AutoPrReviewSpeed.Normal), cts.Token);
+        Guid moved = await SeedHandedReviewAsync(store, node, projectId, repository, number, ownRoot, closed: false, cts.Token);
+        await using (IDocumentSession session = store.LightweightSession())
+        {
+            session.Events.Append(moved, new TaskHolderReleased(moved, Now.AddMinutes(-20), DomainId.New(), node.OwnerId, ownRoot));
+            session.Events.Append(moved, new TaskAbandoned(moved, "Done with it.", Now.AddMinutes(-10), DomainId.New()));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), OneRequestedPullRequest(repository, number, Now.AddHours(-1)),
+            new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            await using IQuerySession query = store.QuerySession();
+            ObservedReviewRequest observed = (await query.LoadAsync<ObservedReviewRequest>(
+                ObservedReviewRequest.ComputeId(node.NodeId, projectId, repository, number, "brian"), cts.Token))!;
+            observed.Outcome.Should().Be(ReviewRequestOutcome.AlreadyCovered);
+            observed.TaskId.Should().Be(moved);
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// A request GitHub records later than the one the handed review was minted from is a fresh
+    /// one: the moved review is the teammate's, so it mints a new review for Brian, whether the
+    /// moved one is still live or closed.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_later_request_mints_a_fresh_review_beside_one_handed_to_a_teammate(bool closed)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        string ownRoot = await EnsureOwnRootAsync(store, node, cts.Token);
+        Guid projectId = DomainId.New();
+        string repository = closed ? "acme/handed-rerequest-closed" : "acme/handed-rerequest-live";
+        const int number = 9102;
+        await SeedProjectAsync(
+            store, node, projectId, $"handed-rerequest-{closed}", repository, Now, Now.AddDays(-1),
+            Optional<AutoPrReviewSpeed>.Of(AutoPrReviewSpeed.Normal), cts.Token);
+        Guid moved = await SeedHandedReviewAsync(store, node, projectId, repository, number, ownRoot, closed, cts.Token);
+
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), OneRequestedPullRequest(repository, number, Now.AddMinutes(5)),
+            new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            await using IQuerySession query = store.QuerySession();
+            string reference = $"{WorkItemProvider.GitHubPullRequest.Value}:{repository}#{number}";
+            IReadOnlyList<TaskListItem> reviews = await query.Query<TaskListItem>()
+                .Where(task => task.ExternalReference == reference).ToListAsync(cts.Token);
+            reviews.Should().HaveCount(2);
+            TaskListItem fresh = reviews.Single(task => task.Id != moved);
+            fresh.AssigneeOwnerFingerprint.Should().Be(ownRoot, "the fresh review is Brian's own");
+
+            ObservedReviewRequest observed = (await query.LoadAsync<ObservedReviewRequest>(
+                ObservedReviewRequest.ComputeId(node.NodeId, projectId, repository, number, "brian"), cts.Token))!;
+            observed.Outcome.Should().Be(ReviewRequestOutcome.TaskCreated);
+            observed.TaskId.Should().Be(fresh.Id);
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// An auto-pr-review task minted for Brian's request an hour ago, then granted to a teammate
+    /// (the cooperative grant's own release, naming the teammate's root), and closed when asked.
+    /// </summary>
+    private static async Task<Guid> SeedHandedReviewAsync(
+        DocumentStore store, NodeContext node, Guid projectId, string repository, int number, string ownRoot,
+        bool closed, CancellationToken cancellationToken)
+    {
+        Guid moved = await SeedQueuedReviewAsync(
+            store, projectId, repository, number, "brian", node.OwnerId, ownRoot, cancellationToken);
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.Append(moved, new TaskHolderReleased(moved, Now.AddMinutes(-30), DomainId.New(), DomainId.New(), TeammateRoot));
+        if (closed)
+        {
+            session.Events.Append(moved, new TaskAbandoned(moved, "Done with it.", Now.AddMinutes(-10), DomainId.New()));
+        }
+
+        await session.SaveChangesAsync(cancellationToken);
+        TaskListItem row = (await session.LoadAsync<TaskListItem>(moved, cancellationToken))!;
+        row.HandedFromOwnerFingerprints.Should().Equal([ownRoot]);
+        row.AssigneeOwnerFingerprint.Should().Be(TeammateRoot);
+        return moved;
+    }
+
+    /// <summary>
     /// The auto-pr-review sweep runs the duplicate pass on its own, without any replication read
     /// having triggered it: two live auto-created reviews of one pull request that both sit in
     /// this node's store leave the sweep with one.

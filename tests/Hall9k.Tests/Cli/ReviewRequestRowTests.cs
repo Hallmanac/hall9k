@@ -161,6 +161,27 @@ public sealed class ReviewRequestRowTests
         row.Markup.Should().Contain($"held for node {DomainId.Short(leader)},");
     }
 
+    /// <summary>
+    /// A request whose review was handed to a teammate is answered: the row says who holds it now
+    /// and that only a later request mints again, and asks nothing of the giver.
+    /// </summary>
+    [Fact]
+    public void A_request_whose_review_was_handed_to_a_teammate_names_the_receiver_and_asks_nothing()
+    {
+        Guid moved = Guid.Parse("01a00d41-0000-7000-8000-0000000000aa");
+        ObservedReviewRequest handed = Observed(ReviewRequestOutcome.HandedToTeammate, Now.AddMinutes(-1), moved);
+        handed.OutcomeDetail = "Jordan";
+
+        ReviewRequestRow row = ReviewRequestPane.Compose(
+            handed, "sample-project", AutoPrReviewSetting.Unrecorded, covering: null, Now);
+
+        row.NeedsYou.Should().BeFalse("the handed review still answers the request");
+        row.Markup.Should().Contain($"the review was handed to Jordan: task {DomainId.Short(moved)} is theirs now");
+        row.Markup.Should().Contain("a later request of this login mints a fresh one");
+        row.Markup.Should().NotContain("h9k task add");
+        ReviewRequestOutcome.FromInput("HandedToTeammate").Should().Be(ReviewRequestOutcome.HandedToTeammate);
+    }
+
     /// <summary>Task 7ae690f5: the per-repository hourly mint cap is informational, never needs-you, the identical reason HeldForPeer is — the operator is only told why nothing started yet, never handed a lever the cap would swallow.</summary>
     [Fact]
     public void A_request_held_by_the_hourly_mint_cap_is_informational_and_names_the_window()

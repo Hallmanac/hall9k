@@ -401,6 +401,18 @@ internal static class ReviewRequestPane
                     : $"{opening}{age}; task {id} already covered it ({task.StateWord}) — {ClosedTaskHold(setting, task)}");
         }
 
+        // A review minted for this request and then handed to a teammate is theirs, and still answers
+        // this same standing request (the engine mints nothing over it), so nothing is asked of anyone.
+        if (outcome == ReviewRequestOutcome.HandedToTeammate)
+        {
+            string receiver = request.OutcomeDetail.IsBlank() ? "a teammate" : request.OutcomeDetail.EscapeMarkup();
+            string handedTask = request.TaskId is { } handedId ? $"task {DomainId.Short(handedId)}" : "the review";
+            return Informational(
+                request.Repository, request.Number,
+                $"{opening}{age}; the review was handed to {receiver}: {handedTask} is theirs now, and a later "
+                + "request of this login mints a fresh one");
+        }
+
         // A teammate's task covers nothing for this viewer, because the engine answers a request
         // only with a task of the viewer's own (OwnerScopedCoverage), so it never outranks the
         // held and needs-you outcomes below: the lever those name is still the viewer's. Only the
