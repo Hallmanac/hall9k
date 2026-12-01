@@ -35,6 +35,13 @@ public sealed record ReviewRequestOutcome
     /// <summary>A task already covered this pull request — auto-created earlier, or a human's own <c>h9k task add --from-pr</c>.</summary>
     public static readonly ReviewRequestOutcome AlreadyCovered = new("AlreadyCovered");
 
+    /// <summary>
+    /// Nothing was minted: a review this owner's fleet minted for this same standing request was
+    /// handed to a teammate (a grant moved it to them), so it still answers the request. The detail
+    /// names the receiving member. A later request of this owner mints afresh.
+    /// </summary>
+    public static readonly ReviewRequestOutcome HandedToTeammate = new("HandedToTeammate");
+
     /// <summary>Nothing was minted: this project explicitly recorded <c>--auto-pr-review off</c>.</summary>
     public static readonly ReviewRequestOutcome HeldSettingOff = new("HeldSettingOff");
 
@@ -88,6 +95,7 @@ public sealed record ReviewRequestOutcome
         "taskcreated" => TaskCreated,
         "taskcreatedparked" => TaskCreatedParked,
         "alreadycovered" => AlreadyCovered,
+        "handedtoteammate" => HandedToTeammate,
         "heldsettingoff" => HeldSettingOff,
         "heldoffonthisnode" => HeldOffOnThisNode,
         "heldbeforecutoff" => HeldBeforeCutoff,

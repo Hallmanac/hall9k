@@ -18,6 +18,7 @@ using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Features.Tasks.Handlers;
 using Hall9k.Domain.Features.Tasks.Projections;
 using Hall9k.Domain.Features.Tasks.Queries;
+using Hall9k.Domain.Features.Trust;
 using Hall9k.Domain.Infrastructure.Ids;
 using Hall9k.Domain.Shared.Exceptions;
 using Hall9k.Domain.Shared.ValueObjects;
@@ -375,6 +376,9 @@ internal static class AutoPrReviewObservation
                 + "(security review idea 6be68ee2, finding 1)",
             { } known when known == ReviewRequestOutcome.AlreadyCovered =>
                 $"task {task} already covers it; nothing new was created",
+            { } known when known == ReviewRequestOutcome.HandedToTeammate =>
+                $"the review was handed to {(detail.IsBlank() ? "a teammate" : detail)}: task {task}, minted for this "
+                + "request, is theirs now, and nothing new is created unless the request is made again",
             { } known when known == ReviewRequestOutcome.HeldSettingOff =>
                 "nothing was created: auto pr-review is off here, so this one is yours to take by hand",
             { } known when known == ReviewRequestOutcome.HeldOffOnThisNode =>
@@ -396,7 +400,8 @@ internal static class AutoPrReviewObservation
             _ => $"an outcome this build does not recognise ({RelayedText.OneLine(outcome.Value)})",
         };
 
-        return detail.IsBlank() ? sentence : $"{sentence} ({detail})";
+        // The receiving member is already in the handed-to sentence, so it is not repeated.
+        return detail.IsBlank() || outcome == ReviewRequestOutcome.HandedToTeammate ? sentence : $"{sentence} ({detail})";
     }
 }
 
@@ -1006,6 +1011,15 @@ public sealed class AutoPrReviewEngine(
                 + "this tick; nothing starts on its own from a request whose time is unproven",
                 repository, candidate.Number);
             return new MintAttempt(ReviewRequestOutcome.HeldRequestTimeUnknown, null, null, actor);
+        }
+
+        // A review this owner's fleet minted for this same request and then handed to a teammate
+        // still answers the request: it is the teammate's now, so it is no coverage of this owner's,
+        // but minting over it would hand this owner a second review of one standing request. A
+        // request GitHub records later than the one that minted it is a fresh one and mints.
+        if (await HandedToTeammateAsync(session, project, guessedReference, login, actor, cancellationToken) is { } handed)
+        {
+            return handed;
         }
 
         if (!AutoPrReviewCutoff.StartsOnItsOwn(actor.RequestedAt, cutoff))
@@ -1685,6 +1699,66 @@ public sealed class AutoPrReviewEngine(
             session, previousReview.Id, cancellationToken);
 
         return previousObserved?.RequestedAt is not { } previous || current > previous;
+    }
+
+    /// <summary>
+    /// The newest review this feature minted on this pull request for <paramref name="login"/> that a
+    /// grant has since moved from this owner to a teammate, answered as
+    /// <see cref="ReviewRequestOutcome.HandedToTeammate"/> while the request GitHub reports is still
+    /// the one it was minted from, live or closed. Null when there is none, or when this request is a
+    /// later one (<see cref="IsGenuineReRequestAsync"/>), which mints a fresh review for this owner.
+    /// A review added by hand carries no minting request and is never one of these.
+    /// </summary>
+    private async Task<MintAttempt?> HandedToTeammateAsync(
+        IDocumentSession session, ProjectDetails project, string guessedReference, string login,
+        ReviewRequestActor actor, CancellationToken cancellationToken)
+    {
+        string? thisOwnerRoot = await OwnerRootFingerprintResolver.ResolveAsync(session, node.OwnerId, cancellationToken);
+        if (thisOwnerRoot is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<TaskListItem> minted = await session.Query<TaskListItem>()
+            .Where(task => task.MatchesSql("lower(d.data ->> 'externalReference') = lower(?)", guessedReference))
+            .Where(task => task.WasAutoPrReviewCreated)
+            .Where(task => task.MatchesSql("d.data ->> 'type' = ?", TaskType.PrReview.Value))
+            .ToListAsync(cancellationToken);
+        foreach (TaskListItem moved in minted
+            .Where(task => task.HandedFromOwnerFingerprints.Contains(thisOwnerRoot))
+            .OrderByDescending(task => task.AddedAt)
+            .ThenByDescending(task => task.Id))
+        {
+            PullRequestReviewAssignmentObserved? mintedFrom = await MostRecentObservedAsync(session, moved.Id, cancellationToken);
+            if (!string.Equals(mintedFrom?.AssigneeLogin, login, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (await IsGenuineReRequestAsync(session, moved, actor.RequestedAt, cancellationToken))
+            {
+                return null;
+            }
+
+            string? receiverRoot = moved.AssigneeOwnerFingerprint ?? moved.AssignedOwnerFingerprint;
+            if (receiverRoot == thisOwnerRoot)
+            {
+                // Handed away and then back: the review is this owner's own again, so it covers the
+                // request as any of their own reviews does, and no teammate is named as holding it.
+                return new MintAttempt(
+                    ReviewRequestOutcome.AlreadyCovered, moved.Id,
+                    "a review minted for this same standing request was handed back to this owner and covers it",
+                    actor);
+            }
+
+            string receiver = receiverRoot is null
+                ? "a teammate"
+                : MemberLabelResolver.LabelForFingerprint(
+                    await session.LoadAsync<ProjectMemberLabels>(project.Id, cancellationToken), receiverRoot);
+            return new MintAttempt(ReviewRequestOutcome.HandedToTeammate, moved.Id, RelayedText.OneLine(receiver), actor);
+        }
+
+        return null;
     }
 
     /// <summary>
