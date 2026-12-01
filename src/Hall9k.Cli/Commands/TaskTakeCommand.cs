@@ -11,6 +11,7 @@ using Hall9k.Domain.Features.Owner;
 using Hall9k.Domain.Features.Project;
 using Hall9k.Domain.Features.Project.Projections;
 using Hall9k.Domain.Features.Replication;
+using Hall9k.Domain.Features.Run.Projections;
 using Hall9k.Domain.Features.Tasks;
 using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Features.Tasks.Handlers;
@@ -629,10 +630,21 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         if (addressee is null && TaskDecider.IsUnheldSentinelReviewClaim(task) && isOwnersOwnTask)
         {
-            AnsiConsole.MarkupLine(
-                $"[yellow]Task {taskId} is a review claimed at the now speed[/], but the run it is under has not "
-                + "reached this node yet, so there is no telling which node to ask. Nothing was asked; retry once "
-                + "replication catches up.");
+            // Only a run record this node has not received yet resolves by waiting. A claim with no
+            // current run, or a run recorded before runs carried their dispatching node, names no
+            // node however often this is retried. --force is no way on either (it refuses a task
+            // with no ledger holder), so that answer says the claim has to be given back first.
+            RunDetails? currentRun = task.CurrentRunId is { } currentRunId
+                ? await session.LoadAsync<RunDetails>(currentRunId, cancellationToken)
+                : null;
+            string unaddressable = task.CurrentRunId is not null && currentRun is null
+                ? "but the run it is under has not reached this node yet, so there is no telling which node to ask. "
+                    + "Nothing was asked; retry once replication catches up."
+                : "but the record of the run it is under names no node (it has no current run, or the run was "
+                    + "recorded before runs named the node that dispatched them), and retrying will not change "
+                    + "that, and --force has no ledger holder to override. Nothing was asked; the review moves "
+                    + "only once its claim is given back on the node where it was claimed.";
+            AnsiConsole.MarkupLine($"[yellow]Task {taskId} is a review claimed at the now speed[/], {unaddressable}");
             return ExitCodes.Ok;
         }
 
