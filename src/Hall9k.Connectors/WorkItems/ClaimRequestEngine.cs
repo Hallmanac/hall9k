@@ -8,6 +8,7 @@ using Hall9k.Domain.Features.Run.Projections;
 using Hall9k.Domain.Features.Tasks;
 using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Features.Tasks.Handlers;
+using Hall9k.Domain.Infrastructure.Ids;
 using Hall9k.Domain.Shared.Exceptions;
 using Hall9k.Domain.Shared.ValueObjects;
 using JasperFx.Events;
@@ -88,7 +89,12 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (TaskDecider.IsUnheldQueuedPlacement(task, myNodeId))
+        // A teammate's queued review placed here is answered by a grant, which moves it to them, not by
+        // the hand-over a sibling of this owner gets; every other request for a queued placement here is
+        // the hand-over's to answer, and it refuses another owner.
+        bool requesterIsAnotherOwner = request.RequesterOwnerFingerprint != myOwnerFingerprint;
+        if (TaskDecider.IsUnheldQueuedPlacement(task, myNodeId)
+            && !(requesterIsAnotherOwner && TaskDecider.IsUnheldQueuedReview(task)))
         {
             return await HandOverQueuedPlacementAsync(
                 session, project, task, fence, request, myNodeId, myOwnerFingerprint, now, cancellationToken);
@@ -103,23 +109,27 @@ public static class ClaimRequestEngine
         // refuse, and re-appending it every retry for as long as the message stays unhandled. A
         // now-speed review has no holder, so the node its current run is on answers
         // (TaskDecider.TakeRequestAddressee).
+        // A teammate may ask for a review this node answers for: one it holds, one whose now-speed run
+        // is on it, or a queued one placed on it (TaskDecider.TakeRequestAddressee). The requester's
+        // root is the one the watch loop verified against the ledger's trust chain.
         Guid? currentRunNodeId = await FindSentinelReviewRunNodeAsync(session, task, cancellationToken);
-        if (TaskDecider.TakeRequestAddressee(task, currentRunNodeId) != myNodeId)
+        if (TaskDecider.TakeRequestAddressee(task, currentRunNodeId, requesterIsAnotherOwner) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — a stale or misdirected claim request, "
                 + "nothing recorded.");
         }
 
-        RequireWithinOwnerForSentinelReview(task, request.RequesterOwnerFingerprint, myOwnerFingerprint);
-
         TaskTakeRequested requested = TaskDecider.RequestTake(
             task, request.RequesterNodeId, request.RequesterOwnerId, request.RequesterOwnerFingerprint,
-            request.Reason, now, request.RequesterTrackerIdentity, currentRunNodeId);
+            request.Reason, now, request.RequesterTrackerIdentity, currentRunNodeId, requesterIsAnotherOwner);
         session.Events.Append(taskId, expectedVersion: fence.Version + 1, requested);
         await session.SaveChangesAsync(cancellationToken);
 
-        if (project.TakePolicy == TakePolicy.Ask)
+        // An offer the assignee made to this requester's verified root is a grant made ahead of the
+        // request, so take-policy ask has nothing left to ask its human. Never matched on the owner id
+        // the request declares, which no node can verify.
+        if (project.TakePolicy == TakePolicy.Ask && !TaskDecider.IsOfferHonoured(task, request.RequesterOwnerFingerprint))
         {
             return ClaimRequestOutcome.Parked;
         }
@@ -131,19 +141,96 @@ public static class ClaimRequestEngine
                 myNodeId, myOwnerFingerprint, now, cancellationToken);
         }
 
-        RunDetails? liveRun = await FindLiveRunAsync(session, taskId, myNodeId, cancellationToken);
-        if (liveRun is not null)
-        {
-            string reason = $"a run is live for this task on this node, started at {liveRun.DispatchedAt:u}.";
-            return await RefuseAsync(
-                store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId, reason,
-                myNodeId, myOwnerFingerprint, now, cancellationToken);
-        }
+        // The live-run check reads the stream as it stood after the request was appended, so the grant
+        // is fenced on that same version.
+        return await AnswerUnparkedRequestAsync(
+            store, session, project, task, request, ledger, committer, signingKey, take, myNodeId, myOwnerFingerprint,
+            now, checkedVersion: fence.Version + 1, cancellationToken);
+    }
 
-        return await GrantAsync(
-            store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId,
-            request.RequesterTrackerIdentity, ledger, committer, signingKey, take, myNodeId, myOwnerFingerprint,
-            now, cancellationToken);
+    /// <summary>How many times an automatic answer re-checks a task whose stream moved under its grant before it refuses.</summary>
+    private const int MaxAutomaticGrantAttempts = 3;
+
+    /// <summary>
+    /// Answers a request nothing is left to ask a human about: refused while a run is live (on any
+    /// node for a move between members, on this node otherwise), granted otherwise, with the grant
+    /// fenced on <paramref name="checkedVersion"/>, the stream version the live-run check read. A
+    /// stream that moved in between (most likely this node's dispatch claimed the task) never leaves
+    /// the request pending: the check runs again against the new version, and a task that a claim
+    /// took in the meantime, or that keeps moving, is refused with a reason the requester can act on.
+    /// </summary>
+    internal static async Task<ClaimRequestOutcome> AnswerUnparkedRequestAsync(
+        IDocumentStore store,
+        IDocumentSession session,
+        ProjectDetails project,
+        TaskAggregate checkedTask,
+        ClaimEnvelopeCodec.ClaimRequestRecord request,
+        ILedger ledger,
+        LedgerCommitter committer,
+        LedgerSigningKey signingKey,
+        TrackerAssignmentTake? take,
+        Guid myNodeId,
+        string myOwnerFingerprint,
+        DateTimeOffset now,
+        long checkedVersion,
+        CancellationToken cancellationToken)
+    {
+        Guid taskId = checkedTask.Id;
+        bool betweenMembers = TaskDecider.IsMoveBetweenMembers(checkedTask, request.RequesterOwnerFingerprint, myOwnerFingerprint);
+        TaskAggregate task = checkedTask;
+        for (int attempt = 1; ; attempt++)
+        {
+            RunDetails? liveRun = betweenMembers
+                ? await FindLiveRunOnAnyNodeAsync(session, taskId, cancellationToken)
+                : await FindLiveRunAsync(session, taskId, myNodeId, cancellationToken);
+            if (liveRun is not null)
+            {
+                string reason = betweenMembers
+                    ? LiveRunOnAnyNodeReason(liveRun)
+                    : $"a run is live for this task on this node, started at {liveRun.DispatchedAt:u}.";
+                return await RefuseAsync(
+                    store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId, reason,
+                    myNodeId, myOwnerFingerprint, now, cancellationToken);
+            }
+
+            if (await TryGrantAsync(
+                    store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId,
+                    request.RequesterTrackerIdentity, ledger, committer, signingKey, take, myNodeId, myOwnerFingerprint,
+                    now, checkedVersion, cancellationToken) is { } granted)
+            {
+                return granted;
+            }
+
+            // The stream moved after the check. A claim that landed in between starts a run whose
+            // record may not exist yet, so a fresh live-run check cannot be trusted to see it: refuse,
+            // naming when the claim landed. Anything else re-checks against the new version, a bounded
+            // number of times.
+            StreamState moved = await FetchFenceAsync(session, taskId, cancellationToken);
+            TaskAggregate current = await FetchAggregateAsync(session, taskId, moved, cancellationToken);
+            string? raceReason = current.State == TaskState.Claimed && task.State != TaskState.Claimed
+                ? ClaimedDuringAnswerReason(current)
+                : OpenReviewLapReason(current)
+                    ?? (attempt == MaxAutomaticGrantAttempts
+                        ? "it kept changing while the request was being answered; ask again once it settles."
+                        : null);
+            if (raceReason is not null)
+            {
+                return await RefuseAsync(
+                    store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId, raceReason,
+                    myNodeId, myOwnerFingerprint, now, cancellationToken);
+            }
+
+            task = current;
+            checkedVersion = moved.Version;
+        }
+    }
+
+    /// <summary>The refusal an automatic answer gives when a claim landed between its live-run check and its grant.</summary>
+    private static string ClaimedDuringAnswerReason(TaskAggregate claimed)
+    {
+        string when = claimed.HolderSince is { } claimedAt ? $" at {claimedAt:u}" : string.Empty;
+        return $"a dispatch claimed this task{when}, after the request arrived, and its run is starting; ask again "
+            + "once that run has ended.";
     }
 
     /// <summary>
@@ -194,6 +281,13 @@ public static class ClaimRequestEngine
     /// project's tracker assignee best-effort, and queues the <see cref="MessageKind.ClaimGranted"/>
     /// reply. Refuses when this node no longer holds the task, or (the CLI-only path) when there is
     /// no pending request to answer at all.
+    /// <para>
+    /// <paramref name="checkedVersion"/> is the task stream version the caller ran its own live-run
+    /// check against. When given, the grant is refused, with nothing written to the ledger or the
+    /// stream, if the stream has moved past it since: a dispatch claim landing between that check and
+    /// this grant would otherwise be handed away while its run carries on. Null skips the check, for a
+    /// caller that made none.
+    /// </para>
     /// </summary>
     public static async Task<ClaimRequestOutcome> GrantAsync(
         IDocumentStore store,
@@ -210,20 +304,56 @@ public static class ClaimRequestEngine
         Guid myNodeId,
         string myOwnerFingerprint,
         DateTimeOffset now,
+        long? checkedVersion,
+        CancellationToken cancellationToken)
+    {
+        return await TryGrantAsync(
+                store, session, project, taskId, requesterNodeId, requesterOwnerId, requesterTrackerIdentity, ledger,
+                committer, signingKey, take, myNodeId, myOwnerFingerprint, now, checkedVersion, cancellationToken)
+            ?? throw new DomainConflictException(
+                $"Task {taskId} changed after it was checked for a live run (most likely a dispatch claimed it), "
+                + "so nothing was granted and the ledger was never touched. The request stays pending; answer it "
+                + "once any run of it has ended.");
+    }
+
+    /// <summary>
+    /// <see cref="GrantAsync"/>'s own work, returning null rather than throwing when the stream has
+    /// moved past <paramref name="checkedVersion"/>, so the automatic answer can check again instead
+    /// of leaving the request pending.
+    /// </summary>
+    private static async Task<ClaimRequestOutcome?> TryGrantAsync(
+        IDocumentStore store,
+        IDocumentSession session,
+        ProjectDetails project,
+        Guid taskId,
+        Guid requesterNodeId,
+        Guid requesterOwnerId,
+        string? requesterTrackerIdentity,
+        ILedger ledger,
+        LedgerCommitter committer,
+        LedgerSigningKey signingKey,
+        TrackerAssignmentTake? take,
+        Guid myNodeId,
+        string myOwnerFingerprint,
+        DateTimeOffset now,
+        long? checkedVersion,
         CancellationToken cancellationToken)
     {
         StreamState fence = await FetchFenceAsync(session, taskId, cancellationToken);
+        if (checkedVersion is { } checkedAt && fence.Version != checkedAt)
+        {
+            return null;
+        }
+
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (await FindTakeAddresseeAsync(session, task, cancellationToken) != myNodeId)
+        if (await FindTakeAddresseeAsync(session, task, myOwnerFingerprint, cancellationToken) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — a cooperative grant can only release a "
                 + "holder this node itself currently is.");
         }
-
-        RequireWithinOwnerForSentinelReview(task, task.PendingTakeRequestedByOwnerFingerprint, myOwnerFingerprint);
 
         if (OpenReviewLapReason(task) is { } lapReason)
         {
@@ -249,10 +379,21 @@ public static class ClaimRequestEngine
         // reason — a release that lands but is never recorded on the domain stream would leave the
         // ledger holder-less and freely claimable by any node's ordinary dispatch sweep, while this
         // task's own aggregate still names myNodeId, a genuine double-claim hazard.
-        TaskRecordHolder? previousHolder = await ReadCurrentHolderAsync(ledger, project.RepositoryPath, taskId, cancellationToken);
+        //
+        // A queued review that no node holds has no holder of this grant's to release, so the ledger
+        // is never touched for one. Releasing anyway would race this node's own dispatch claim of the
+        // same review: a holder that claim had only just written names this node, the release would
+        // clear it, and a lost append below would have nothing to restore, leaving a claimed review
+        // with an empty ledger holder.
+        bool unheldQueuedReview = TaskDecider.IsUnheldQueuedReview(task);
+        TaskRecordHolder? previousHolder = unheldQueuedReview
+            ? null
+            : await ReadCurrentHolderAsync(ledger, project.RepositoryPath, taskId, cancellationToken);
 
-        HolderReleaseResult release = await TaskLedgerHolder.TryReleaseAsync(
-            ledger, project.RepositoryPath, taskId, myNodeId, committer, signingKey, cancellationToken);
+        HolderReleaseResult release = unheldQueuedReview
+            ? HolderReleaseResult.NotHeld
+            : await TaskLedgerHolder.TryReleaseAsync(
+                ledger, project.RepositoryPath, taskId, myNodeId, committer, signingKey, cancellationToken);
         if (release.Verdict == HolderReleaseVerdict.Failed)
         {
             throw new DomainConflictException(
@@ -279,8 +420,8 @@ public static class ClaimRequestEngine
         {
             if (release.Verdict == HolderReleaseVerdict.NotHeld)
             {
-                // Nothing was released (a now-speed review never wrote a holder), so there is
-                // nothing to roll back either.
+                // Nothing was released (a now-speed review never wrote a holder, and an unheld
+                // queued review's grant never touches the ledger), so there is nothing to roll back.
                 throw new DomainConflictException(
                     $"Task {taskId} changed while recording this grant. Nothing was recorded and the ledger "
                     + "was never touched. Re-run once that settles.");
@@ -382,7 +523,7 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (await FindTakeAddresseeAsync(session, task, cancellationToken) != myNodeId)
+        if (await FindTakeAddresseeAsync(session, task, myOwnerFingerprint, cancellationToken) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — only the current holder can refuse a "
@@ -472,15 +613,51 @@ public static class ClaimRequestEngine
             .FirstOrDefaultAsync(cancellationToken);
 
     /// <summary>
+    /// The live run of this task on any node, if any: the newest of the same four live states
+    /// <see cref="FindLiveRunAsync"/> reads, sentinel runs included. A move of a review between two
+    /// members waits for every run of it to end, wherever it runs, since the review becomes another
+    /// member's and nothing on their fleet would stop a run still going on this one.
+    /// </summary>
+    public static Task<RunDetails?> FindLiveRunOnAnyNodeAsync(
+        IQuerySession session, Guid taskId, CancellationToken cancellationToken) =>
+        session.Query<RunDetails>()
+            .Where(run => run.TaskId == taskId)
+            .Where(run => run.MatchesSql(
+                "d.data ->> 'state' in (?, ?, ?, ?)",
+                RunState.Dispatched.Value, RunState.Running.Value, RunState.Verifying.Value, RunState.UnderReview.Value))
+            .OrderByDescending(run => run.DispatchedAt)
+            .FirstOrDefaultAsync(cancellationToken);
+
+    /// <summary>The refusal a live run on any node gives a move between members, naming the run's node and start time.</summary>
+    public static string LiveRunOnAnyNodeReason(RunDetails liveRun)
+    {
+        Guid runNodeId = liveRun.NodeId != Guid.Empty ? liveRun.NodeId : liveRun.DispatchingNodeId;
+        string where = runNodeId == Guid.Empty ? "a node this record does not name" : $"node {DomainId.Short(runNodeId)}";
+        return $"a run of this review is live on {where}, started at {liveRun.DispatchedAt:u}; the review stays "
+            + "where it is until that run ends.";
+    }
+
+    /// <summary>
     /// The node a take request for this task goes to and the only node that may answer it
     /// (<see cref="TaskDecider.TakeRequestAddressee"/>), with a sentinel-claimed review's current
-    /// run read from the replicated run record so the answer names the node that run is on.
+    /// run read from the replicated run record so the answer names the node that run is on. The
+    /// pending request's verified root decides whether it came from a teammate, which is what lets
+    /// the node a queued review is placed on answer it.
     /// </summary>
     public static async ValueTask<Guid?> FindTakeAddresseeAsync(
-        IQuerySession session, TaskAggregate task, CancellationToken cancellationToken)
+        IQuerySession session, TaskAggregate task, string? myOwnerFingerprint, CancellationToken cancellationToken)
+    {
+        bool requesterIsAnotherOwner = task.PendingTakeRequestedByOwnerFingerprint is { } requester
+            && requester != myOwnerFingerprint;
+        return await FindTakeAddresseeAsync(session, task, requesterIsAnotherOwner, cancellationToken);
+    }
+
+    /// <summary>The same reading for a caller that already knows whether the requester is another owner.</summary>
+    public static async ValueTask<Guid?> FindTakeAddresseeAsync(
+        IQuerySession session, TaskAggregate task, bool requesterIsAnotherOwner, CancellationToken cancellationToken)
     {
         Guid? currentRunNodeId = await FindSentinelReviewRunNodeAsync(session, task, cancellationToken);
-        return TaskDecider.TakeRequestAddressee(task, currentRunNodeId);
+        return TaskDecider.TakeRequestAddressee(task, currentRunNodeId, requesterIsAnotherOwner);
     }
 
     /// <summary>
@@ -521,24 +698,6 @@ public static class ClaimRequestEngine
             ? $"a review lap (h9k pr review) is open on this task, riding run {task.ReviewLapRunId}; "
                 + "it ends when the reviewer delivers a verdict, and the review can be taken after that."
             : null;
-
-    /// <summary>
-    /// A take of a sentinel-claimed review is a move within one owner's fleet only. A held task's
-    /// take between owners is the existing cooperative take and is untouched; a now-speed review
-    /// had no lever between owners before this answered for it, and still has none.
-    /// <paramref name="requesterOwnerFingerprint"/> is the root the watch loop already verified
-    /// against the ledger's trust chain before anything here runs.
-    /// </summary>
-    private static void RequireWithinOwnerForSentinelReview(
-        TaskAggregate task, string? requesterOwnerFingerprint, string myOwnerFingerprint)
-    {
-        if (TaskDecider.IsUnheldSentinelReviewClaim(task) && requesterOwnerFingerprint != myOwnerFingerprint)
-        {
-            throw new DomainConflictException(
-                $"Task {task.Id} is a review claimed at the now speed, which only a node of this node's own "
-                + "owner can take; the request came from another owner, nothing recorded.");
-        }
-    }
 
     /// <summary>
     /// A claim request is acted on under the task's own project's take policy, repository and

@@ -121,6 +121,12 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
         header.AddRow("Id", $"[dim]{details.Id}[/]");
         header.AddRow("Scope", ScopeInput.Markup(details.Scope));
         header.AddRow("Assigned to", await AssigneeMarkupAsync(session, details, labels, cancellationToken));
+        if (details.HolderNodeId is not null
+            || (details.Type == TaskType.PrReview && TaskNodeStanding.IsLiveNowSpeedClaim(details.IsInteractiveClaim, details.State)))
+        {
+            header.AddRow("Node", (await NodeStandingAsync(session, details, cancellationToken)).EscapeMarkup());
+        }
+
         if (details.PlacedOnNodeId is { } placedOnNodeId)
         {
             // idea 202383dc: an owner can place a task on one of their own nodes — advisory to
@@ -919,6 +925,17 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
         return ExitCodes.Ok;
     }
 
+    /// <summary>Which node the task is on (<see cref="TaskNodeStanding"/>), with its current run read so a now-speed review names the node that run is on.</summary>
+    private static async Task<string> NodeStandingAsync(
+        IQuerySession session, TaskDetails details, CancellationToken cancellationToken)
+    {
+        RunDetails? currentRun = details.CurrentRunId is { } runId
+            ? await session.LoadAsync<RunDetails>(runId, cancellationToken)
+            : null;
+        return TaskNodeStanding.Describe(
+            details.HolderNodeId, details.IsInteractiveClaim, details.State, currentRun, details.PlacedOnNodeId);
+    }
+
     /// <summary>
     /// A teammate's task, in the words that are true for a reader who does not own it: its state
     /// word, its objective, who owns it (through <see cref="MemberLabelResolver"/>), what it was
@@ -947,6 +964,7 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
             ? "[dim]a teammate; this node cannot resolve which one[/]"
             : $"{ExternalText.OneLineMarkup(row.TeammateOwner)} [dim](a teammate)[/]");
         header.AddRow("Assigned to", await AssigneeMarkupAsync(session, details, labels, cancellationToken));
+        header.AddRow("Node", (await NodeStandingAsync(session, details, cancellationToken)).EscapeMarkup());
         if (details.PullRequestUrl.IsNotBlank())
         {
             header.AddRow("PR", $"[link]{details.PullRequestUrl.EscapeMarkup()}[/]");

@@ -618,17 +618,12 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         bool isOwnersOwnTask = TaskDecider.IsGrantedToThisOwner(
             task.AssignedOwnerId, task.AssignedOwnerFingerprint, context.OwnerId, ownerRootFingerprint);
-        Guid? addressee = await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, cancellationToken);
+        // A teammate's review is asked for through the node that answers for it: its holder, the node
+        // its now-speed run is on, or the node a queued one is placed on (TaskDecider.TakeRequestAddressee).
+        Guid? addressee = await ClaimRequestEngine.FindTakeAddresseeAsync(
+            session, task, requesterIsAnotherOwner: !isOwnersOwnTask, cancellationToken);
 
-        // A review claimed at the now speed is answered only within one owner's fleet; another
-        // owner's take of it keeps the no-lever answer it always had, and the node it is on refuses
-        // such a request anyway (ClaimRequestEngine.ReceiveRequestAsync).
-        if (TaskDecider.IsUnheldSentinelReviewClaim(task) && !isOwnersOwnTask)
-        {
-            addressee = null;
-        }
-
-        if (addressee is null && TaskDecider.IsUnheldSentinelReviewClaim(task) && isOwnersOwnTask)
+        if (addressee is null && TaskDecider.IsUnheldSentinelReviewClaim(task))
         {
             // Only a run record this node has not received yet resolves by waiting. A claim with no
             // current run, or a run recorded before runs carried their dispatching node, names no
@@ -689,6 +684,15 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
                         + $"owner, but it is {task.State.Value}, not Queued — the dispatch sweep only claims a "
                         + "Queued task, so there is nothing for it to pick up yet.");
                 }
+            }
+            else if (TaskDecider.IsUnheldQueuedReview(task))
+            {
+                // A teammate's queued review is answered by the node it is placed on; placed on none,
+                // no node of theirs answers for it yet, and only their own dispatch will claim it.
+                AnsiConsole.MarkupLine(
+                    $"[yellow]Task {taskId} is a teammate's review, queued and placed on no node[/], so there is no "
+                    + "node to ask for it. Nothing was sent. Once one of their nodes claims it, or it is placed on "
+                    + "one, h9k task take asks that node.");
             }
             else
             {
@@ -759,6 +763,14 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         {
             AnsiConsole.MarkupLine($"[green]This node already holds task {taskId}.[/]");
             return ExitCodes.Ok;
+        }
+
+        // A member holds one review of a pull request at a time, so asking for a teammate's review of a
+        // pull request this member already reviews is refused before anything is sent.
+        if (!isOwnersOwnTask && task.Type == TaskType.PrReview && ownerRootFingerprint is not null)
+        {
+            await TeammateReviewDuplicate.RefuseIfReceiverHasOneAsync(
+                session, task, ownerRootFingerprint, teammateLabel: null, cancellationToken);
         }
 
         ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
@@ -948,6 +960,13 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
             "[dim]Waiting — the daemon's next message sweep sends it, and its own reaction on "
             + $"{holderLabel} answers it. Check h9k task show {taskId} or h9k status for the "
             + $"answer; {noAnswer}[/]");
+        if (!isOwnersOwnTask && TaskDecider.IsOfferHonoured(task, ownerRootFingerprint))
+        {
+            AnsiConsole.MarkupLine(
+                "[green]It was offered to you[/], so that node grants it without asking its human, unless a run "
+                + "of it is live.");
+        }
+
         if (answer == TakeAnswer.QueuedPlacement)
         {
             AnsiConsole.MarkupLine(
@@ -958,15 +977,15 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         }
         else if (task.Type == TaskType.PrReview)
         {
-            // A grant places the task on the grantee within one owner (TaskDecider.PlaceGrantWithinOwner)
-            // or when it was already placed somewhere; a grant to another owner of a review nobody
-            // placed leaves it unplaced, so any node of that owner may claim it.
-            string where = isOwnersOwnTask || task.PlacedOnNodeId is not null
-                ? "is placed on the asking node and runs again from the start there"
-                : "is assigned to this node's owner and runs again from the start on whichever of its nodes "
-                    + "claims it first";
-            AnsiConsole.MarkupLine(
-                $"[dim]Once granted, the review {where}; the earlier run's findings report stays with that run.[/]");
+            // Within one owner a grant places the task on the asking node (TaskDecider.PlaceGrantWithinOwner);
+            // a teammate's grant assigns it to this member, queued and placed on no node of theirs, so only
+            // this member's own fleet claims it.
+            AnsiConsole.MarkupLine(isOwnersOwnTask
+                ? "[dim]Once granted, the review is placed on the asking node and runs again from the start there; "
+                    + "the earlier run's findings report stays with that run.[/]"
+                : "[dim]Once granted, the review is yours: it is assigned to you, queued, and claimed by one of your "
+                    + "nodes, never by theirs, and it runs again from the start; the earlier run's findings report "
+                    + "stays with that run.[/]");
         }
 
         return ExitCodes.Ok;

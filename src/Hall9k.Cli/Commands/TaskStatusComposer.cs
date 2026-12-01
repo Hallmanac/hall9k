@@ -579,7 +579,9 @@ internal static class TaskStatusComposer
             task.AddedAt,
             Assignee: ownerLabel,
             PartialHistoryHeld: IsPartialHistoryHeld(task),
-            TeammateOwner: ownerLabel);
+            TeammateOwner: ownerLabel,
+            TeammateNode: TaskNodeStanding.Describe(
+                task.HolderNodeId, task.IsInteractiveClaim, task.State, run, task.PlacedOnNodeId));
     }
 
     /// <summary>

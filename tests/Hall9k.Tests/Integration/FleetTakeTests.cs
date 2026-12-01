@@ -107,9 +107,12 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         Guid taskId = await SeedQueuedAsync(fleet, TaskType.PrReview, placedOn: fleet.Context.NodeId);
         Guid asker = DomainId.New();
 
-        Func<Task> fromAnotherOwner = () => ReceiveAsync(fleet, taskId, asker, "another-owners-root", new FakeLedger());
+        // A teammate's request for a queued review placed here is answered by a grant instead
+        // (MemberReviewMoveTests), so the hand-over's refusal of another owner is proved on a chore.
+        Guid choreId = await SeedQueuedAsync(fleet, TaskType.Chore, placedOn: fleet.Context.NodeId);
+        Func<Task> fromAnotherOwner = () => ReceiveAsync(fleet, choreId, asker, "another-owners-root", new FakeLedger());
         await fromAnotherOwner.Should().ThrowAsync<DomainConflictException>().WithMessage("*another owner*");
-        (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(fleet.Context.NodeId);
+        (await LoadAsync(choreId)).PlacedOnNodeId.Should().Be(fleet.Context.NodeId);
 
         ClaimRequestOutcome outcome = await ReceiveAsync(fleet, taskId, asker, fleet.Root, new FakeLedger());
 
@@ -223,7 +226,7 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     [Fact]
-    public async Task Another_owners_take_of_a_now_speed_review_asks_no_one_and_the_run_node_refuses_one()
+    public async Task Another_owners_take_of_a_now_speed_review_asks_its_run_node_which_grants_it_to_them()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Auto);
         Guid otherOwner = DomainId.New();
@@ -233,18 +236,22 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         (int result, string output) = await TakeAsync(othersReview, new FakeLedger());
 
         result.Should().Be(ExitCodes.Ok);
-        output.Should().Contain("no cooperative lever");
-        await NoClaimRequestQueuedAsync();
+        output.Should().Contain("Asked");
+        await ClaimRequestQueuedToAsync(othersNode);
 
         Guid mine = await SeedNowSpeedReviewAsync(fleet, placedOn: fleet.Context.NodeId);
         FakeLedger ledger = new();
         await SeedRecordAsync(ledger, mine, holder: null);
-        Func<Task> receive = () => ReceiveAsync(fleet, mine, DomainId.New(), "another-owners-root", ledger);
+        Guid asker = DomainId.New();
+        string anotherRoot = new('4', 64);
 
-        await receive.Should().ThrowAsync<DomainConflictException>().WithMessage("*only a node of this node's own owner*");
+        ClaimRequestOutcome outcome = await ReceiveAsync(fleet, mine, asker, anotherRoot, ledger);
+
+        outcome.Verdict.Should().Be(ClaimRequestVerdict.Granted);
         TaskAggregate task = await LoadAsync(mine);
-        task.State.Should().Be(TaskState.Claimed);
-        task.PendingTakeRequestedByNodeId.Should().BeNull("nothing is recorded for a request between owners");
+        task.State.Should().Be(TaskState.Queued);
+        task.AssigneeOwnerFingerprint.Should().Be(anotherRoot, "the review is the asking member's alone once granted");
+        task.PlacedOnNodeId.Should().Be(asker);
     }
 
     [Fact]
@@ -285,7 +292,7 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         {
             await TaskGrantCommand.RunAsync(
                 _postgres.Store, session, new TaskGrantCommand.Settings { Id = granted.ToString() }, ledger, take: null,
-                new NodeKeyStore(), CancellationToken.None);
+                new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
         }
 
         await using (IDocumentSession session = _postgres.Store.LightweightSession())
@@ -448,7 +455,7 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         await using IDocumentSession session = _postgres.Store.LightweightSession();
         Func<Task> grant = () => TaskGrantCommand.RunAsync(
             _postgres.Store, session, new TaskGrantCommand.Settings { Id = askTask.ToString() }, ledger, take: null,
-            new NodeKeyStore(), CancellationToken.None);
+            new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await grant.Should().ThrowAsync<DomainConflictException>().WithMessage("*review lap*");
         (await LoadAsync(askTask)).State.Should().Be(TaskState.Claimed);
@@ -467,7 +474,7 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         await using IDocumentSession session = _postgres.Store.LightweightSession();
         Func<Task> grant = () => TaskGrantCommand.RunAsync(
             _postgres.Store, session, new TaskGrantCommand.Settings { Id = taskId.ToString() }, ledger, take: null,
-            new NodeKeyStore(), CancellationToken.None);
+            new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await grant.Should().ThrowAsync<DomainConflictException>().WithMessage($"*{started:u}*");
         (await LoadAsync(taskId)).State.Should().Be(TaskState.Claimed);

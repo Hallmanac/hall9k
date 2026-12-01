@@ -813,7 +813,12 @@ public static class CliCommandTree
                 + "It shows your own work: the tasks this node's owner may act on, or has asked to take. "
                 + "A teammate's task is held back, counted in no band, and the header says once how many "
                 + "rows that is; --everyone lists them as a Teammates band of their own, which names each "
-                + "owner and never carries a cause or a next step written for the owner.")
+                + "owner and the node each task is on (the node holding it, the node a now-speed review's run "
+                + "is on, or the node a task is placed on, whether it is Queued or has moved on), and never "
+                + "carries a cause or a next step "
+                + "written for the owner. A pr-review task a teammate has offered you (h9k task grant --to) "
+                + "shows as an \"Offered to you\" line naming the task, who offered it and why, with the "
+                + "h9k task take that accepts it; the line goes once the offer ends.")
             .WithExample("status")
             .WithExample("status", "--everyone");
         config.AddCommand<LogsCommand>("logs")
@@ -1895,7 +1900,11 @@ public static class CliCommandTree
                     + "investigation — h9k status names the task, this says what happened to it. Takes "
                     + "the full id or an unambiguous fragment. A teammate's task is shown as theirs: it "
                     + "names its owner, its state, objective, acceptance criteria and runs, and carries no "
-                    + "cause, phase or next step, which are the owner's to read.")
+                    + "cause, phase or next step, which are the owner's to read. A Node row says which node the "
+                    + "task is on: the node holding it, the node a now-speed review's run is on, or the node it "
+                    + "is placed on, whether it is Queued or has moved on. It is always shown for a teammate's "
+                    + "task, and for your own "
+                    + "while a node holds it or it is a review claimed at the now speed.")
                 .WithExample("task", "show", "28b19893");
             task.AddCommand<TaskNextCommand>("next")
                 .WithDescription(
@@ -2344,9 +2353,18 @@ public static class CliCommandTree
                     + "names a holder, nothing moves and that node is asked instead. A task with no ledger record "
                     + "(an auto-created review has none) is not moved here, since no lock would stop both nodes "
                     + "claiming it; the node it is placed on is asked, and its daemon hands the placement over "
-                    + "at once under either take-policy unless it has already claimed the task. A pr-review task a sibling "
-                    + "claimed at the now speed has no holder, so the node its run is on is asked for it, and "
-                    + "only by a node of the same owner. The "
+                    + "at once under either take-policy unless it has already claimed the task. A pr-review task "
+                    + "claimed at the now speed has no holder, so the node its run is on is asked for it.\n"
+                    + "A teammate's pr-review task changes hands the same way: a held one is asked for from its "
+                    + "holder, one claimed at the now speed from the node its run is on, and a Queued one from the "
+                    + "node it is placed on (placed on none, nothing is sent and the take says there is no node to "
+                    + "ask). Granted, the review is yours alone: it is assigned to you, Queued, placed on no node "
+                    + "of theirs, and claimed only by your own fleet, while their commands refuse them on it and "
+                    + "their fleet never claims or re-mints it for the same review request. Their node refuses "
+                    + "while any run of the review is live on any of their nodes, naming its start time. A take "
+                    + "is refused before anything is sent when you already have a live review of the same pull "
+                    + "request. A review they offered you (h9k task grant --to) shows in your h9k status, and "
+                    + "your take of it is granted under either take policy.\nThe "
                     + "project's own take-policy decides how the asked node answers: auto (the default) grants "
                     + "it on receipt when no run of the task is live there (queued runs, now-speed launches, "
                     + "mention follow-up laps and h9k pr review laps all count), releasing the ledger holder "
@@ -2373,15 +2391,28 @@ public static class CliCommandTree
                     + "asking node, where a granted review runs again from the start. Answered by the ledger "
                     + "holder, or, for a review claimed at the now speed, by the node its run is on. Refused "
                     + "when this node is neither, when a run of the task is live here (naming its start time), "
-                    + "or when there is no pending request to answer.")
-                .WithExample("task", "grant", "28b19893");
+                    + "or when there is no pending request to answer. Answering a teammate's request for a "
+                    + "pr-review task, it is refused while any run of the review is live on any node of yours, "
+                    + "and a queued review no node holds is answered by the node it is placed on.\n"
+                    + "With --to <member> --reason, it offers your own pr-review task to that teammate before "
+                    + "they ask: the offer records their owner root fingerprint and is honoured only for a take "
+                    + "request whose verified root is that one (the owner id a request declares is never read), "
+                    + "under either take policy. It shows in their h9k status with the task, you, and the reason. "
+                    + "Refused when the review is not assigned to you, while a review lap or any run of it is live "
+                    + "on any node (naming the run's start time), when no node of yours answers for it, and when "
+                    + "the teammate already has a live review of the same pull request (naming that task). The "
+                    + "offer ends when they take it, when the review moves to anyone, when it is Done or "
+                    + "Abandoned, or when a later offer replaces it.")
+                .WithExample("task", "grant", "28b19893")
+                .WithExample("task", "grant", "28b19893", "--to", "jordan", "--reason", "\"Jordan wrote the module this touches\"");
             task.AddCommand<TaskRefuseCommand>("refuse")
                 .WithDescription(
                     "Refuse a parked cooperative take request (idea 202383dc, item 5, take-policy ask) with "
                     + "--reason: appends a task-stream event naming the requester and the reason and queues a "
                     + "claim-refused envelope for the requester's own node. Carries no ledger or claim change. "
                     + "Answered by the ledger holder, or, for a review claimed at the now speed, by the node its "
-                    + "run is on. Refused when this node is neither, or when there is no pending request to "
+                    + "run is on, or, for a teammate's queued pr-review task no node holds, by the node it is placed "
+                    + "on. Refused when this node is none of these, or when there is no pending request to "
                     + "answer.")
                 .WithExample("task", "refuse", "28b19893", "--reason", "\"Still mid-refactor here; ask again once the pull request lands\"");
             task.AddCommand<TaskDelegateCommand>("delegate")

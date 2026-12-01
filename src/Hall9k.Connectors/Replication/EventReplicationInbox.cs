@@ -2056,6 +2056,17 @@ public sealed class EventReplicationInbox(
         && sender.FleetNodeIds.Contains(originNodeId);
 
     /// <summary>
+    /// Whether <paramref name="task"/> is a review no node holds that a grant may still move: a queued
+    /// one (<see cref="TaskDecider.IsUnheldQueuedReview"/>) or one claimed at the now speed
+    /// (<see cref="TaskDecider.IsUnheldSentinelReviewClaim"/>). These are the only unheld tasks a take
+    /// request is ever addressed for (<see cref="TaskDecider.TakeRequestAddressee"/>), so a grant of any
+    /// other unheld task, a chore or a closed review among them, is never accepted on the assignee's word
+    /// alone.
+    /// </summary>
+    internal static bool IsUnheldReviewGrantable(TaskAggregate task) =>
+        TaskDecider.IsUnheldQueuedReview(task) || TaskDecider.IsUnheldSentinelReviewClaim(task);
+
+    /// <summary>
     /// Whether a <see cref="TaskHolderReleased"/> from <paramref name="originNodeId"/> reached a task
     /// that another node now holds. A task with no holder has nothing for the release to wipe, so it
     /// applies as ever; so does one from the node the holder names.
@@ -2210,6 +2221,20 @@ public sealed class EventReplicationInbox(
 
                 if (task.HolderOwnerRootFingerprint == sender.RootFingerprint
                     || IsSameOwnerSentinelReviewGrant(task, (TaskHolderReleased)eventData, sender, originNodeId))
+                {
+                    return TaskActVerdict.Allowed;
+                }
+
+                // A grant of a review no node holds (a queued one placed on a node, or one claimed at
+                // the now speed) is appended by the node that answers for it, which is the assignee's:
+                // there is no holder to judge it by, so the assignee is. Any other sender still holds,
+                // since the assignment that would allow it may not have arrived yet. Only those two
+                // review shapes qualify: a grant of anything else (a chore, a closed review) would
+                // reassign and requeue the task here without GrantTake's guards ever having run.
+                if (IsUnheldReviewGrantable(task)
+                    && task.HolderOwnerRootFingerprint is null
+                    && eventData is TaskHolderReleased { GrantedToNodeId: not null }
+                    && task.AssigneeOwnerFingerprint == sender.RootFingerprint)
                 {
                     return TaskActVerdict.Allowed;
                 }

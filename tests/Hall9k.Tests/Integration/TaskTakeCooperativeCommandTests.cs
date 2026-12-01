@@ -108,7 +108,7 @@ public sealed class TaskTakeCooperativeCommandTests : IClassFixture<PostgresFixt
         await using IDocumentSession grantSession = _postgres.Store.LightweightSession();
         TaskGrantCommand.Settings grantSettings = new() { Id = taskId.ToString() };
         Func<Task> grantAct = () => TaskGrantCommand.RunAsync(
-            _postgres.Store, grantSession, grantSettings, ledger, take: null, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, grantSession, grantSettings, ledger, take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
         await grantAct.Should().NotThrowAsync();
 
         TaskAggregate afterGrant = (await grantSession.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: CancellationToken.None))!;
@@ -141,7 +141,7 @@ public sealed class TaskTakeCooperativeCommandTests : IClassFixture<PostgresFixt
         await using IDocumentSession grantSession = _postgres.Store.LightweightSession();
         TaskGrantCommand.Settings grantSettings = new() { Id = taskId.ToString() };
         Func<Task> grantAct = () => TaskGrantCommand.RunAsync(
-            _postgres.Store, grantSession, grantSettings, ledger, take: null, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, grantSession, grantSettings, ledger, take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await grantAct.Should().ThrowAsync<DomainConflictException>().WithMessage("*live*");
 
@@ -159,7 +159,7 @@ public sealed class TaskTakeCooperativeCommandTests : IClassFixture<PostgresFixt
         await using IDocumentSession session = _postgres.Store.LightweightSession();
         TaskGrantCommand.Settings settings = new() { Id = taskId.ToString() };
         Func<Task> act = () => TaskGrantCommand.RunAsync(
-            _postgres.Store, session, settings, new FakeLedger(), take: null, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, session, settings, new FakeLedger(), take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainConflictException>().WithMessage("*no pending take request*");
     }
