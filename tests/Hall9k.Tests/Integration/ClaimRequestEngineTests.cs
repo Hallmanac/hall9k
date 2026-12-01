@@ -168,7 +168,7 @@ public sealed class ClaimRequestEngineTests : IClassFixture<PostgresFixture>, IA
         await SeedRecordAsync(ledger, taskId, new TaskRecordHolder("my-fingerprint", myNodeId, "MY-NODE", Now.AddHours(-2)));
 
         await using IDocumentSession runSession = _postgres.Store.LightweightSession();
-        runSession.Store(new RunListItem
+        runSession.Store(new RunDetails
         {
             Id = DomainId.New(), TaskId = taskId, NodeId = myNodeId, State = RunState.Running, DispatchedAt = Now.AddMinutes(-10),
         });

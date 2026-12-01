@@ -94,8 +94,9 @@ public static class ClaimRequestEngine
         // it since, or never held it at all). GrantAsync/RefuseAsync both already refuse a caller
         // that is not the current holder, but only after this method would otherwise have appended
         // TaskTakeRequested first — parking a request no answer here could ever actually grant or
-        // refuse, and re-appending it every retry for as long as the message stays unhandled.
-        if (task.HolderNodeId != myNodeId)
+        // refuse, and re-appending it every retry for as long as the message stays unhandled. A
+        // now-speed review has no holder, so its placed node answers (TaskDecider.TakeRequestAddressee).
+        if (TaskDecider.TakeRequestAddressee(task) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — a stale or misdirected claim request, "
@@ -113,7 +114,7 @@ public static class ClaimRequestEngine
             return ClaimRequestOutcome.Parked;
         }
 
-        RunListItem? liveRun = await FindLiveRunAsync(session, taskId, myNodeId, cancellationToken);
+        RunDetails? liveRun = await FindLiveRunAsync(session, taskId, myNodeId, cancellationToken);
         if (liveRun is not null)
         {
             string reason = $"a run is live for this task on this node, started at {liveRun.DispatchedAt:u}.";
@@ -157,7 +158,7 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (task.HolderNodeId != myNodeId)
+        if (TaskDecider.TakeRequestAddressee(task) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — a cooperative grant can only release a "
@@ -195,13 +196,31 @@ public static class ClaimRequestEngine
         }
 
         TaskHolderReleased granted = TaskDecider.GrantTake(task, requesterNodeId, requesterOwnerId, now);
-        session.Events.Append(taskId, expectedVersion: fence.Version + 1, granted);
+        TaskPlacementChanged? placed = TaskDecider.PlaceGrantWithinOwner(task, granted, myOwnerFingerprint);
+        if (placed is null)
+        {
+            session.Events.Append(taskId, expectedVersion: fence.Version + 1, granted);
+        }
+        else
+        {
+            session.Events.Append(taskId, expectedVersion: fence.Version + 2, granted, placed);
+        }
+
         try
         {
             await session.SaveChangesAsync(cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
+            if (release.Verdict == HolderReleaseVerdict.NotHeld)
+            {
+                // Nothing was released (a now-speed review never wrote a holder), so there is
+                // nothing to roll back either.
+                throw new DomainConflictException(
+                    $"Task {taskId} changed while recording this grant. Nothing was recorded and the ledger "
+                    + "was never touched. Re-run once that settles.");
+            }
+
             bool rolledBack = await RestoreReleasedHolderBestEffortAsync(
                 ledger, project.RepositoryPath, taskId, previousHolder, committer, signingKey, cancellationToken);
             throw new DomainConflictException(
@@ -298,7 +317,7 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (task.HolderNodeId != myNodeId)
+        if (TaskDecider.TakeRequestAddressee(task) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — only the current holder can refuse a "
@@ -369,13 +388,18 @@ public static class ClaimRequestEngine
     /// <summary>
     /// The live run this node holds for this task, if any — the same four live states
     /// <c>RunSupervisor.StopRunsSupersededByTakeoverAsync</c> reads, the most recently dispatched
-    /// first so its own <see cref="RunListItem.DispatchedAt"/> is what a refusal names as the run's
-    /// own start time.
+    /// first so its own <see cref="RunDetails.DispatchedAt"/> is what a refusal names as the run's
+    /// own start time. Sentinel runs count too (a now-speed review, a mention follow-up lap, an
+    /// <c>h9k pr review</c> lap): their <see cref="RunDetails.NodeId"/> is <see cref="Guid.Empty"/>
+    /// and only <see cref="RunDetails.DispatchingNodeId"/> names this node, the same predicate
+    /// <c>CloseoutEngine</c> and <c>ClaudeAccountMonitor</c> use. Reads <see cref="RunDetails"/>
+    /// because <see cref="RunListItem"/> carries no dispatching node.
     /// </summary>
-    public static Task<RunListItem?> FindLiveRunAsync(
+    public static Task<RunDetails?> FindLiveRunAsync(
         IQuerySession session, Guid taskId, Guid nodeId, CancellationToken cancellationToken) =>
-        session.Query<RunListItem>()
-            .Where(run => run.TaskId == taskId && run.NodeId == nodeId)
+        session.Query<RunDetails>()
+            .Where(run => run.TaskId == taskId
+                && (run.NodeId == nodeId || (run.NodeId == Guid.Empty && run.DispatchingNodeId == nodeId)))
             .Where(run => run.MatchesSql(
                 "d.data ->> 'state' in (?, ?, ?, ?)",
                 RunState.Dispatched.Value, RunState.Running.Value, RunState.Verifying.Value, RunState.UnderReview.Value))

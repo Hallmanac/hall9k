@@ -8,6 +8,7 @@ using Hall9k.Domain.Features.Owner;
 using Hall9k.Domain.Features.Project.Projections;
 using Hall9k.Domain.Features.Run.Projections;
 using Hall9k.Domain.Features.Tasks;
+using Hall9k.Domain.Features.Tasks.Handlers;
 using Hall9k.Domain.Features.Trust;
 using Hall9k.Domain.Infrastructure.Bootstrap;
 using Hall9k.Domain.Shared.Exceptions;
@@ -61,7 +62,7 @@ public sealed class TaskGrantCommand : Hall9kAsyncCommand<TaskGrantCommand.Setti
         BootstrapContext context = await NodeBootstrap.EnsureAsync(session, cancellationToken);
         await session.SaveChangesAsync(cancellationToken);
 
-        if (task.HolderNodeId != context.NodeId)
+        if (TaskDecider.TakeRequestAddressee(task) != context.NodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — only the current holder can grant a "
@@ -86,7 +87,7 @@ public sealed class TaskGrantCommand : Hall9kAsyncCommand<TaskGrantCommand.Setti
         // holder here would land the task Queued while this node's own agent process is still
         // working the branch, and the requester's next dispatch sweep would launch a second run
         // against it (conformance review, cycle 5, high).
-        RunListItem? liveRun = await ClaimRequestEngine.FindLiveRunAsync(session, taskId, context.NodeId, cancellationToken);
+        RunDetails? liveRun = await ClaimRequestEngine.FindLiveRunAsync(session, taskId, context.NodeId, cancellationToken);
         if (liveRun is not null)
         {
             throw new DomainConflictException(
