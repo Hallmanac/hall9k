@@ -254,9 +254,15 @@ public static class ClaimRequestEngine
             task, myNodeId, myOwnerFingerprint, request.RequesterNodeId, request.RequesterOwnerId,
             request.RequesterOwnerFingerprint, now);
         session.Events.Append(task.Id, expectedVersion: fence.Version + 1, handedOver);
+
+        // Left unsaved so the reply's own save commits it too: a placement moved with no reply queued
+        // would leave the asker's ask unanswered, and a retry refused here as misdirected.
         try
         {
-            await session.SaveChangesAsync(cancellationToken);
+            await MessageOutbox.QueueAsync(
+                session, myNodeId, project.Id, myOwnerFingerprint, MessageAudience.Node(request.RequesterNodeId),
+                task.Id.ToString(), MessageKind.ClaimGranted,
+                ClaimEnvelopeCodec.Encode(new ClaimEnvelopeCodec.ClaimGrantedRecord(task.Id)), now, cancellationToken);
         }
         catch (EventStreamUnexpectedMaxEventIdException)
         {
@@ -265,11 +271,6 @@ public static class ClaimRequestEngine
                 + "node's dispatch claimed it), so nothing was handed over. A take asked again reaches this node as "
                 + "its holder.");
         }
-
-        await MessageOutbox.QueueAsync(
-            session, myNodeId, project.Id, myOwnerFingerprint, MessageAudience.Node(request.RequesterNodeId),
-            task.Id.ToString(), MessageKind.ClaimGranted,
-            ClaimEnvelopeCodec.Encode(new ClaimEnvelopeCodec.ClaimGrantedRecord(task.Id)), now, cancellationToken);
 
         return ClaimRequestOutcome.Granted(null);
     }
