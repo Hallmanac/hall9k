@@ -1880,17 +1880,34 @@ public static class TaskDecider
         new(task.Id, releasedAt);
 
     /// <summary>
+    /// The node a cooperative take request for this task is addressed to, and the only node that
+    /// may answer it: the ledger holder when there is one. A pr-review task claimed at the now
+    /// speed (or by a mention follow-up or an <c>h9k pr review</c> lap) carries the
+    /// <see cref="Guid.Empty"/> sentinel claim and never a holder, so for that shape alone the node
+    /// it is placed on answers instead. Null when nothing can answer a request.
+    /// </summary>
+    public static Guid? TakeRequestAddressee(TaskAggregate task) =>
+        task.HolderNodeId ?? (IsUnheldSentinelReviewClaim(task) ? task.PlacedOnNodeId : null);
+
+    private static bool IsUnheldSentinelReviewClaim(TaskAggregate task) =>
+        task.HolderNodeId is null
+        && task.IsInteractiveClaim
+        && task.Type == TaskType.PrReview
+        && (task.State == TaskState.Claimed || task.State == TaskState.NeedsHuman);
+
+    /// <summary>
     /// A member asks the current holder for this task (idea 202383dc, item 5, "a member can ask a
-    /// holder for a task"): appended on the HOLDER's own node the moment its own claim-request
-    /// envelope is received, ahead of whatever answer follows. A task with no current holder has
-    /// nothing to ask — <c>h9k task take</c> claims it directly instead — and asking the node that
-    /// already holds it is asking itself, which this decider refuses the same way.
+    /// holder for a task"): appended on the answering node the moment its own claim-request
+    /// envelope is received, ahead of whatever answer follows. The answering node is
+    /// <see cref="TakeRequestAddressee"/>'s: the holder, or the placed node of a sentinel-claimed
+    /// review. A task neither shape fits has nothing to ask, and asking the node that already
+    /// answers for it is asking itself, which this decider refuses the same way.
     /// </summary>
     public static TaskTakeRequested RequestTake(
         TaskAggregate task, Guid requesterNodeId, Guid requesterOwnerId, string requesterOwnerFingerprint,
         string reason, DateTimeOffset requestedAt, string? requesterTrackerIdentity = null)
     {
-        if (task.HolderNodeId is not { } holderNodeId)
+        if (TakeRequestAddressee(task) is not { } holderNodeId)
         {
             throw new DomainConflictException(
                 $"Task {task.Id} carries no ledger holder — nothing here for a cooperative take to ask "
@@ -1944,6 +1961,30 @@ public static class TaskDecider
 
         return new TaskHolderReleased(
             task.Id, grantedAt, requesterNodeId, requesterOwnerId, task.PendingTakeRequestedByOwnerFingerprint);
+    }
+
+    /// <summary>
+    /// The placement a grant between two nodes of one owner records beside its
+    /// <see cref="TaskHolderReleased"/>, in the same fenced append. Within one owner a grant lands
+    /// the task placed on the grantee, so the granting node's own dispatch never claims it back.
+    /// <see cref="TaskAggregate.Apply(TaskHolderReleased)"/> already retargets a placement that
+    /// existed, so this returns null for that case, and for a grant to another owner, which keeps
+    /// the recorded rule that a never-placed task stays unplaced. Kept a separate event so a grant
+    /// recorded before this existed replays exactly as it did.
+    /// </summary>
+    public static TaskPlacementChanged? PlaceGrantWithinOwner(
+        TaskAggregate task, TaskHolderReleased granted, string? granterOwnerFingerprint)
+    {
+        if (task.PlacedOnNodeId is not null
+            || granted.GrantedToNodeId is not { } granteeNodeId
+            || granted.GrantedToOwnerId is not { } granteeOwnerId
+            || granted.GrantedToOwnerFingerprint is null
+            || granted.GrantedToOwnerFingerprint != granterOwnerFingerprint)
+        {
+            return null;
+        }
+
+        return new TaskPlacementChanged(task.Id, granteeNodeId, granted.ReleasedAt, granteeOwnerId);
     }
 
     /// <summary>
