@@ -2341,8 +2341,10 @@ public static class CliCommandTree
                     + "it (the daemon's next message sweep sends it). Within one owner's fleet, a Queued task "
                     + "placed on a sibling node that no node holds (the ledger record, read fresh, decides) is "
                     + "placed on this node at once, and this node's dispatch claims it; if the ledger already "
-                    + "names a holder, nothing moves and that node is asked instead. A pr-review task a sibling "
-                    + "claimed at the now speed has no holder, so the node it is placed on is asked for it. The "
+                    + "names a holder, nothing moves and that node is asked instead. A task with no ledger record "
+                    + "is refused, since no lock would stop both nodes claiming it. A pr-review task a sibling "
+                    + "claimed at the now speed has no holder, so the node its run is on is asked for it, and "
+                    + "only by a node of the same owner. The "
                     + "project's own take-policy decides how the asked node answers: auto (the default) grants "
                     + "it on receipt when no run of the task is live there (queued runs, now-speed launches, "
                     + "mention follow-up laps and h9k pr review laps all count), releasing the ledger holder "
@@ -2365,7 +2367,7 @@ public static class CliCommandTree
                     + "the requester's account best effort, and a claim-granted envelope is queued for the "
                     + "requester's own node. A grant between two nodes of one owner also places the task on the "
                     + "asking node, where a granted review runs again from the start. Answered by the ledger "
-                    + "holder, or, for a review claimed at the now speed, by the node it is placed on. Refused "
+                    + "holder, or, for a review claimed at the now speed, by the node its run is on. Refused "
                     + "when this node is neither, when a run of the task is live here (naming its start time), "
                     + "or when there is no pending request to answer.")
                 .WithExample("task", "grant", "28b19893");
@@ -2374,8 +2376,8 @@ public static class CliCommandTree
                     "Refuse a parked cooperative take request (idea 202383dc, item 5, take-policy ask) with "
                     + "--reason: appends a task-stream event naming the requester and the reason and queues a "
                     + "claim-refused envelope for the requester's own node. Carries no ledger or claim change. "
-                    + "Answered by the ledger holder, or, for a review claimed at the now speed, by the node it "
-                    + "is placed on. Refused when this node is neither, or when there is no pending request to "
+                    + "Answered by the ledger holder, or, for a review claimed at the now speed, by the node its "
+                    + "run is on. Refused when this node is neither, or when there is no pending request to "
                     + "answer.")
                 .WithExample("task", "refuse", "28b19893", "--reason", "\"Still mid-refactor here; ask again once the pull request lands\"");
             task.AddCommand<TaskDelegateCommand>("delegate")

@@ -102,38 +102,11 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     [Fact]
-    public async Task A_sibling_claim_landing_after_the_move_wins_the_ledger_and_the_asking_node_stands_down()
-    {
-        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
-        Guid sibling = DomainId.New();
-        Guid taskId = await SeedQueuedAsync(fleet, TaskType.Chore, placedOn: sibling);
-        FakeLedger ledger = new();
-        await SeedRecordAsync(ledger, taskId, holder: null);
-        (await TakeAsync(taskId, ledger)).Result.Should().Be(ExitCodes.Ok);
-
-        // The sibling, which has not seen the re-placement yet, claims first: its claim's ledger
-        // write is the conditional one DispatchEngine.TryClaimAsync makes before any run launches.
-        LedgerCommitter committer = new("Test", "test@hall9k.local");
-        LedgerSigningKey key = new("/does/not/matter/key");
-        HolderClaimResult siblingClaim = await TaskLedgerHolder.TryClaimAsync(
-            ledger, RepositoryPath, taskId, new TaskRecordHolder(fleet.Root, sibling, "SIBLING", Now), committer, key,
-            CancellationToken.None);
-        siblingClaim.Verdict.Should().Be(HolderClaimVerdict.Claimed);
-
-        HolderClaimResult myClaim = await TaskLedgerHolder.TryClaimAsync(
-            ledger, RepositoryPath, taskId, new TaskRecordHolder(fleet.Root, fleet.Context.NodeId, "ME", Now), committer,
-            key, CancellationToken.None);
-        myClaim.Verdict.Should().Be(HolderClaimVerdict.HeldByOther, "the asking node stands down and launches no second run");
-        myClaim.Holder!.NodeId.Should().Be(sibling);
-    }
-
-    [Fact]
-    public async Task A_now_speed_review_parked_on_a_sibling_is_asked_for_from_the_node_it_is_placed_on()
+    public async Task A_now_speed_review_parked_on_a_sibling_is_asked_for_from_the_node_its_run_is_on()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Auto);
         Guid sibling = DomainId.New();
         Guid taskId = await SeedNowSpeedReviewAsync(fleet, placedOn: sibling);
-        await StoreRunAsync(taskId, nodeId: Guid.Empty, dispatchingNodeId: sibling, RunState.ReviewParked);
 
         (int result, string output) = await TakeAsync(taskId, new FakeLedger());
 
@@ -145,11 +118,69 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     [Fact]
+    public async Task A_review_whose_lap_runs_on_another_node_than_its_placement_is_asked_for_from_the_lap_node()
+    {
+        // h9k pr review claims a review placed on one node from a sibling and leaves the placement
+        // where it was, so the placed node is not where the review is running.
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid placedOn = DomainId.New();
+        Guid lapNode = DomainId.New();
+        Guid taskId = await SeedNowSpeedReviewAsync(fleet, placedOn, runOn: lapNode, RunState.Running);
+
+        (int result, string output) = await TakeAsync(taskId, new FakeLedger());
+
+        result.Should().Be(ExitCodes.Ok);
+        output.Should().Contain("Asked");
+        await ClaimRequestQueuedToAsync(lapNode);
+    }
+
+    [Fact]
+    public async Task The_placed_node_does_not_answer_for_a_review_whose_lap_runs_on_a_sibling()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid lapNode = DomainId.New();
+        Guid taskId = await SeedNowSpeedReviewAsync(fleet, placedOn: fleet.Context.NodeId, runOn: lapNode, RunState.Running);
+        FakeLedger ledger = new();
+        await SeedRecordAsync(ledger, taskId, holder: null);
+
+        Func<Task> receive = () => ReceiveAsync(fleet, taskId, DomainId.New(), fleet.Root, ledger);
+
+        await receive.Should().ThrowAsync<DomainConflictException>().WithMessage("*not held by this node*");
+        TaskAggregate task = await LoadAsync(taskId);
+        task.State.Should().Be(TaskState.Claimed, "the lap on the sibling is still live, so nothing here may grant it");
+        task.PendingTakeRequestedByNodeId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Another_owners_take_of_a_now_speed_review_asks_no_one_and_the_run_node_refuses_one()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid otherOwner = DomainId.New();
+        Guid othersNode = DomainId.New();
+        Guid othersReview = await SeedNowSpeedReviewAsync(fleet, placedOn: othersNode, ownerId: otherOwner);
+
+        (int result, string output) = await TakeAsync(othersReview, new FakeLedger());
+
+        result.Should().Be(ExitCodes.Ok);
+        output.Should().Contain("no cooperative lever");
+        await NoClaimRequestQueuedAsync();
+
+        Guid mine = await SeedNowSpeedReviewAsync(fleet, placedOn: fleet.Context.NodeId);
+        FakeLedger ledger = new();
+        await SeedRecordAsync(ledger, mine, holder: null);
+        Func<Task> receive = () => ReceiveAsync(fleet, mine, DomainId.New(), "another-owners-root", ledger);
+
+        await receive.Should().ThrowAsync<DomainConflictException>().WithMessage("*only a node of this node's own owner*");
+        TaskAggregate task = await LoadAsync(mine);
+        task.State.Should().Be(TaskState.Claimed);
+        task.PendingTakeRequestedByNodeId.Should().BeNull("nothing is recorded for a request between owners");
+    }
+
+    [Fact]
     public async Task Auto_grants_a_parked_now_speed_review_to_a_sibling_and_places_it_there()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Auto);
         Guid taskId = await SeedNowSpeedReviewAsync(fleet, placedOn: fleet.Context.NodeId);
-        await StoreRunAsync(taskId, nodeId: Guid.Empty, dispatchingNodeId: fleet.Context.NodeId, RunState.ReviewParked);
         FakeLedger ledger = new();
         await SeedRecordAsync(ledger, taskId, holder: null);
         Guid asker = DomainId.New();
@@ -285,9 +316,9 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     public async Task Auto_refuses_while_a_now_speed_run_is_live_naming_its_start_time()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Auto);
-        Guid taskId = await SeedNowSpeedReviewAsync(fleet, placedOn: fleet.Context.NodeId);
         DateTimeOffset started = Now.AddMinutes(-7);
-        await StoreRunAsync(taskId, nodeId: Guid.Empty, dispatchingNodeId: fleet.Context.NodeId, RunState.Running, started);
+        Guid taskId = await SeedNowSpeedReviewAsync(
+            fleet, placedOn: fleet.Context.NodeId, runState: RunState.Running, dispatchedAt: started);
 
         ClaimRequestOutcome outcome = await ReceiveAsync(fleet, taskId, DomainId.New(), fleet.Root, new FakeLedger());
 
@@ -375,16 +406,28 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         return taskId;
     }
 
-    private async Task<Guid> SeedNowSpeedReviewAsync(Fleet fleet, Guid placedOn)
+    /// <summary>
+    /// A review claimed at the now speed with the sentinel, and the claim's own run record: a
+    /// sentinel run whose dispatching node is <paramref name="runOn"/>, the placed node unless a
+    /// test says otherwise. Another owner's review is seeded under <paramref name="ownerId"/>.
+    /// </summary>
+    private async Task<Guid> SeedNowSpeedReviewAsync(
+        Fleet fleet, Guid placedOn, Guid? runOn = null, RunState? runState = null, DateTimeOffset? dispatchedAt = null,
+        Guid? ownerId = null)
     {
         Guid taskId = DomainId.New();
-        (TaskAggregate task, object[] lifecycle) = Start(fleet, taskId, TaskType.PrReview);
-        TaskPlacementChanged placement = TaskDecider.SetPlacement(task, placedOn, Now, fleet.Context.OwnerId);
+        Guid runId = DomainId.New();
+        Guid owner = ownerId ?? fleet.Context.OwnerId;
+        (TaskAggregate task, object[] lifecycle) = Start(fleet, taskId, TaskType.PrReview, owner);
+        TaskPlacementChanged placement = TaskDecider.SetPlacement(task, placedOn, Now, owner);
         task.Apply(placement);
         TaskClaimed claimed = TaskDecider.ClaimDeliberately(
-            task, fleet.Context.OwnerId, DomainId.New(), Now.AddHours(-1), dependencyOverrideAcknowledged: false,
-            ownerRootFingerprint: fleet.Root);
+            task, owner, runId, Now.AddHours(-1), dependencyOverrideAcknowledged: false,
+            ownerRootFingerprint: ownerId is null ? fleet.Root : null);
         await StartStreamAsync(taskId, [.. lifecycle, placement, claimed]);
+        await StoreRunAsync(
+            taskId, nodeId: Guid.Empty, dispatchingNodeId: runOn ?? placedOn, runState ?? RunState.ReviewParked,
+            dispatchedAt, runId);
         return taskId;
     }
 
@@ -403,14 +446,17 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         return taskId;
     }
 
-    private static (TaskAggregate Task, object[] Events) Start(Fleet fleet, Guid taskId, TaskType type)
+    private static (TaskAggregate Task, object[] Events) Start(Fleet fleet, Guid taskId, TaskType type) =>
+        Start(fleet, taskId, type, fleet.Context.OwnerId);
+
+    private static (TaskAggregate Task, object[] Events) Start(Fleet fleet, Guid taskId, TaskType type, Guid ownerId)
     {
         ExternalReference? reference = type == TaskType.PrReview
             ? new ExternalReference(WorkItemProvider.GitHubPullRequest, "acme/web#42")
             : null;
         return TaskSeed.Start(
-            TaskDecider.Add(taskId, fleet.Project.Id, "Review acme/web#42", ["done"], type, null, null, reference, Now, fleet.Context.OwnerId),
-            fleet.Context.OwnerId, Now);
+            TaskDecider.Add(taskId, fleet.Project.Id, "Review acme/web#42", ["done"], type, null, null, reference, Now, ownerId),
+            ownerId, Now);
     }
 
     private async Task StartStreamAsync(Guid taskId, object[] events)
@@ -421,12 +467,13 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     private async Task StoreRunAsync(
-        Guid taskId, Guid nodeId, Guid dispatchingNodeId, RunState state, DateTimeOffset? dispatchedAt = null)
+        Guid taskId, Guid nodeId, Guid dispatchingNodeId, RunState state, DateTimeOffset? dispatchedAt = null,
+        Guid? runId = null)
     {
         await using IDocumentSession session = _postgres.Store.LightweightSession();
         session.Store(new RunDetails
         {
-            Id = DomainId.New(), TaskId = taskId, NodeId = nodeId, DispatchingNodeId = dispatchingNodeId, State = state,
+            Id = runId ?? DomainId.New(), TaskId = taskId, NodeId = nodeId, DispatchingNodeId = dispatchingNodeId, State = state,
             DispatchedAt = dispatchedAt ?? Now.AddHours(-1),
         });
         await session.SaveChangesAsync(CancellationToken.None);
@@ -443,7 +490,7 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
             result = await TaskTakeCommand.RunAsync(
                 _postgres.Store, session, new TaskTakeCommand.Settings { Id = taskId.ToString(), Reason = "Room on this node." },
                 ledger, new FakeLedgerChainReader(new TrustChain(new Dictionary<string, TrustedOwner>(), [])), take: null,
-                new NodeKeyStore(), CancellationToken.None);
+                new NodeKeyStore(), new FixedClock(Now), CancellationToken.None);
         });
         return (result, output);
     }

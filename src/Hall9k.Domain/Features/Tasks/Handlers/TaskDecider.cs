@@ -1884,12 +1884,23 @@ public static class TaskDecider
     /// may answer it: the ledger holder when there is one. A pr-review task claimed at the now
     /// speed (or by a mention follow-up or an <c>h9k pr review</c> lap) carries the
     /// <see cref="Guid.Empty"/> sentinel claim and never a holder, so for that shape alone the node
-    /// it is placed on answers instead. Null when nothing can answer a request.
+    /// its current run is physically on answers instead, <paramref name="currentRunNodeId"/>. That
+    /// is never assumed to be the node the review is placed on: <c>h9k pr review</c> claims a review
+    /// placed on one node from a sibling without moving its placement, and a request answered by
+    /// the placed node would find no live run there and grant the review out from under that lap.
+    /// Null when nothing can answer a request, including a sentinel review whose run this node
+    /// cannot place yet.
     /// </summary>
-    public static Guid? TakeRequestAddressee(TaskAggregate task) =>
-        task.HolderNodeId ?? (IsUnheldSentinelReviewClaim(task) ? task.PlacedOnNodeId : null);
+    public static Guid? TakeRequestAddressee(TaskAggregate task, Guid? currentRunNodeId) =>
+        task.HolderNodeId ?? (IsUnheldSentinelReviewClaim(task) ? currentRunNodeId : null);
 
-    private static bool IsUnheldSentinelReviewClaim(TaskAggregate task) =>
+    /// <summary>
+    /// A pr-review task under the <see cref="Guid.Empty"/> sentinel claim with no ledger holder,
+    /// whose take request <see cref="TakeRequestAddressee"/> addresses to the node its current run
+    /// is on. Such a take stays within one owner's fleet, which is why the answering node checks the
+    /// requester's owner for this shape alone.
+    /// </summary>
+    public static bool IsUnheldSentinelReviewClaim(TaskAggregate task) =>
         task.HolderNodeId is null
         && task.IsInteractiveClaim
         && task.Type == TaskType.PrReview
@@ -1899,15 +1910,17 @@ public static class TaskDecider
     /// A member asks the current holder for this task (idea 202383dc, item 5, "a member can ask a
     /// holder for a task"): appended on the answering node the moment its own claim-request
     /// envelope is received, ahead of whatever answer follows. The answering node is
-    /// <see cref="TakeRequestAddressee"/>'s: the holder, or the placed node of a sentinel-claimed
-    /// review. A task neither shape fits has nothing to ask, and asking the node that already
-    /// answers for it is asking itself, which this decider refuses the same way.
+    /// <see cref="TakeRequestAddressee"/>'s: the holder, or the node a sentinel-claimed review's
+    /// current run is on, <paramref name="currentRunNodeId"/>. A task neither shape fits has nothing
+    /// to ask, and asking the node that already answers for it is asking itself, which this decider
+    /// refuses the same way.
     /// </summary>
     public static TaskTakeRequested RequestTake(
         TaskAggregate task, Guid requesterNodeId, Guid requesterOwnerId, string requesterOwnerFingerprint,
-        string reason, DateTimeOffset requestedAt, string? requesterTrackerIdentity = null)
+        string reason, DateTimeOffset requestedAt, string? requesterTrackerIdentity = null,
+        Guid? currentRunNodeId = null)
     {
-        if (TakeRequestAddressee(task) is not { } holderNodeId)
+        if (TakeRequestAddressee(task, currentRunNodeId) is not { } holderNodeId)
         {
             throw new DomainConflictException(
                 $"Task {task.Id} carries no ledger holder — nothing here for a cooperative take to ask "

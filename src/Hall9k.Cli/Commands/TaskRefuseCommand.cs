@@ -6,7 +6,6 @@ using Hall9k.Connectors.WorkItems;
 using Hall9k.Domain.Features.Owner;
 using Hall9k.Domain.Features.Project.Projections;
 using Hall9k.Domain.Features.Tasks;
-using Hall9k.Domain.Features.Tasks.Handlers;
 using Hall9k.Domain.Features.Trust;
 using Hall9k.Domain.Infrastructure.Bootstrap;
 using Hall9k.Domain.Shared.Exceptions;
@@ -62,7 +61,7 @@ public sealed class TaskRefuseCommand : Hall9kAsyncCommand<TaskRefuseCommand.Set
         BootstrapContext context = await NodeBootstrap.EnsureAsync(session, cancellationToken);
         await session.SaveChangesAsync(cancellationToken);
 
-        if (TaskDecider.TakeRequestAddressee(task) != context.NodeId)
+        if (await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, cancellationToken) != context.NodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — only the current holder can refuse a "

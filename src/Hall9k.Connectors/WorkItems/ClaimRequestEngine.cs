@@ -95,17 +95,21 @@ public static class ClaimRequestEngine
         // that is not the current holder, but only after this method would otherwise have appended
         // TaskTakeRequested first — parking a request no answer here could ever actually grant or
         // refuse, and re-appending it every retry for as long as the message stays unhandled. A
-        // now-speed review has no holder, so its placed node answers (TaskDecider.TakeRequestAddressee).
-        if (TaskDecider.TakeRequestAddressee(task) != myNodeId)
+        // now-speed review has no holder, so the node its current run is on answers
+        // (TaskDecider.TakeRequestAddressee).
+        Guid? currentRunNodeId = await FindSentinelReviewRunNodeAsync(session, task, cancellationToken);
+        if (TaskDecider.TakeRequestAddressee(task, currentRunNodeId) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — a stale or misdirected claim request, "
                 + "nothing recorded.");
         }
 
+        RequireWithinOwnerForSentinelReview(task, request.RequesterOwnerFingerprint, myOwnerFingerprint);
+
         TaskTakeRequested requested = TaskDecider.RequestTake(
             task, request.RequesterNodeId, request.RequesterOwnerId, request.RequesterOwnerFingerprint,
-            request.Reason, now, request.RequesterTrackerIdentity);
+            request.Reason, now, request.RequesterTrackerIdentity, currentRunNodeId);
         session.Events.Append(taskId, expectedVersion: fence.Version + 1, requested);
         await session.SaveChangesAsync(cancellationToken);
 
@@ -158,12 +162,14 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (TaskDecider.TakeRequestAddressee(task) != myNodeId)
+        if (await FindTakeAddresseeAsync(session, task, cancellationToken) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — a cooperative grant can only release a "
                 + "holder this node itself currently is.");
         }
+
+        RequireWithinOwnerForSentinelReview(task, task.PendingTakeRequestedByOwnerFingerprint, myOwnerFingerprint);
 
         // TaskDecider.GrantTake's own state guard runs before anything external is written
         // (independent pre-PR review, cycle 1, both lenses — the same "state/reason guard runs
@@ -317,7 +323,7 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
-        if (TaskDecider.TakeRequestAddressee(task) != myNodeId)
+        if (await FindTakeAddresseeAsync(session, task, cancellationToken) != myNodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — only the current holder can refuse a "
@@ -405,6 +411,60 @@ public static class ClaimRequestEngine
                 RunState.Dispatched.Value, RunState.Running.Value, RunState.Verifying.Value, RunState.UnderReview.Value))
             .OrderByDescending(run => run.DispatchedAt)
             .FirstOrDefaultAsync(cancellationToken);
+
+    /// <summary>
+    /// The node a take request for this task goes to and the only node that may answer it
+    /// (<see cref="TaskDecider.TakeRequestAddressee"/>), with a sentinel-claimed review's current
+    /// run read from the replicated run record so the answer names the node that run is on.
+    /// </summary>
+    public static async ValueTask<Guid?> FindTakeAddresseeAsync(
+        IQuerySession session, TaskAggregate task, CancellationToken cancellationToken)
+    {
+        Guid? currentRunNodeId = await FindSentinelReviewRunNodeAsync(session, task, cancellationToken);
+        return TaskDecider.TakeRequestAddressee(task, currentRunNodeId);
+    }
+
+    /// <summary>
+    /// The node a sentinel-claimed review's current run is physically on: the run's own node, or
+    /// for a sentinel run (whose <see cref="RunDetails.NodeId"/> is <see cref="Guid.Empty"/>) the
+    /// node that dispatched it, the same reading <c>h9k task show</c> and <c>h9k run kill</c> make.
+    /// Null for every other task shape, and when the run has not reached this node yet or predates
+    /// <see cref="RunDetails.DispatchingNodeId"/>, so a request is never addressed on a guess.
+    /// </summary>
+    private static async ValueTask<Guid?> FindSentinelReviewRunNodeAsync(
+        IQuerySession session, TaskAggregate task, CancellationToken cancellationToken)
+    {
+        if (!TaskDecider.IsUnheldSentinelReviewClaim(task) || task.CurrentRunId is not { } runId)
+        {
+            return null;
+        }
+
+        RunDetails? run = await session.LoadAsync<RunDetails>(runId, cancellationToken);
+        return run switch
+        {
+            { NodeId: var nodeId } when nodeId != Guid.Empty => nodeId,
+            { DispatchingNodeId: var dispatchingNodeId } when dispatchingNodeId != Guid.Empty => dispatchingNodeId,
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// A take of a sentinel-claimed review is a move within one owner's fleet only. A held task's
+    /// take between owners is the existing cooperative take and is untouched; a now-speed review
+    /// had no lever between owners before this answered for it, and still has none.
+    /// <paramref name="requesterOwnerFingerprint"/> is the root the watch loop already verified
+    /// against the ledger's trust chain before anything here runs.
+    /// </summary>
+    private static void RequireWithinOwnerForSentinelReview(
+        TaskAggregate task, string? requesterOwnerFingerprint, string myOwnerFingerprint)
+    {
+        if (TaskDecider.IsUnheldSentinelReviewClaim(task) && requesterOwnerFingerprint != myOwnerFingerprint)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is a review claimed at the now speed, which only a node of this node's own "
+                + "owner can take; the request came from another owner, nothing recorded.");
+        }
+    }
 
     /// <summary>
     /// A claim request is acted on under the task's own project's take policy, repository and

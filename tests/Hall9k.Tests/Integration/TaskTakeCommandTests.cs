@@ -67,7 +67,7 @@ public sealed class TaskTakeCommandTests : IClassFixture<PostgresFixture>, IAsyn
 
         TaskTakeCommand.Settings settings = new() { Id = taskId.ToString(), Force = true, Reason = "Offline for six hours." };
         Func<Task> act = () => TaskTakeCommand.RunAsync(
-            _postgres.Store, session, settings, ledger, chainReader, take: null, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, session, settings, ledger, chainReader, take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainValidationException>().WithMessage("*owner role*");
         ledger.Writes.Should().BeEmpty("nothing is ever touched before the owner-role gate passes");
@@ -103,7 +103,7 @@ public sealed class TaskTakeCommandTests : IClassFixture<PostgresFixture>, IAsyn
 
         TaskTakeCommand.Settings settings = new() { Id = taskId.ToString(), Force = true, Reason = "Offline for six hours." };
         Func<Task> act = () => TaskTakeCommand.RunAsync(
-            _postgres.Store, session, settings, ledger, chainReader, take, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, session, settings, ledger, chainReader, take, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainBusinessRuleException>();
         ledger.Writes.Should().HaveCount(
@@ -159,7 +159,7 @@ public sealed class TaskTakeCommandTests : IClassFixture<PostgresFixture>, IAsyn
         using (ScopedConnectionString scope = new(_postgres.ConnectionString))
         {
             exitCode = await TaskTakeCommand.RunAsync(
-                _postgres.Store, session, settings, ledger, chainReader, take, new NodeKeyStore(), CancellationToken.None);
+                _postgres.Store, session, settings, ledger, chainReader, take, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
         }
 
         exitCode.Should().Be(
@@ -243,7 +243,7 @@ public sealed class TaskTakeCommandTests : IClassFixture<PostgresFixture>, IAsyn
 
         TaskTakeCommand.Settings settings = new() { Id = taskId.ToString(), Force = true, Reason = "Offline for six hours." };
         Func<Task> act = () => TaskTakeCommand.RunAsync(
-            _postgres.Store, session, settings, ledger, chainReader, take, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, session, settings, ledger, chainReader, take, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainConflictException>();
 
@@ -307,7 +307,7 @@ public sealed class TaskTakeCommandTests : IClassFixture<PostgresFixture>, IAsyn
 
         TaskTakeCommand.Settings settings = new() { Id = taskId.ToString(), Force = true, Reason = "Offline for six hours." };
         Func<Task> act = () => TaskTakeCommand.RunAsync(
-            _postgres.Store, session, settings, racedLedger, chainReader, take, new NodeKeyStore(), CancellationToken.None);
+            _postgres.Store, session, settings, racedLedger, chainReader, take, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainConflictException>().WithMessage("*deliberately been left there*");
 
@@ -341,7 +341,7 @@ public sealed class TaskTakeCommandTests : IClassFixture<PostgresFixture>, IAsyn
         using (ScopedConnectionString scope = new(_postgres.ConnectionString))
         {
             exitCode = await TaskTakeCommand.RunAsync(
-                _postgres.Store, session, settings, ledger, chainReader, take: null, new NodeKeyStore(), CancellationToken.None);
+                _postgres.Store, session, settings, ledger, chainReader, take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
         }
 
         exitCode.Should().Be(ExitCodes.Ok);
