@@ -118,6 +118,13 @@ public static class ClaimRequestEngine
             return ClaimRequestOutcome.Parked;
         }
 
+        if (OpenReviewLapReason(task) is { } lapReason)
+        {
+            return await RefuseAsync(
+                store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId, lapReason,
+                myNodeId, myOwnerFingerprint, now, cancellationToken);
+        }
+
         RunDetails? liveRun = await FindLiveRunAsync(session, taskId, myNodeId, cancellationToken);
         if (liveRun is not null)
         {
@@ -170,6 +177,11 @@ public static class ClaimRequestEngine
         }
 
         RequireWithinOwnerForSentinelReview(task, task.PendingTakeRequestedByOwnerFingerprint, myOwnerFingerprint);
+
+        if (OpenReviewLapReason(task) is { } lapReason)
+        {
+            throw new DomainConflictException($"Task {taskId} cannot be granted: {lapReason}");
+        }
 
         // TaskDecider.GrantTake's own state guard runs before anything external is written
         // (independent pre-PR review, cycle 1, both lenses — the same "state/reason guard runs
@@ -447,6 +459,21 @@ public static class ClaimRequestEngine
             _ => null,
         };
     }
+
+    /// <summary>
+    /// Why a grant must wait while a person's <c>h9k pr review</c> lap is open on this task, or null
+    /// when none is. A lap that attaches to an already-parked run records only
+    /// <see cref="PullRequestReviewLapOpened"/> on the task: the run keeps its parked state and the
+    /// node it was dispatched on, so neither <see cref="FindLiveRunAsync"/> nor the addressee
+    /// reading sees the lap, and a grant would end it (<see cref="TaskHolderReleased"/> closes any
+    /// open lap) while the reviewer is still in it. The replicated
+    /// <see cref="TaskAggregate.ReviewLapOpen"/> is the one fact that shows it, wherever the lap runs.
+    /// </summary>
+    private static string? OpenReviewLapReason(TaskAggregate task) =>
+        task.ReviewLapOpen
+            ? $"a review lap (h9k pr review) is open on this task, riding run {task.ReviewLapRunId}; "
+                + "it ends when the reviewer delivers a verdict, and the review can be taken after that."
+            : null;
 
     /// <summary>
     /// A take of a sentinel-claimed review is a move within one owner's fleet only. A held task's
