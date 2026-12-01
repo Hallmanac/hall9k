@@ -951,9 +951,10 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         if (answer == TakeAnswer.QueuedPlacement)
         {
             AnsiConsole.MarkupLine(
-                "[dim]That node hands the placement over without asking anyone, and this node's next dispatch "
-                + "sweep claims it once the move reaches here. If that node claimed it first, nothing is handed "
-                + $"over; run h9k task take {taskId} again to ask it for the task as its holder.[/]");
+                "[dim]That node hands the placement over without asking anyone, unless it has already claimed "
+                + "the task, in which case nothing is handed over. h9k task show "
+                + $"{taskId} shows which node it is placed on once that node's answer reaches here; if that node "
+                + $"claimed it first, run h9k task take {taskId} again to ask it for the task as its holder.[/]");
         }
         else if (task.Type == TaskType.PrReview)
         {

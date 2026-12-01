@@ -94,6 +94,7 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         result.Should().Be(ExitCodes.Ok);
         output.Should().Contain("no ledger record").And.Contain("hand it over");
         output.Should().NotContain("--force is the way on", "a task no node holds has no holder for --force to override");
+        output.Should().NotContain("next dispatch sweep", "the task stays placed on that node, so this node's sweep claims nothing yet");
         (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(
             sibling, "nothing here would stop that node's dispatch claiming it while a move made here replicated");
         await ClaimRequestQueuedToAsync(sibling);
