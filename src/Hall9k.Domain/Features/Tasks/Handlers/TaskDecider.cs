@@ -1888,17 +1888,98 @@ public static class TaskDecider
     /// is never assumed to be the node the review is placed on: <c>h9k pr review</c> claims a review
     /// placed on one node from a sibling without moving its placement, and a request answered by
     /// the placed node would find no live run there and grant the review out from under that lap.
-    /// Null when nothing can answer a request, including a sentinel review whose run this node
-    /// cannot place yet.
+    /// A teammate's request (<paramref name="requesterIsAnotherOwner"/>) for a Queued review that no
+    /// node holds goes to the node the review is placed on: only the assigned member's own node may
+    /// append the reassignment, and within one owner the fleet take re-places such a review directly
+    /// instead, so this arm never applies there. Null when nothing can answer a request, including a
+    /// sentinel review whose run this node cannot place yet and a queued review placed on no node.
     /// </summary>
-    public static Guid? TakeRequestAddressee(TaskAggregate task, Guid? currentRunNodeId) =>
-        task.HolderNodeId ?? (IsUnheldSentinelReviewClaim(task) ? currentRunNodeId : null);
+    public static Guid? TakeRequestAddressee(
+        TaskAggregate task, Guid? currentRunNodeId, bool requesterIsAnotherOwner = false) =>
+        task.HolderNodeId
+        ?? (IsUnheldSentinelReviewClaim(task) ? currentRunNodeId : null)
+        ?? (requesterIsAnotherOwner && IsUnheldQueuedReview(task) ? task.PlacedOnNodeId : null);
+
+    /// <summary>
+    /// A pr-review task that is Queued and held by no node. A teammate asks for one through the
+    /// node it is placed on (<see cref="TakeRequestAddressee"/>), and only a grant of one may answer
+    /// a task that is not Claimed or NeedsHuman (<see cref="GrantTake"/>).
+    /// </summary>
+    public static bool IsUnheldQueuedReview(TaskAggregate task) =>
+        task.HolderNodeId is null && task.Type == TaskType.PrReview && task.State == TaskState.Queued;
+
+    /// <summary>
+    /// Whether a take of this task moves a pr-review task from one member to another: the requester's
+    /// verified owner root is not the answering node's. Such a move is refused while any run of the
+    /// review is live on any node, not only on the answering one, and honours an offer the assignee
+    /// made to that requester.
+    /// </summary>
+    public static bool IsMoveBetweenMembers(TaskAggregate task, string? requesterOwnerFingerprint, string answeringOwnerFingerprint) =>
+        task.Type == TaskType.PrReview
+        && requesterOwnerFingerprint is not null
+        && requesterOwnerFingerprint != answeringOwnerFingerprint;
+
+    /// <summary>
+    /// Whether an open offer of this review names <paramref name="verifiedRequesterOwnerFingerprint"/>,
+    /// the requester root the receiving node verified against the ledger's trust chain. The owner id
+    /// a request declares is never consulted: it is self-declared and no node can check it.
+    /// </summary>
+    public static bool IsOfferHonoured(TaskAggregate task, string? verifiedRequesterOwnerFingerprint) =>
+        task.HasOpenOffer
+        && verifiedRequesterOwnerFingerprint is not null
+        && task.OfferedToOwnerFingerprint == verifiedRequesterOwnerFingerprint;
+
+    /// <summary>
+    /// The member a pr-review task is assigned to offers it to one named teammate, by that teammate's
+    /// owner root fingerprint (<c>h9k task grant &lt;id&gt; --to &lt;member&gt;</c>). The review must
+    /// be this member's, not closed, and held by or placed on one of this member's nodes, which the
+    /// caller confirms through <paramref name="answeringNodeId"/>: the node that would answer the
+    /// teammate's take. The live-run and duplicate-review refusals are the caller's, since both read
+    /// beyond this stream.
+    /// </summary>
+    public static TaskOffered Offer(
+        TaskAggregate task, string offeredToOwnerFingerprint, Guid offeredByOwnerId, string offeredByOwnerFingerprint,
+        Guid? answeringNodeId, string reason, DateTimeOffset offeredAt)
+    {
+        if (task.Type != TaskType.PrReview)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is a {task.Type.Value} task; only a pr-review task can be offered to a teammate.");
+        }
+
+        if (task.State.IsTerminal)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is {task.State.Value}; a closed review cannot be offered to anyone.");
+        }
+
+        if (offeredToOwnerFingerprint == offeredByOwnerFingerprint)
+        {
+            throw new DomainValidationException(
+                $"Task {task.Id} is already yours; an offer names a teammate, not you.");
+        }
+
+        if (answeringNodeId is null)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is neither held by nor placed on one of your nodes, so no node of yours could "
+                + "answer the teammate's take. Queue it on one of your nodes first (h9k task assign "
+                + $"{task.Id} --node <node>).");
+        }
+
+        if (reason.IsBlank())
+        {
+            throw new DomainValidationException("An offer needs --reason: why this review is being handed to the teammate.");
+        }
+
+        return new TaskOffered(
+            task.Id, offeredToOwnerFingerprint, offeredByOwnerId, offeredByOwnerFingerprint, reason.Trim(), offeredAt);
+    }
 
     /// <summary>
     /// A pr-review task under the <see cref="Guid.Empty"/> sentinel claim with no ledger holder,
     /// whose take request <see cref="TakeRequestAddressee"/> addresses to the node its current run
-    /// is on. Such a take stays within one owner's fleet, which is why the answering node checks the
-    /// requester's owner for this shape alone.
+    /// is on, whether the requester is a sibling node or a teammate.
     /// </summary>
     public static bool IsUnheldSentinelReviewClaim(TaskAggregate task) =>
         task.HolderNodeId is null
@@ -1961,9 +2042,9 @@ public static class TaskDecider
     public static TaskTakeRequested RequestTake(
         TaskAggregate task, Guid requesterNodeId, Guid requesterOwnerId, string requesterOwnerFingerprint,
         string reason, DateTimeOffset requestedAt, string? requesterTrackerIdentity = null,
-        Guid? currentRunNodeId = null)
+        Guid? currentRunNodeId = null, bool requesterIsAnotherOwner = false)
     {
-        if (TakeRequestAddressee(task, currentRunNodeId) is not { } holderNodeId)
+        if (TakeRequestAddressee(task, currentRunNodeId, requesterIsAnotherOwner) is not { } holderNodeId)
         {
             throw new DomainConflictException(
                 $"Task {task.Id} carries no ledger holder — nothing here for a cooperative take to ask "
@@ -2008,7 +2089,7 @@ public static class TaskDecider
     public static TaskHolderReleased GrantTake(
         TaskAggregate task, Guid requesterNodeId, Guid requesterOwnerId, DateTimeOffset grantedAt)
     {
-        if (task.State != TaskState.Claimed && task.State != TaskState.NeedsHuman)
+        if (task.State != TaskState.Claimed && task.State != TaskState.NeedsHuman && !IsUnheldQueuedReview(task))
         {
             throw new DomainConflictException(
                 $"Task {task.Id} is {task.State.Value} — it has no current holder for a cooperative grant "

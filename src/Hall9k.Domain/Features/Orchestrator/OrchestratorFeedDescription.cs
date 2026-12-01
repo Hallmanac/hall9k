@@ -201,6 +201,9 @@ public static class OrchestratorFeedDescription
             TaskTakeRefused refused =>
                 $"{NodeLine(refused.RequesterNodeId, labels)}'s request for this task was refused: "
                 + Quote(refused.Reason),
+            TaskOffered offered =>
+                $"the review was offered to {labels.LabelForFingerprint(offered.OfferedToOwnerFingerprint)}: "
+                + Quote(offered.Reason),
             TaskHolderReleased released when released.GrantedToNodeId is { } grantee =>
                 $"the holder released the task to {NodeLine(grantee, labels)}",
             TaskHolderReleased => "the holder released the task",

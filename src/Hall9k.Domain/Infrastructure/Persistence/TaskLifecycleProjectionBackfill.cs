@@ -110,7 +110,8 @@ public static class TaskLifecycleProjectionBackfill
         + " or not jsonb_exists(d.data, 'failureReason')"            // pre-status-redesign (log #66)
         + " or not jsonb_exists(d.data, 'preApproval')"              // pre-three-valued pre-approval
         + " or not jsonb_exists(d.data, 'scope')"                    // pre-replication-scope (idea 8c5993c5)
-        + " or not jsonb_exists(d.data, 'assigneeOwnerId'))";        // pre-assignee (who holds it, apart from queued-for)
+        + " or not jsonb_exists(d.data, 'assigneeOwnerId')"          // pre-assignee (who holds it, apart from queued-for)
+        + " or not jsonb_exists(d.data, 'holderNodeId'))";           // pre-holder-node (the node a teammate's review is held on)
 
     /// <summary>
     /// <see cref="StaleDocument"/>'s markers, plus the fields <see cref="TaskDetails"/> alone
@@ -210,7 +211,9 @@ public static class TaskLifecycleProjectionBackfill
         + " or not jsonb_exists(d.data, 'followUpBranch')"
         + " or not jsonb_exists(d.data, 'retryPending')"
         + " or not jsonb_exists(d.data, 'holderOwnerRootFingerprint')"
-        + " or not jsonb_exists(d.data, 'pendingTakeRequestedByOwnerRootFingerprint'))";
+        + " or not jsonb_exists(d.data, 'pendingTakeRequestedByOwnerRootFingerprint')"
+        + " or not jsonb_exists(d.data, 'offeredToOwnerFingerprint')"
+        + " or not jsonb_exists(d.data, 'handedFromOwnerFingerprints'))";
 
     /// <summary>
     /// Rebuilds every task stream still carrying an out-of-date document and returns the ids it

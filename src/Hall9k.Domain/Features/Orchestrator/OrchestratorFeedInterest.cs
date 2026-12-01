@@ -195,6 +195,7 @@ public static class OrchestratorFeedInterest
         [typeof(TaskHolderTakenOver)] = OrchestratorFeedLevel.Transitions,
         [typeof(TaskTakeRequested)] = OrchestratorFeedLevel.Transitions,
         [typeof(TaskTakeRefused)] = OrchestratorFeedLevel.Transitions,
+        [typeof(TaskOffered)] = OrchestratorFeedLevel.Transitions,
         [typeof(TaskHolderReleased)] = OrchestratorFeedLevel.Transitions,
 
         // ─── Everything: the machinery's own movement. ─────────────────────────────────────────

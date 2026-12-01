@@ -356,6 +356,28 @@ public sealed class TaskListItem
     /// <summary>See <see cref="TaskAggregate.PendingTakeRequestedAt"/>'s own doc — h9k status measures the take-timeout from this.</summary>
     public DateTimeOffset? PendingTakeRequestedAt { get; set; }
     /// <summary>
+    /// Mirrors <see cref="TaskAggregate.HolderNodeId"/>: the node whose claim holds this task now,
+    /// null when none does. Not <see cref="ClaimedByNodeId"/>, which only a grant clears and which an
+    /// interactive claim sets to the sentinel. Read where a teammate's review names the node that holds it.
+    /// </summary>
+    public Guid? HolderNodeId { get; set; }
+    /// <summary>Mirrors <see cref="TaskAggregate.OfferedToOwnerFingerprint"/>: the teammate this review is offered to.</summary>
+    public string? OfferedToOwnerFingerprint { get; set; }
+    /// <summary>Mirrors <see cref="TaskAggregate.OfferedByOwnerFingerprint"/>.</summary>
+    public string? OfferedByOwnerFingerprint { get; set; }
+    /// <summary>Mirrors <see cref="TaskAggregate.OfferReason"/>.</summary>
+    public string? OfferReason { get; set; }
+    /// <summary>Mirrors <see cref="TaskAggregate.OfferedAt"/>.</summary>
+    public DateTimeOffset? OfferedAt { get; set; }
+    /// <summary>Mirrors <see cref="TaskAggregate.HasOpenOffer"/>.</summary>
+    public bool HasOpenOffer => OfferedToOwnerFingerprint is not null && !State.IsTerminal;
+    /// <summary>
+    /// Every member a grant moved this task away from, by owner root fingerprint, oldest first. Auto
+    /// pr-review reads it so a review minted for one member's request and handed to a teammate still
+    /// covers that member's standing request.
+    /// </summary>
+    public List<string> HandedFromOwnerFingerprints { get; set; } = [];
+    /// <summary>
     /// Why this Blocked task needs a human, whichever of the two holds produced it — the twin of
     /// <see cref="TaskDetails.BlockingHoldReason"/>, so the board and the task surface read the
     /// same one.
@@ -586,6 +608,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         view.AssignedOwnerFingerprint = @event.Data.AssignedOwnerRootFingerprint;
         view.AssigneeOwnerId = @event.Data.AssignedOwnerId;
         view.AssigneeOwnerFingerprint = @event.Data.AssignedOwnerRootFingerprint;
+        ClearOfferUnlessStillTheOfferers(view);
         if (@event.Data.PlacedOnNodeId.HasValue)
         {
             view.PlacedOnNodeId = @event.Data.PlacedOnNodeId.Value;
@@ -637,6 +660,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
 
         view.AssigneeOwnerId = @event.Data.AssigneeOwnerId;
         view.AssigneeOwnerFingerprint = @event.Data.AssigneeOwnerRootFingerprint;
+        ClearOfferUnlessStillTheOfferers(view);
     }
 
     /// <summary>Mirrors <see cref="TaskAggregate.Apply(Events.TaskAssigneeCleared)"/>, including its guard.</summary>
@@ -649,6 +673,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
 
         view.AssigneeOwnerId = null;
         view.AssigneeOwnerFingerprint = null;
+        ClearOffer(view);
     }
 
     /// <summary>Mirrors <see cref="TaskAggregate.Apply(Events.TaskPlacementChanged)"/> — see its own doc.</summary>
@@ -664,6 +689,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         {
             view.AssigneeOwnerId = null;
             view.AssigneeOwnerFingerprint = null;
+            ClearOffer(view);
         }
         view.PlacedOnNodeId = null;
         view.AssignedAt = null;
@@ -689,6 +715,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         {
             view.AssigneeOwnerId = null;
             view.AssigneeOwnerFingerprint = null;
+            ClearOffer(view);
         }
         view.PlacedOnNodeId = null;
         view.AssignedAt = null;
@@ -851,6 +878,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         if (@event.Data.NodeId != Guid.Empty)
         {
             view.HolderOwnerRootFingerprint = @event.Data.OwnerRootFingerprint;
+            view.HolderNodeId = @event.Data.NodeId;
         }
 
         view.ClaimedAt = @event.Data.ClaimedAt;
@@ -898,6 +926,8 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         view.ClaimedByNodeId = null;
         view.CurrentRunId = null;
         view.HolderOwnerRootFingerprint = @event.Data.NewHolderOwnerRootFingerprint;
+        view.HolderNodeId = @event.Data.NewHolderNodeId;
+        ClearOffer(view);
         view.AssignedOwnerId = @event.Data.NewHolderOwnerId;
         view.AssignedOwnerFingerprint = null;
         view.AssigneeOwnerId = @event.Data.NewHolderOwnerId;
@@ -947,9 +977,18 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         // Mirrors TaskAggregate.Apply(TaskHolderReleased): whatever the release was for, nobody holds
         // the task after it.
         view.HolderOwnerRootFingerprint = null;
+        view.HolderNodeId = null;
 
         if (@event.Data.GrantedToNodeId is not null)
         {
+            if ((view.AssigneeOwnerFingerprint ?? view.AssignedOwnerFingerprint) is { } givenBy
+                && givenBy != @event.Data.GrantedToOwnerFingerprint
+                && !view.HandedFromOwnerFingerprints.Contains(givenBy))
+            {
+                view.HandedFromOwnerFingerprints.Add(givenBy);
+            }
+
+            ClearOffer(view);
             view.ClaimedByNodeId = null;
             view.CurrentRunId = null;
             view.AssignedOwnerId = @event.Data.GrantedToOwnerId;
@@ -994,6 +1033,32 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         view.PendingTakeRequestedByOwnerRootFingerprint = null;
         view.PendingTakeReason = null;
         view.PendingTakeRequestedAt = null;
+    }
+
+    /// <summary>Mirrors <see cref="TaskAggregate.Apply(Events.TaskOffered)"/>: a later offer replaces an earlier one.</summary>
+    public void Apply(IEvent<TaskOffered> @event, TaskListItem view)
+    {
+        view.OfferedToOwnerFingerprint = @event.Data.OfferedToOwnerFingerprint;
+        view.OfferedByOwnerFingerprint = @event.Data.OfferedByOwnerFingerprint;
+        view.OfferReason = @event.Data.Reason;
+        view.OfferedAt = @event.Data.OfferedAt;
+    }
+
+    private static void ClearOffer(TaskListItem view)
+    {
+        view.OfferedToOwnerFingerprint = null;
+        view.OfferedByOwnerFingerprint = null;
+        view.OfferReason = null;
+        view.OfferedAt = null;
+    }
+
+    /// <summary>Mirrors the aggregate: an offer ends once the task is no longer the offering member's.</summary>
+    private static void ClearOfferUnlessStillTheOfferers(TaskListItem view)
+    {
+        if (view.OfferedByOwnerFingerprint is not null && view.OfferedByOwnerFingerprint != view.AssigneeOwnerFingerprint)
+        {
+            ClearOffer(view);
+        }
     }
 
     public void Apply(IEvent<QuestionAsked> @event, TaskListItem view) => view.State = TaskState.NeedsHuman;
@@ -1201,6 +1266,7 @@ public sealed partial class TaskListItemProjection : SingleStreamProjection<Task
         {
             view.AssigneeOwnerId = null;
             view.AssigneeOwnerFingerprint = null;
+            ClearOffer(view);
         }
         view.PlacedOnNodeId = null;
         view.AssignedAt = null;
