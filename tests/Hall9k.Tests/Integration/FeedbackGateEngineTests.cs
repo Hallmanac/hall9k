@@ -521,6 +521,7 @@ public sealed class FeedbackGateEngineTests(PostgresFixture postgres) : IClassFi
         FeedbackEvaluators afterRestart = NewEvaluators(executor, processes);
         await NewEngine(node, inspector, [MemberId], taskId, afterRestart).PollOnceAsync(cts.Token);
         await NewEngine(node, inspector, [MemberId], taskId, afterRestart).PollOnceAsync(cts.Token);
+        await executor.FirstSpawn.WaitAsync(cts.Token);
 
         executor.Requests.Should().ContainSingle();
         NonMemberFeedbackItem item = (await LoadTaskAsync(taskId, cts.Token)).NonMemberFeedback.Should().ContainSingle().Subject;
@@ -548,11 +549,18 @@ public sealed class FeedbackGateEngineTests(PostgresFixture postgres) : IClassFi
     /// names (or none) and its own stream's result line, and can be held open to stand for a session
     /// that is still running when the owner acts.
     /// </summary>
+    /// <remarks>
+    /// The engine spawns from a background task that can reach <see cref="SpawnAsync"/> after the test has
+    /// already called <see cref="ReleaseAsync"/>, so a release is remembered: a session spawned after it
+    /// finishes at once instead of waiting out the evaluator timeout with nothing left to release it.
+    /// </remarks>
     private sealed class EvaluatorExecutor(FakeProcessManager processes) : IExecutor
     {
         private readonly object _gate = new();
         private readonly List<(AgentSpawnRequest Request, int ProcessId)> _held = [];
         private readonly List<AgentSpawnRequest> _requests = [];
+        private readonly TaskCompletionSource _firstSpawn = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool _released;
         private int _nextProcessId = 41_000;
 
         /// <summary>Every spawn, as of now; sessions run side by side, so the list is guarded.</summary>
@@ -570,9 +578,13 @@ public sealed class FeedbackGateEngineTests(PostgresFixture postgres) : IClassFi
         /// <summary>What the diff file the prompt names held at the instant the session was spawned.</summary>
         public List<string?> DiffAtSpawn { get; } = [];
 
+        /// <summary>Completes when the first session is spawned, which the engine does after its poll has returned.</summary>
+        public Task FirstSpawn => _firstSpawn.Task;
+
         public async Task<SpawnedAgent> SpawnAsync(AgentSpawnRequest request, CancellationToken cancellationToken)
         {
             int processId;
+            bool holds;
             lock (_gate)
             {
                 _requests.Add(request);
@@ -584,14 +596,16 @@ public sealed class FeedbackGateEngineTests(PostgresFixture postgres) : IClassFi
                 }
 
                 processId = _nextProcessId++;
-                if (HoldOpen)
+                holds = HoldOpen && !_released;
+                if (holds)
                 {
                     processes.MarkAlive(processId);
                     _held.Add((request, processId));
                 }
             }
 
-            if (!HoldOpen)
+            _firstSpawn.TrySetResult();
+            if (!holds)
             {
                 await FinishAsync(request, cancellationToken);
             }
@@ -599,12 +613,16 @@ public sealed class FeedbackGateEngineTests(PostgresFixture postgres) : IClassFi
             return new SpawnedAgent(processId, DateTimeOffset.UtcNow);
         }
 
-        /// <summary>Lets every held session finish the way a real one does: its file, its result line, then its exit.</summary>
+        /// <summary>
+        /// Lets every held session finish the way a real one does: its file, its result line, then its exit.
+        /// A session spawned after this call is not held at all.
+        /// </summary>
         public async Task ReleaseAsync()
         {
             (AgentSpawnRequest Request, int ProcessId)[] held;
             lock (_gate)
             {
+                _released = true;
                 held = [.. _held];
                 _held.Clear();
             }
