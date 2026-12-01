@@ -1350,12 +1350,12 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             MemberLabelLookup labels = await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken);
             string counterpart = isHolder
                 ? MemberLabelling.NodeMarkup(task.PendingTakeRequestedByNodeId!.Value, labels)
-                : task.ClaimedByNodeId is { } holderNodeId
+                : task.ClaimedByNodeId is { } holderNodeId && holderNodeId != Guid.Empty
                     ? MemberLabelling.NodeMarkup(holderNodeId, labels)
-                    : "the holder";
+                    : "the node asked";
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, task.PendingTakeReason.EscapeMarkup(), isHolder,
-                overdue, timeoutMinutes));
+                overdue, timeoutMinutes, forceApplies: task.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
         }
 
         // A holder that never received or never processed the request at all — offline, or its own
@@ -1392,13 +1392,15 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             int timeoutMinutes = project?.TakeTimeoutMinutes ?? TaskTakeCommand.DefaultTakeTimeoutMinutes;
             bool overdue = CooperativeTakeAttention.IsOverdue(ask.RequestedAt, timeoutMinutes, now);
             string id = TaskListCommand.ShortId(ask.TaskId);
-            string counterpart = task.ClaimedByNodeId is { } holderNodeId
+            // A now-speed review's claim carries the Guid.Empty sentinel, and a queued task asked of
+            // the node it is placed on carries no claim at all; neither names a holder to label.
+            string counterpart = task.ClaimedByNodeId is { } holderNodeId && holderNodeId != Guid.Empty
                 ? MemberLabelling.NodeMarkup(
                     holderNodeId, await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken))
-                : "the holder";
+                : "the node asked";
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, ask.Reason.EscapeMarkup(), isHolder: false, overdue,
-                timeoutMinutes));
+                timeoutMinutes, forceApplies: task.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
         }
     }
 

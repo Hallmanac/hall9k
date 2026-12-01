@@ -713,7 +713,9 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
                 $"  [yellow]By {MemberLabelling.NodeMarkup(details.PendingTakeRequestedByNodeId!.Value, labels)}, "
                 + $"at {pendingAt.ToLocalTime():g}[/]");
             AnsiConsole.MarkupLine($"  [dim]Reason: {details.PendingTakeReason.EscapeMarkup()}[/]");
-            AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeTaskShowLine(details.Id.ToString(), overdue, takeTimeoutMinutes));
+            AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeTaskShowLine(
+                details.Id.ToString(), overdue, takeTimeoutMinutes,
+                forceApplies: details.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
         }
         else if (await FindOwnUnansweredAskAsync(session, details.Id, cancellationToken) is { } ownAsk
             && !CooperativeTakeAttention.IsResolvedByDomainStream(details.LastGrantedAt, details.LastTakeRefusedAt, ownAsk.RequestedAt))
@@ -737,7 +739,9 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
             AnsiConsole.MarkupLine(
                 $"  [yellow]Asked at {ownAsk.RequestedAt.ToLocalTime():g} — no reply recorded on this node yet[/]");
             AnsiConsole.MarkupLine($"  [dim]Reason: {ownAsk.Reason.EscapeMarkup()}[/]");
-            AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeTaskShowLine(details.Id.ToString(), overdue, takeTimeoutMinutes));
+            AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeTaskShowLine(
+                details.Id.ToString(), overdue, takeTimeoutMinutes,
+                forceApplies: details.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
         }
         // Whichever of these two "last" provenance fields is actually the more recent answer:
         // neither is ever cleared once set, so an older grant would otherwise permanently hide a

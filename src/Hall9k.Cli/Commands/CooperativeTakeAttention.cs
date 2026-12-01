@@ -35,26 +35,39 @@ internal static class CooperativeTakeAttention
     /// 1, adversarial lens), and worded for that side alone: the holder always gets the grant/
     /// refuse levers, since only the holder can pull them, and the requester gets <c>--force</c>
     /// only once overdue — never a lever that would grant the requester's own request, and never a
-    /// line blaming the requester for the holder's own silence.
+    /// line blaming the requester for the holder's own silence. <paramref name="forceApplies"/> is
+    /// false when the task names no ledger holder (a review claimed at the now speed, or a queued
+    /// task asked of the node it is placed on): <c>--force</c> refuses such a task, so the overdue
+    /// line points at asking again instead.
     /// </summary>
     public static string ComposeStatusLine(
         string id, string objective, string counterpartLabel, string reason, bool isHolder, bool overdue,
-        int timeoutMinutes) =>
+        int timeoutMinutes, bool forceApplies) =>
         isHolder
             ? $"[red bold]Take requested[/] {id} {objective} [dim]— {counterpartLabel} asks: {reason}"
                 + (overdue ? $" (no answer for {timeoutMinutes} minute(s) already)" : string.Empty) + "[/] "
                 + $"[dim]→[/] h9k task grant {id} / h9k task refuse {id} --reason \"<why>\""
             : overdue
                 ? $"[red bold]Take timed out[/] {id} {objective} [dim]— no answer from {counterpartLabel} after "
-                    + $"{timeoutMinutes} minute(s)[/] [dim]→[/] h9k task take {id} --force --reason \"<why>\""
+                    + $"{timeoutMinutes} minute(s)[/] [dim]→[/] "
+                    + (forceApplies
+                        ? $"h9k task take {id} --force --reason \"<why>\""
+                        : $"h9k task take {id} --reason \"<why>\" again once that node is reachable [dim](no ledger "
+                            + "holder for --force to override)[/]")
                 : $"[red bold]Take requested[/] {id} {objective} [dim]— waiting on {counterpartLabel} to answer: "
                     + $"{reason}[/]";
 
-    /// <summary>The h9k task show line for the same overdue fact, on a task's own detail page.</summary>
-    public static string ComposeTaskShowLine(string id, bool overdue, int timeoutMinutes) =>
+    /// <summary>
+    /// The h9k task show line for the same overdue fact, on a task's own detail page, with the same
+    /// <paramref name="forceApplies"/> reading as <see cref="ComposeStatusLine"/>.
+    /// </summary>
+    public static string ComposeTaskShowLine(string id, bool overdue, int timeoutMinutes, bool forceApplies) =>
         overdue
             ? $"  [red]No answer within {timeoutMinutes} minute(s)[/] — the holder answers with "
-                + $"h9k task grant {id} / h9k task refuse {id} --reason, or the requester takes over with "
-                + $"h9k task take {id} --force --reason \"<why>\"."
+                + $"h9k task grant {id} / h9k task refuse {id} --reason, or the requester "
+                + (forceApplies
+                    ? $"takes over with h9k task take {id} --force --reason \"<why>\"."
+                    : $"asks again with h9k task take {id} --reason \"<why>\" once that node is reachable; there "
+                        + "is no ledger holder for --force to override.")
             : $"  [dim]The holder answers with h9k task grant {id} / h9k task refuse {id} --reason.[/]";
 }
