@@ -4,6 +4,7 @@ using Hall9k.Cli.DaemonControl;
 using Hall9k.Cli.Infrastructure;
 using Hall9k.Cli.Orchestrator;
 using Hall9k.Connectors.Replication;
+using Hall9k.Connectors.WorkItems;
 using Hall9k.Domain.Features.Learning;
 using Hall9k.Domain.Features.Learning.Queries;
 using Hall9k.Domain.Features.Courier;
@@ -1287,9 +1288,10 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
     /// Every outstanding cooperative take request THIS node can actually act on (idea 202383dc,
     /// item 5, "a member can ask a holder for a task") — a task parked for this node's own human
     /// to grant/refuse (<c>take-policy ask</c>), and a task this node itself asked for that has
-    /// not been answered. Scoped to the holder and the requester alone, never a third node that
-    /// merely replicated the identical <c>TaskTakeRequested</c> (independent pre-PR review, cycle
-    /// 1, adversarial lens): an uninvolved node has neither the grant/refuse lever nor the
+    /// not been answered. Scoped to the node the request is addressed to (the holder, or the node a
+    /// now-speed review's run is on, as <c>h9k task grant</c> reads it) and the requester alone,
+    /// never a third node that merely replicated the identical <c>TaskTakeRequested</c> (independent
+    /// pre-PR review, cycle 1, adversarial lens): an uninvolved node has neither the grant/refuse lever nor the
     /// <c>--force</c> one, and printing either would tell it to run a command
     /// <c>ClaimRequestEngine</c> will refuse. A standalone section rather than a fold into
     /// <c>AttentionComposer</c>'s own six-armed NeedsYou classification (that composer's own doc:
@@ -1334,7 +1336,8 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
         HashSet<Guid> shown = [];
         foreach (TaskListItem task in pending)
         {
-            bool isHolder = task.ClaimedByNodeId == myNode.Id;
+            Guid? addressee = await FindTakeAddresseeAsync(session, task.Id, cancellationToken);
+            bool isHolder = addressee == myNode.Id;
             bool isRequester = task.PendingTakeRequestedByNodeId == myNode.Id;
             if (!isHolder && !isRequester)
             {
@@ -1350,8 +1353,8 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             MemberLabelLookup labels = await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken);
             string counterpart = isHolder
                 ? MemberLabelling.NodeMarkup(task.PendingTakeRequestedByNodeId!.Value, labels)
-                : task.ClaimedByNodeId is { } holderNodeId && holderNodeId != Guid.Empty
-                    ? MemberLabelling.NodeMarkup(holderNodeId, labels)
+                : addressee is { } addresseeNodeId
+                    ? MemberLabelling.NodeMarkup(addresseeNodeId, labels)
                     : "the node asked";
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, task.PendingTakeReason.EscapeMarkup(), isHolder,
@@ -1392,16 +1395,28 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             int timeoutMinutes = project?.TakeTimeoutMinutes ?? TaskTakeCommand.DefaultTakeTimeoutMinutes;
             bool overdue = CooperativeTakeAttention.IsOverdue(ask.RequestedAt, timeoutMinutes, now);
             string id = TaskListCommand.ShortId(ask.TaskId);
-            // A now-speed review's claim carries the Guid.Empty sentinel, and a queued task asked of
-            // the node it is placed on carries no claim at all; neither names a holder to label.
-            string counterpart = task.ClaimedByNodeId is { } holderNodeId && holderNodeId != Guid.Empty
+            string counterpart = await FindTakeAddresseeAsync(session, task.Id, cancellationToken) is { } addresseeNodeId
                 ? MemberLabelling.NodeMarkup(
-                    holderNodeId, await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken))
+                    addresseeNodeId, await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken))
                 : "the node asked";
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, ask.Reason.EscapeMarkup(), isHolder: false, overdue,
                 timeoutMinutes, forceApplies: task.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
         }
+    }
+
+    /// <summary>
+    /// The node a take request for this task is addressed to, read the way <c>h9k task grant</c> and
+    /// <c>h9k task refuse</c> read it (<see cref="ClaimRequestEngine.FindTakeAddresseeAsync"/>), so a
+    /// now-speed review's sentinel claim never reads as the all-zero node.
+    /// </summary>
+    private static async Task<Guid?> FindTakeAddresseeAsync(
+        IQuerySession session, Guid taskId, CancellationToken cancellationToken)
+    {
+        TaskAggregate? task = await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cancellationToken);
+        return task is null
+            ? null
+            : await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, cancellationToken);
     }
 
     /// <summary>
