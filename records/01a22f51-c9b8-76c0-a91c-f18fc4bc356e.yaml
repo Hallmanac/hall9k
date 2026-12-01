@@ -36,3 +36,7 @@ context: |-
   ## Provenance
 
   Routed from the pre-PR review (Conformance lens, cycle 1, graded Medium) of task 01a22e01-d966-73ca-b234-9630a6c17792, run 01a22f34-d8ef-73a2-b279-1d5ab33356bc. The reviewer tagged it out of scope because the line is unchanged on main; the defect only reproduces once that task's change lands, which is why this task is stacked on its branch.
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-12-01 03:09:57Z
