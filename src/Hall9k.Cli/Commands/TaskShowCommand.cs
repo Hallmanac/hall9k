@@ -715,7 +715,7 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
             AnsiConsole.MarkupLine($"  [dim]Reason: {details.PendingTakeReason.EscapeMarkup()}[/]");
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeTaskShowLine(
                 details.Id.ToString(), overdue, takeTimeoutMinutes,
-                forceApplies: details.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
+                forceApplies: await ForceTakeAppliesAsync(session, details.Id, cancellationToken)));
         }
         else if (await FindOwnUnansweredAskAsync(session, details.Id, cancellationToken) is { } ownAsk
             && !CooperativeTakeAttention.IsResolvedByDomainStream(details.LastGrantedAt, details.LastTakeRefusedAt, ownAsk.RequestedAt))
@@ -741,7 +741,7 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
             AnsiConsole.MarkupLine($"  [dim]Reason: {ownAsk.Reason.EscapeMarkup()}[/]");
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeTaskShowLine(
                 details.Id.ToString(), overdue, takeTimeoutMinutes,
-                forceApplies: details.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
+                forceApplies: await ForceTakeAppliesAsync(session, details.Id, cancellationToken)));
         }
         // Whichever of these two "last" provenance fields is actually the more recent answer:
         // neither is ever cleared once set, so an older grant would otherwise permanently hide a
@@ -3568,6 +3568,18 @@ public sealed class TaskShowCommand : Hall9kAsyncCommand<TaskShowCommand.Setting
         // the one this event recorded, is worth exactly this warning and nothing softer.
         return $"[dim]known by fingerprint {fingerprint} only — the declared owner id resolves locally to "
             + $"{owner.Name.EscapeMarkup()}, whose own root fingerprint does not match this assignment's[/]";
+    }
+
+    /// <summary>
+    /// Whether <c>h9k task take --force</c> applies to <paramref name="taskId"/>, read from the task's
+    /// aggregate (<see cref="CooperativeTakeAttention.ForceApplies"/>) rather than its claim, since a
+    /// sentinel-reclaimed review can still name a ledger holder for <c>--force</c> to override.
+    /// </summary>
+    private static async Task<bool> ForceTakeAppliesAsync(
+        IQuerySession session, Guid taskId, CancellationToken cancellationToken)
+    {
+        TaskAggregate? task = await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cancellationToken);
+        return task is not null && CooperativeTakeAttention.ForceApplies(task);
     }
 
     /// <summary>This node's own outstanding ask for <paramref name="taskId"/>, if it has one and no

@@ -1336,7 +1336,11 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
         HashSet<Guid> shown = [];
         foreach (TaskListItem task in pending)
         {
-            Guid? addressee = await FindTakeAddresseeAsync(session, task.Id, cancellationToken);
+            TaskAggregate? aggregate = await session.Events.AggregateStreamAsync<TaskAggregate>(
+                task.Id, token: cancellationToken);
+            Guid? addressee = aggregate is null
+                ? null
+                : await ClaimRequestEngine.FindTakeAddresseeAsync(session, aggregate, cancellationToken);
             bool isHolder = addressee == myNode.Id;
             bool isRequester = task.PendingTakeRequestedByNodeId == myNode.Id;
             if (!isHolder && !isRequester)
@@ -1358,7 +1362,7 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
                     : "the node asked";
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, task.PendingTakeReason.EscapeMarkup(), isHolder,
-                overdue, timeoutMinutes, forceApplies: task.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
+                overdue, timeoutMinutes, forceApplies: aggregate is not null && CooperativeTakeAttention.ForceApplies(aggregate)));
         }
 
         // A holder that never received or never processed the request at all — offline, or its own
@@ -1395,28 +1399,19 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             int timeoutMinutes = project?.TakeTimeoutMinutes ?? TaskTakeCommand.DefaultTakeTimeoutMinutes;
             bool overdue = CooperativeTakeAttention.IsOverdue(ask.RequestedAt, timeoutMinutes, now);
             string id = TaskListCommand.ShortId(ask.TaskId);
-            string counterpart = await FindTakeAddresseeAsync(session, task.Id, cancellationToken) is { } addresseeNodeId
+            TaskAggregate? aggregate = await session.Events.AggregateStreamAsync<TaskAggregate>(
+                task.Id, token: cancellationToken);
+            Guid? addressee = aggregate is null
+                ? null
+                : await ClaimRequestEngine.FindTakeAddresseeAsync(session, aggregate, cancellationToken);
+            string counterpart = addressee is { } addresseeNodeId
                 ? MemberLabelling.NodeMarkup(
                     addresseeNodeId, await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken))
                 : "the node asked";
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, ask.Reason.EscapeMarkup(), isHolder: false, overdue,
-                timeoutMinutes, forceApplies: task.ClaimedByNodeId is { } claimedBy && claimedBy != Guid.Empty));
+                timeoutMinutes, forceApplies: aggregate is not null && CooperativeTakeAttention.ForceApplies(aggregate)));
         }
-    }
-
-    /// <summary>
-    /// The node a take request for this task is addressed to, read the way <c>h9k task grant</c> and
-    /// <c>h9k task refuse</c> read it (<see cref="ClaimRequestEngine.FindTakeAddresseeAsync"/>), so a
-    /// now-speed review's sentinel claim never reads as the all-zero node.
-    /// </summary>
-    private static async Task<Guid?> FindTakeAddresseeAsync(
-        IQuerySession session, Guid taskId, CancellationToken cancellationToken)
-    {
-        TaskAggregate? task = await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cancellationToken);
-        return task is null
-            ? null
-            : await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, cancellationToken);
     }
 
     /// <summary>

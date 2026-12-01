@@ -1,5 +1,11 @@
 using FluentAssertions;
 using Hall9k.Cli.Commands;
+using Hall9k.Domain.Features.Tasks;
+using Hall9k.Domain.Features.Tasks.Events;
+using Hall9k.Domain.Features.Tasks.Handlers;
+using Hall9k.Domain.Infrastructure.Ids;
+using Hall9k.Domain.Shared.ValueObjects;
+using Hall9k.Tests.Fakes;
 using Xunit;
 
 namespace Hall9k.Tests.Cli;
@@ -105,5 +111,40 @@ public sealed class CooperativeTakeAttentionTests
 
         status.Should().NotContain("--force --reason").And.Contain("h9k task take 28b19893 --reason");
         show.Should().NotContain("--force --reason").And.Contain("h9k task take 28b19893 --reason");
+    }
+
+    [Fact]
+    public void ForceApplies_reads_the_ledger_holder_not_the_claim()
+    {
+        Guid holder = DomainId.New();
+        TaskAggregate held = QueuedReview();
+        TaskClaimed claimed = TaskDecider.Claim(held, holder, held.AssignedOwnerId!.Value, DomainId.New(), Now);
+        held.Apply(claimed);
+
+        CooperativeTakeAttention.ForceApplies(held).Should().BeTrue("a queue-dispatched claim names a ledger holder");
+
+        // A now-speed follow-up's sentinel claim on that same review: the claim reads as the
+        // all-zero node, but the ledger holder it never cleared is still there for --force.
+        held.Apply(claimed with { NodeId = Guid.Empty });
+        held.ClaimedByNodeId.Should().Be(Guid.Empty);
+        CooperativeTakeAttention.ForceApplies(held).Should().BeTrue(
+            "h9k task take --force overrides HolderNodeId, which the sentinel claim leaves in place");
+
+        TaskAggregate nowSpeed = QueuedReview();
+        nowSpeed.Apply(TaskDecider.ClaimDeliberately(nowSpeed, nowSpeed.AssignedOwnerId!.Value, DomainId.New(), Now, false));
+        CooperativeTakeAttention.ForceApplies(nowSpeed).Should().BeFalse("a now-speed claim never writes a ledger holder");
+
+        CooperativeTakeAttention.ForceApplies(QueuedReview()).Should().BeFalse("a queued task has no holder to override");
+    }
+
+    private static TaskAggregate QueuedReview()
+    {
+        Guid owner = DomainId.New();
+        (TaskAggregate task, _) = TaskSeed.Start(
+            TaskDecider.Add(
+                DomainId.New(), DomainId.New(), "Review it", ["done"], TaskType.PrReview, null, null,
+                new ExternalReference(WorkItemProvider.GitHubPullRequest, "acme/web#42"), Now, owner),
+            owner, Now);
+        return task;
     }
 }
