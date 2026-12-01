@@ -83,6 +83,20 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     [Fact]
+    public async Task A_queued_task_with_no_ledger_record_is_not_moved_since_nothing_would_stop_the_sibling_claiming_it()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid sibling = DomainId.New();
+        Guid taskId = await SeedQueuedAsync(fleet, TaskType.PrReview, placedOn: sibling);
+
+        Func<Task> take = () => TakeAsync(taskId, new FakeLedger());
+
+        await take.Should().ThrowAsync<DomainConflictException>().WithMessage("*no ledger record*Nothing moved*");
+        (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(sibling);
+        await NoClaimRequestQueuedAsync();
+    }
+
+    [Fact]
     public async Task A_ledger_holder_the_asking_node_has_not_heard_about_yet_moves_nothing_and_is_asked_instead()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Auto);
@@ -99,6 +113,32 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         TaskAggregate task = await LoadAsync(taskId);
         task.PlacedOnNodeId.Should().Be(sibling, "the take moves nothing once the ledger names a holder");
         await ClaimRequestQueuedToAsync(sibling);
+    }
+
+    [Fact]
+    public async Task A_sibling_claim_landing_after_the_move_wins_the_ledger_and_the_asking_node_stands_down()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid sibling = DomainId.New();
+        Guid taskId = await SeedQueuedAsync(fleet, TaskType.Chore, placedOn: sibling);
+        FakeLedger ledger = new();
+        await SeedRecordAsync(ledger, taskId, holder: null);
+        (await TakeAsync(taskId, ledger)).Result.Should().Be(ExitCodes.Ok);
+
+        // The sibling, which has not seen the re-placement yet, claims first: its claim's ledger
+        // write is the conditional one DispatchEngine.TryClaimAsync makes before any run launches.
+        LedgerCommitter committer = new("Test", "test@hall9k.local");
+        LedgerSigningKey key = new("/does/not/matter/key");
+        HolderClaimResult siblingClaim = await TaskLedgerHolder.TryClaimAsync(
+            ledger, RepositoryPath, taskId, new TaskRecordHolder(fleet.Root, sibling, "SIBLING", Now), committer, key,
+            CancellationToken.None);
+        siblingClaim.Verdict.Should().Be(HolderClaimVerdict.Claimed);
+
+        HolderClaimResult myClaim = await TaskLedgerHolder.TryClaimAsync(
+            ledger, RepositoryPath, taskId, new TaskRecordHolder(fleet.Root, fleet.Context.NodeId, "ME", Now), committer,
+            key, CancellationToken.None);
+        myClaim.Verdict.Should().Be(HolderClaimVerdict.HeldByOther, "the asking node stands down and launches no second run");
+        (myClaim.Holder?.NodeId).Should().Be(sibling);
     }
 
     [Fact]
