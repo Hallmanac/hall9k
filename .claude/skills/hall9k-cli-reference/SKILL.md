@@ -43,7 +43,7 @@ h9k project set <name> --max-parallel-tasks <N|default>   # this project's own c
 h9k project set <name> --priority high|normal|low|default   # which tier this project's ready work competes in for a FREE dispatch slot. Default normal, and free slots rotate: the eligible project longest unserved wins the next one; which of its own tasks takes it is decided by rank then oldest assignment, a follow-up lap past its first pull request outranking a retry or hand-back outranking a plain first claim (nothing to set — Decisions Log #188). 'high' is focus — wins every free slot over lower tiers while it has ready work and RELEASES ITSELF when its queue drains, which is the opposite of the sticky --max-parallel-tasks 0 pause. 'default' is the clearing word, restoring normal. Nothing preempts; every claim logs why that project won (Decisions Log #141)
 h9k project set <name> --claim-gate off|tracker-assignee   # a task linked to a Jira card, GitHub issue, or Linear issue is claimed on this install only while the tracker shows that item assigned to this install's own identity; default off (Decisions Log #142)
 h9k project set <name> --merge-method rebase|semi-linear   # how the daemon's pre-approved merge lands a pull request, a team setting; rebase is the default, semi-linear merges with a merge commit only once the head contains the base tip and parks a behind branch naming h9k pr resolve <task> --rebase
-h9k project set <name> --take-policy auto|ask   # who answers a member's cooperative claim request (h9k task take with no --force): auto (default) has the asked node grant on receipt when no run of the task is live there (queued runs, now-speed launches, mention follow-up laps and h9k pr review laps all count), or refuse naming the run's start time, or refuse while an h9k pr review lap is open on the task; ask parks it for that node's own human, answered with h9k task grant/refuse (idea 202383dc, item 5). The asked node is the ledger holder, or, for a pr-review a sibling claimed at the now speed, the node its current run is on (same owner only); a Queued task placed on a sibling of your own fleet that no node holds moves without asking when it has a ledger record, and otherwise the placed node hands it over on receipt under either policy unless it already claimed it. A granted review runs again from the start on the asking node
+h9k project set <name> --take-policy auto|ask   # who answers a member's cooperative claim request (h9k task take with no --force): auto (default) has the asked node grant on receipt when no run of the task is live there (queued runs, now-speed launches, mention follow-up laps and h9k pr review laps all count), or refuse naming the run's start time, or refuse while an h9k pr review lap is open on the task; ask parks it for that node's own human, answered with h9k task grant/refuse (idea 202383dc, item 5). The asked node is the ledger holder, or, for a pr-review claimed at the now speed, the node its current run is on, or, for a teammate's Queued pr-review no node holds, the node it is placed on; a Queued task placed on a sibling of your own fleet that no node holds moves without asking when it has a ledger record, and otherwise the placed node hands it over on receipt under either policy unless it already claimed it. A granted review runs again from the start on the asking node
 h9k project set <name> --take-timeout <minutes|default>   # how long a cooperative take request waits for an answer before h9k task take names --force as the way on; default 30 minutes, 'default' clears an override back to it (idea 202383dc, item 5)
 h9k project set <name> --close-linked-issue on-closeout|never|when-all-tasks-close|default   # whether true closeout closes a task's linked GitHub issue, and when; default when-all-tasks-close waits for every task linked to the same issue to close out or be abandoned, decided fresh at the last one — a task overrides it at publish/revise, --never-close-labels forces never for a labeled issue, Jira untouched (Decisions Log #154)
 h9k project set <name> --require-challenge on|off   # whether h9k task publish refuses a draft with no usable challenge verdict (h9k task challenge); reads ON for a project that recorded no value, and h9k project show prints the value and whether it was chosen or is the default
@@ -470,9 +470,8 @@ hand-over or that node's claim lands. It answers under either take policy, recor
 `DispatchingNodeId` for a sentinel run, read by `ClaimRequestEngine.FindTakeAddresseeAsync`) as the
 one to ask when such a review has no holder. That is never assumed to be the placed node, because
 `h9k pr review` claims a review placed on one node from a sibling without moving the placement, and
-a run not yet replicated leaves no one to ask. Only the same owner may take such a review: `h9k task
-take` keeps the no-lever answer across owners, and the receiving node refuses a request whose verified
-owner root is not its own. `ClaimRequestEngine` (receive, grant, refuse) and `h9k task grant`/`refuse` accept that
+a run not yet replicated leaves no one to ask. A teammate may ask for such a review too (see the
+member-to-member paragraph below). `ClaimRequestEngine` (receive, grant, refuse) and `h9k task grant`/`refuse` accept that
 node as the answerer. A review run through the queue keeps its ledger holder after parking and needs
 nothing new. The live-run check (`ClaimRequestEngine.FindLiveRunAsync`) reads `RunDetails` and
 counts sentinel runs through `DispatchingNodeId` (now-speed launches, mention follow-up laps, `h9k
@@ -485,6 +484,32 @@ unplaced (`TaskDecider.PlaceGrantWithinOwner`), so the granting node never claim
 across owners leaves a never-placed task unplaced as before. Once granted, the review is Queued,
 placed on the asking node, and runs again from the start there; the earlier run's findings report
 stays with that run.
+
+**A pr-review task can change hands between two members.** `h9k task take` of a teammate's review asks
+the node that answers for it (`TaskDecider.TakeRequestAddressee` with `requesterIsAnotherOwner`): its
+holder, the node its now-speed run is on, or, for a Queued review no node holds
+(`TaskDecider.IsUnheldQueuedReview`), the node it is placed on. A queued review placed on no node
+sends nothing and says there is no node to ask; if the placed node claims it first, the request is
+answered as an ordinary holder request. A grant across members (`TaskDecider.IsMoveBetweenMembers`)
+assigns the review to the asker, lands it Queued, retargets any placement to the asking node, and
+records the giver in `TaskListItem.HandedFromOwnerFingerprints`; the giver's task commands then refuse
+them (`TaskOwnerGuard`), and their fleet neither claims it nor mints another review for the same
+standing request (`AutoPrReviewEngine` records `ReviewRequestOutcome.HandedToTeammate`; a later GitHub
+request of the giver mints a fresh one). While any run of the review is live on any node
+(`ClaimRequestEngine.FindLiveRunOnAnyNodeAsync`), the auto answer refuses, `h9k task grant` refuses,
+and an offer is refused, each naming the run's start time. A take or an offer is refused before
+anything is sent when the receiver already has a live pr-review of the same pull request
+(`TeammateReviewDuplicate`). The grant replicates from a Member-role node of a review no node holds
+because `EventReplicationInbox` judges such a grant by the review's assignee.
+**An offer** is `h9k task grant <id> --to <member> --reason "<why>"`: the member is named by display
+name, login, or root fingerprint from `ProjectMemberLabels` (`TeammateResolver`), and `TaskOffered`
+records their owner root fingerprint. `ClaimRequestEngine.ReceiveRequestAsync` grants under either
+take policy when `TaskDecider.IsOfferHonoured` matches the request's verified requester root; the owner
+id a request declares is never read. The teammate's `h9k status` shows an "Offered to you" line. An
+offer ends on a grant or takeover, on any assignee change away from the offerer, on Done or Abandoned
+(`TaskAggregate.HasOpenOffer`), and when a later offer replaces it. `h9k status --everyone` and `h9k
+task show` name the node holding a teammate's review (`TaskNodeStanding`), else the node it is placed
+on (while Queued, or still recorded once it has moved on), and say so when it is neither held nor placed.
 
 `PullRequestOpener.OpenAsync` looks up an already-open pull request for the run's own branch
 before ever calling `gh pr create`, on every delivery (not only a resumed one — a first delivery
@@ -1423,9 +1448,10 @@ h9k task handoff <id> --text "<note>"   # leave a note for whoever holds this ta
 h9k task handoff <id> --file <path>     # same, read from a file instead of typing it
 h9k task handoff <id> --text "<note>" --to <owner>   # nudge one owner's every node instead of the whole project (their root fingerprint — h9k owner show prints it)
 h9k task take <id> --force --reason "<why>"   # owner-role only: force an absent holder's task away from it (idea 202383dc, item 4); a gated project's own tracker take runs first, and the previous holder's own live run stops on its next sweep, recorded superseded by takeover
-h9k task take <id> --reason "<why>"   # the cooperative take (idea 202383dc, item 5): asks the current holder instead of forcing it; a claim-request envelope is queued, answered auto or parked per take-policy; no holder claims directly. Within your own fleet, a Queued task placed on a sibling that no node holds (ledger read fresh) is placed on this node at once, and refused when it has no ledger record, since no lock would stop both nodes claiming it; a pr-review a sibling claimed at the now speed asks the node its current run is on (same owner only); a granted review runs again from the start on the asking node
-h9k task grant <id>                  # answers a parked cooperative take request (take-policy ask): runs the identical auto release, moves a gated project's tracker assignee to the requester; refused while a run of the task is live here, naming its start time. Answered by the holder, or by the node a now-speed review's run is on; within one owner the task lands placed on the asking node, where a granted review runs again from the start
-h9k task refuse <id> --reason "<why>"   # answers a parked cooperative take request (take-policy ask) with a refusal, naming the reason; answered by the holder, or by the node a now-speed review's run is on (queued or now-speed alike, the review stays where it was)
+h9k task take <id> --reason "<why>"   # the cooperative take (idea 202383dc, item 5): asks the current holder instead of forcing it; a claim-request envelope is queued, answered auto or parked per take-policy; no holder claims directly. Within your own fleet, a Queued task placed on a sibling that no node holds (ledger read fresh) is placed on this node at once, and refused when it has no ledger record, since no lock would stop both nodes claiming it; a pr-review claimed at the now speed asks the node its current run is on; a granted review runs again from the start on the asking node. A teammate's pr-review is asked for from its holder, its now-speed run's node, or the node a Queued one is placed on (placed on none: nothing sent); granted, it is yours alone. Refused before sending when you already have a live review of that pull request; a review offered to you is granted under either policy
+h9k task grant <id>                  # answers a parked cooperative take request (take-policy ask): runs the identical auto release, moves a gated project's tracker assignee to the requester; refused while a run of the task is live here, naming its start time. Answered by the holder, or by the node a now-speed review's run is on; within one owner the task lands placed on the asking node, where a granted review runs again from the start. A teammate's request for a pr-review is refused while any run of it is live on any node, naming its start time
+h9k task grant <id> --to <member> --reason "<why>"   # offer your own pr-review to a teammate (display name, login, or root fingerprint) before they ask: honoured only for a take whose verified root is theirs, under either policy; shows in their h9k status; refused while any run is live or when they already have a live review of that pull request; ends on their take, any move, Done/Abandoned, or a later offer
+h9k task refuse <id> --reason "<why>"   # answers a parked cooperative take request (take-policy ask) with a refusal, naming the reason; answered by the holder, or by the node a now-speed review's run is on (queued or now-speed alike, the review stays where it was), or by the node a teammate's Queued, unheld pr-review is placed on
 ```
 
 A deliberate human kick-off dispatches a Published, Queued, or already-Blocked task on the spot, headless, instead

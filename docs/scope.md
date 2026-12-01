@@ -933,7 +933,10 @@ creator is this owner's root. A task this node cannot attribute to a known owner
 but it may be this owner's own (a parked mint whose creator's root has not arrived yet), so a review
 request counts it as covering the pull request instead of minting a duplicate, and a mention is
 recorded against no task. A teammate's replicated review of the same pull request therefore never covers a
-review request to you, and a mention of your login on a pull request only a teammate's review covers
+review request to you, with one exception: a review that was yours and moved to a teammate (a take,
+or an offer with `h9k task grant --to`) still answers the standing request it was minted for, live
+or closed, and that request's outcome says it was handed over; a later request of you mints a fresh
+review. A mention of your login on a pull request only a teammate's review covers
 is never appended to that task and never claims it, launches on it, or mints a second one. The
 Owner-role pass-through the receive gate gives a sender does not extend to a claim the daemon makes
 by itself; overriding another owner's task stays a human act with a stated reason
