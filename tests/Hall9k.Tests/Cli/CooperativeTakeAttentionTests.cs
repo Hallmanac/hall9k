@@ -34,7 +34,7 @@ public sealed class CooperativeTakeAttentionTests
     {
         string line = CooperativeTakeAttention.ComposeStatusLine(
             "28b19893", "Add rate limiting", "node abcd1234", "Picking this back up.", isHolder: false,
-            overdue: true, timeoutMinutes: 30);
+            overdue: true, timeoutMinutes: 30, forceApplies: true);
 
         line.Should().Contain("--force");
         line.Should().Contain("no answer");
@@ -47,7 +47,7 @@ public sealed class CooperativeTakeAttentionTests
     {
         string line = CooperativeTakeAttention.ComposeStatusLine(
             "28b19893", "Add rate limiting", "node abcd1234", "Picking this back up.", isHolder: false,
-            overdue: false, timeoutMinutes: 30);
+            overdue: false, timeoutMinutes: 30, forceApplies: true);
 
         line.Should().NotContain("--force");
         line.Should().NotContain("h9k task grant");
@@ -59,7 +59,7 @@ public sealed class CooperativeTakeAttentionTests
     {
         string line = CooperativeTakeAttention.ComposeStatusLine(
             "28b19893", "Add rate limiting", "node abcd1234", "Picking this back up.", isHolder: true,
-            overdue: false, timeoutMinutes: 30);
+            overdue: false, timeoutMinutes: 30, forceApplies: true);
 
         line.Should().NotContain("--force");
         line.Should().Contain("h9k task grant 28b19893");
@@ -71,7 +71,7 @@ public sealed class CooperativeTakeAttentionTests
     {
         string line = CooperativeTakeAttention.ComposeStatusLine(
             "28b19893", "Add rate limiting", "node abcd1234", "Picking this back up.", isHolder: true,
-            overdue: true, timeoutMinutes: 30);
+            overdue: true, timeoutMinutes: 30, forceApplies: true);
 
         line.Should().NotContain("--force");
         line.Should().Contain("h9k task grant 28b19893");
@@ -81,7 +81,7 @@ public sealed class CooperativeTakeAttentionTests
     [Fact]
     public void ComposeTaskShowLine_names_force_once_overdue()
     {
-        string line = CooperativeTakeAttention.ComposeTaskShowLine("28b19893", overdue: true, timeoutMinutes: 30);
+        string line = CooperativeTakeAttention.ComposeTaskShowLine("28b19893", overdue: true, timeoutMinutes: 30, forceApplies: true);
 
         line.Should().Contain("--force");
     }
@@ -89,9 +89,21 @@ public sealed class CooperativeTakeAttentionTests
     [Fact]
     public void ComposeTaskShowLine_names_grant_and_refuse_before_the_timeout()
     {
-        string line = CooperativeTakeAttention.ComposeTaskShowLine("28b19893", overdue: false, timeoutMinutes: 30);
+        string line = CooperativeTakeAttention.ComposeTaskShowLine("28b19893", overdue: false, timeoutMinutes: 30, forceApplies: true);
 
         line.Should().NotContain("--force");
         line.Should().Contain("h9k task grant 28b19893");
+    }
+
+    [Fact]
+    public void Neither_line_offers_force_once_overdue_when_the_task_names_no_ledger_holder_to_override()
+    {
+        string status = CooperativeTakeAttention.ComposeStatusLine(
+            "28b19893", "Review acme/web#42", "the node asked", "Room on this node.", isHolder: false,
+            overdue: true, timeoutMinutes: 30, forceApplies: false);
+        string show = CooperativeTakeAttention.ComposeTaskShowLine("28b19893", overdue: true, timeoutMinutes: 30, forceApplies: false);
+
+        status.Should().NotContain("--force --reason").And.Contain("h9k task take 28b19893 --reason");
+        show.Should().NotContain("--force --reason").And.Contain("h9k task take 28b19893 --reason");
     }
 }
