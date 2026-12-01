@@ -24,6 +24,7 @@ using Hall9k.Tests.TestSupport;
 using JasperFx.Events;
 using Marten;
 using Marten.Events;
+using Marten.Services;
 using Xunit;
 
 namespace Hall9k.Tests.Integration;
@@ -128,6 +129,49 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
         await using IQuerySession session = _postgres.Store.QuerySession();
         (await session.Query<MessageDetails>().ToListAsync(CancellationToken.None)).Should().ContainSingle(message =>
             message.Kind == MessageKind.ClaimGranted.Value && message.To == MessageAudience.Node(asker).Value);
+    }
+
+    [Fact]
+    public async Task A_hand_over_whose_reply_cannot_be_queued_records_nothing()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid taskId = await SeedQueuedAsync(fleet, TaskType.Chore, placedOn: fleet.Context.NodeId);
+        Guid asker = DomainId.New();
+
+        // The reply takes this node's first seq, so a stream already started at that id, holding an
+        // event that projects no MessageDetails, makes the reply's own write collide.
+        await using (IDocumentSession blocker = _postgres.Store.LightweightSession())
+        {
+            blocker.Events.StartStream(
+                MessageStreamId.ForMessage(fleet.Context.NodeId, fleet.Project.Id, 1),
+                new ReplySeqTaken("occupies the reply's stream id"));
+            await blocker.SaveChangesAsync(CancellationToken.None);
+        }
+
+        Func<Task> receive = () => ReceiveAsync(fleet, taskId, asker, fleet.Root, new FakeLedger());
+
+        (await receive.Should().ThrowAsync<Exception>()).Which.Should().NotBeOfType<DomainConflictException>();
+        (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(
+            fleet.Context.NodeId, "a placement moved with no reply would leave the asker's ask unanswered");
+        await NoClaimGrantedQueuedAsync();
+    }
+
+    [Fact]
+    public async Task A_hand_over_that_loses_its_fence_to_a_claim_here_records_nothing_and_says_so()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Auto);
+        Guid taskId = await SeedQueuedAsync(fleet, TaskType.Chore, placedOn: fleet.Context.NodeId);
+        Guid asker = DomainId.New();
+        ClaimLandsBeforeSave claimFirst = new(_postgres.Store, taskId, fleet);
+
+        Func<Task> receive = () => ReceiveAsync(fleet, taskId, asker, fleet.Root, new FakeLedger(), claimFirst);
+
+        await receive.Should().ThrowAsync<DomainConflictException>().WithMessage("*nothing was handed over*");
+        claimFirst.Fired.Should().BeTrue("the competing claim must land between the fence read and the save");
+        TaskAggregate task = await LoadAsync(taskId);
+        task.PlacedOnNodeId.Should().Be(fleet.Context.NodeId);
+        task.HolderNodeId.Should().Be(fleet.Context.NodeId, "this node's dispatch claim won the fence");
+        await NoClaimGrantedQueuedAsync();
     }
 
     [Fact]
@@ -619,9 +663,16 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     private async Task<ClaimRequestOutcome> ReceiveAsync(
-        Fleet fleet, Guid taskId, Guid askerNodeId, string askerRoot, ILedger ledger)
+        Fleet fleet, Guid taskId, Guid askerNodeId, string askerRoot, ILedger ledger,
+        IDocumentSessionListener? listener = null)
     {
-        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        SessionOptions options = new() { Tracking = DocumentTracking.None };
+        if (listener is not null)
+        {
+            options.Listeners.Add(listener);
+        }
+
+        await using IDocumentSession session = _postgres.Store.OpenSession(options);
         (LedgerCommitter committer, LedgerSigningKey signingKey, string ownerFingerprint) =
             await TaskRecordPublication.ResolveIdentityAsync(session, fleet.Context, CancellationToken.None);
         ProjectDetails project = (await session.LoadAsync<ProjectDetails>(fleet.Project.Id, CancellationToken.None))!;
@@ -657,6 +708,13 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
             .Should().NotContain(message => message.Kind == MessageKind.ClaimRequest.Value);
     }
 
+    private async Task NoClaimGrantedQueuedAsync()
+    {
+        await using IQuerySession session = _postgres.Store.QuerySession();
+        (await session.Query<MessageDetails>().ToListAsync(CancellationToken.None))
+            .Should().NotContain(message => message.Kind == MessageKind.ClaimGranted.Value);
+    }
+
     private async Task ClaimRequestQueuedToAsync(Guid nodeId)
     {
         await using IQuerySession session = _postgres.Store.QuerySession();
@@ -676,5 +734,32 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
                 record.ToYaml(), null, "seed", new LedgerCommitter("Test", "test@hall9k.local"),
                 new LedgerSigningKey("/does/not/matter/key")),
             CancellationToken.None);
+    }
+
+    /// <summary>An event no projection reads, so a stream holding it has no MessageDetails for the outbox's seq to see.</summary>
+    private sealed record ReplySeqTaken(string Why);
+
+    /// <summary>
+    /// Commits this node's dispatch claim through a second session the first time the engine's session
+    /// saves: the one gap between the hand-over's fence read and its write that no caller can reach.
+    /// </summary>
+    private sealed class ClaimLandsBeforeSave(IDocumentStore store, Guid taskId, Fleet fleet) : DocumentSessionListenerBase
+    {
+        public bool Fired { get; private set; }
+
+        public override async Task BeforeSaveChangesAsync(IDocumentSession session, CancellationToken token)
+        {
+            if (Fired)
+            {
+                return;
+            }
+
+            Fired = true;
+            await using IDocumentSession competing = store.LightweightSession();
+            TaskAggregate task = (await competing.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: token))!;
+            competing.Events.Append(
+                taskId, TaskDecider.Claim(task, fleet.Context.NodeId, fleet.Context.OwnerId, DomainId.New(), Now, fleet.Root));
+            await competing.SaveChangesAsync(token);
+        }
     }
 }
