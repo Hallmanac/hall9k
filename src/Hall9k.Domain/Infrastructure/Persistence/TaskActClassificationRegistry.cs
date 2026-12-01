@@ -221,6 +221,10 @@ public static class TaskActClassificationRegistry
         [typeof(TaskTakeRequested)] = TaskActClassification.Conditional,
         [typeof(TaskTakeRefused)] = TaskActClassification.Conditional,
 
+        // Only the member the review is assigned to may offer it, so a forged offer from anyone
+        // else must not name a teammate the answering node would then grant it to.
+        [typeof(TaskOffered)] = TaskActClassification.Conditional,
+
         // Giving a PR-stage claim back moves the task's state and current run exactly as a release does,
         // so a forged copy from a sender who holds nothing must not apply.
         [typeof(InteractiveClaimReturnedToPullRequest)] = TaskActClassification.Conditional,

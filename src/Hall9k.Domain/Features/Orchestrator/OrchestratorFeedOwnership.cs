@@ -73,6 +73,7 @@ public static class OrchestratorFeedOwnership
         candidate.Data switch
         {
             TaskTakeRequested requested => requested.RequesterOwnerFingerprint == root,
+            TaskOffered offered => offered.OfferedToOwnerFingerprint == root,
             TaskTakeRefused refused =>
                 (viewer.NodeId is { } nodeId && refused.RequesterNodeId == nodeId)
                 || (viewer.OwnerId is { } ownerId && refused.RequesterOwnerId == ownerId),

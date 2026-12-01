@@ -539,6 +539,12 @@ public sealed class TaskDetails
     /// updates nor resets it. Not exposed by <c>h9k task show</c>.
     /// </summary>
     public Guid? LastRealHolderNodeId { get; set; }
+    /// <summary>
+    /// Mirrors <see cref="TaskAggregate.HolderNodeId"/>: the node whose claim holds this task now, null
+    /// when none does. <c>h9k task show</c> names it; <see cref="ClaimedByNodeId"/> is not a holder,
+    /// since only a grant clears it and an interactive claim sets it to the sentinel.
+    /// </summary>
+    public Guid? HolderNodeId { get; set; }
     /// <summary>See <see cref="TaskAggregate.HandoffNote"/>'s own doc — mirrored here for <c>h9k task show</c> and the resuming prompt alike.</summary>
     public string? HandoffNote { get; set; }
     /// <summary>See <see cref="TaskAggregate.HandoffNoteAuthorOwnerRootFingerprint"/>'s own doc.</summary>
@@ -1414,6 +1420,11 @@ public sealed partial class TaskDetailsProjection : SingleStreamProjection<TaskD
         view.LeaseGeneration = @event.Data.LeaseGeneration;
         ClearLaunchNetworkRetry(view);
         view.ClaimedByNodeId = @event.Data.NodeId;
+        if (@event.Data.NodeId != Guid.Empty)
+        {
+            view.HolderNodeId = @event.Data.NodeId;
+        }
+
         view.ClaimedByOwnerRootFingerprint = @event.Data.OwnerRootFingerprint;
         view.ClaimedAt = @event.Data.ClaimedAt;
         view.CurrentRunId = @event.Data.RunId;
@@ -1516,6 +1527,7 @@ public sealed partial class TaskDetailsProjection : SingleStreamProjection<TaskD
         view.TakenOverByOwnerId = @event.Data.TakenByOwnerId;
         view.TakenOverByOwnerRootFingerprint = @event.Data.NewHolderOwnerRootFingerprint;
         view.TakenOverAt = @event.Data.TakenAt;
+        view.HolderNodeId = @event.Data.NewHolderNodeId;
 
         view.ClaimedByNodeId = null;
         view.CurrentRunId = null;
@@ -1561,6 +1573,7 @@ public sealed partial class TaskDetailsProjection : SingleStreamProjection<TaskD
     /// </summary>
     public void Apply(IEvent<TaskHolderReleased> @event, TaskDetails view)
     {
+        view.HolderNodeId = null;
         if (@event.Data.GrantedToNodeId is not null)
         {
             view.LastGrantedToOwnerId = @event.Data.GrantedToOwnerId;

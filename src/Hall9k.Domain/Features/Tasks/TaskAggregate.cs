@@ -435,6 +435,26 @@ public sealed class TaskAggregate
     public DateTimeOffset? PendingTakeRequestedAt { get; private set; }
 
     /// <summary>
+    /// The teammate this review was last offered to (<see cref="Events.TaskOffered"/>), by owner
+    /// root fingerprint, or null when no offer was made or the last one ended. A grant, a forced
+    /// takeover, or the assignee changing clears it; a closed task keeps it recorded but
+    /// <see cref="HasOpenOffer"/> reads false.
+    /// </summary>
+    public string? OfferedToOwnerFingerprint { get; private set; }
+
+    /// <summary>Who made the offer in <see cref="OfferedToOwnerFingerprint"/>, by owner root fingerprint.</summary>
+    public string? OfferedByOwnerFingerprint { get; private set; }
+
+    /// <summary>The offering member's stated reason for the offer in <see cref="OfferedToOwnerFingerprint"/>.</summary>
+    public string? OfferReason { get; private set; }
+
+    /// <summary>When the offer in <see cref="OfferedToOwnerFingerprint"/> was made.</summary>
+    public DateTimeOffset? OfferedAt { get; private set; }
+
+    /// <summary>Whether an offer stands: one was made, nothing has ended it, and the review is not Done or Abandoned.</summary>
+    public bool HasOpenOffer => OfferedToOwnerFingerprint is not null && !State.IsTerminal;
+
+    /// <summary>
     /// Who a cooperative grant most recently released this task's ledger holder for (idea
     /// 202383dc, item 5) — provenance, like <see cref="TakenOverFromNodeId"/>, never cleared
     /// afterward so <c>h9k task show</c> can keep naming it once the requester has claimed.
@@ -1641,6 +1661,7 @@ public sealed class TaskAggregate
         // The go signal also lays hold of the task, so the assignee equals queued-for from here on.
         AssigneeOwnerId = @event.AssignedOwnerId;
         AssigneeOwnerFingerprint = @event.AssignedOwnerRootFingerprint;
+        EndOfferUnlessStillTheOfferers();
         // Absent (Optional.None) leaves whatever placement this task already carried alone — the
         // ordinary case, an owner or a --take reassignment that never mentioned --node; present
         // with null clears it, present with a value pins it (idea 202383dc).
@@ -1701,6 +1722,7 @@ public sealed class TaskAggregate
 
         AssigneeOwnerId = @event.AssigneeOwnerId;
         AssigneeOwnerFingerprint = @event.AssigneeOwnerRootFingerprint;
+        EndOfferUnlessStillTheOfferers();
     }
 
     /// <summary>
@@ -1717,6 +1739,7 @@ public sealed class TaskAggregate
 
         AssigneeOwnerId = null;
         AssigneeOwnerFingerprint = null;
+        EndOffer();
     }
 
     /// <summary>
@@ -1738,6 +1761,7 @@ public sealed class TaskAggregate
 
         AssigneeOwnerId = null;
         AssigneeOwnerFingerprint = null;
+        EndOffer();
     }
 
     // Unassigning returns the task to the state it was assigned from, dependency bookkeeping
@@ -2091,6 +2115,7 @@ public sealed class TaskAggregate
             PendingQuestionId = null;
             EndAnyOpenReviewLap();
             InteractiveModeEnabled = false;
+            EndOffer();
             State = _unmetDependencies.Count == 0 ? TaskState.Queued : TaskState.Blocked;
         }
 
@@ -2133,6 +2158,32 @@ public sealed class TaskAggregate
         PendingTakeReason = null;
         PendingTakeRequestedAt = null;
         PendingTakeRequesterTrackerIdentity = null;
+    }
+
+    /// <summary>A later offer replaces an earlier one outright; see <see cref="OfferedToOwnerFingerprint"/>.</summary>
+    public void Apply(Events.TaskOffered @event)
+    {
+        OfferedToOwnerFingerprint = @event.OfferedToOwnerFingerprint;
+        OfferedByOwnerFingerprint = @event.OfferedByOwnerFingerprint;
+        OfferReason = @event.Reason;
+        OfferedAt = @event.OfferedAt;
+    }
+
+    private void EndOffer()
+    {
+        OfferedToOwnerFingerprint = null;
+        OfferedByOwnerFingerprint = null;
+        OfferReason = null;
+        OfferedAt = null;
+    }
+
+    /// <summary>An offer is the assignee's to make, so it ends once the task is someone else's.</summary>
+    private void EndOfferUnlessStillTheOfferers()
+    {
+        if (OfferedByOwnerFingerprint is not null && OfferedByOwnerFingerprint != AssigneeOwnerFingerprint)
+        {
+            EndOffer();
+        }
     }
 
     /// <summary>Replaces the whole note wholesale (idea 202383dc, item 3) — see <see cref="HandoffNote"/>'s own doc.</summary>
@@ -2224,6 +2275,7 @@ public sealed class TaskAggregate
         PendingTakeReason = null;
         PendingTakeRequestedAt = null;
         PendingTakeRequesterTrackerIdentity = null;
+        EndOffer();
 
         State = _unmetDependencies.Count == 0 ? TaskState.Queued : TaskState.Blocked;
     }
