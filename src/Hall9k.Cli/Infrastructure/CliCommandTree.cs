@@ -2342,7 +2342,9 @@ public static class CliCommandTree
                     + "placed on a sibling node that no node holds (the ledger record, read fresh, decides) is "
                     + "placed on this node at once, and this node's dispatch claims it; if the ledger already "
                     + "names a holder, nothing moves and that node is asked instead. A task with no ledger record "
-                    + "is refused, since no lock would stop both nodes claiming it. A pr-review task a sibling "
+                    + "(an auto-created review has none) is not moved here, since no lock would stop both nodes "
+                    + "claiming it; the node it is placed on is asked, and its daemon hands the placement over "
+                    + "at once under either take-policy unless it has already claimed the task. A pr-review task a sibling "
                     + "claimed at the now speed has no holder, so the node its run is on is asked for it, and "
                     + "only by a node of the same owner. The "
                     + "project's own take-policy decides how the asked node answers: auto (the default) grants "
@@ -2355,7 +2357,9 @@ public static class CliCommandTree
                     + "report stays with that run. A gated project also moves the tracker assignee to the "
                     + "requester's own account on grant, best effort. Check h9k task show or h9k status for the "
                     + "answer; no answer within the project's own take-timeout (30 minutes by default, h9k "
-                    + "project set --take-timeout) means --force is the way on.")
+                    + "project set --take-timeout) means --force is the way on when the task has a ledger holder; "
+                    + "a task with none (a now-speed review, or a queued task asked of the node it is placed on) "
+                    + "has nothing for --force to override, so ask again once that node is reachable.")
                 .WithExample("task", "take", "28b19893", "--force", "--reason", "\"Node has been offline for six hours; a release deadline can't wait on it\"")
                 .WithExample("task", "take", "28b19893", "--reason", "\"Picking this back up after the sprint handoff\"");
             task.AddCommand<TaskGrantCommand>("grant")

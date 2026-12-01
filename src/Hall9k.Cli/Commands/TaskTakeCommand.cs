@@ -763,9 +763,27 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
             ?? throw new DomainNotFoundException($"No project {task.ProjectId}.");
+        TakeAnswer answer = task.HolderNodeId is null ? TakeAnswer.NowSpeedRun : TakeAnswer.LedgerHolder;
         return await AskAsync(
-            store, session, task, project, holderNodeId, context, ownerRootFingerprint, reason, take, timeProvider,
-            cancellationToken);
+            store, session, task, project, holderNodeId, context, ownerRootFingerprint, reason, take, answer,
+            isOwnersOwnTask, timeProvider, cancellationToken);
+    }
+
+    /// <summary>
+    /// Which node answers a take request, which decides what the asker is told to expect and what
+    /// its way on is when no answer comes. Only a ledger holder can be overridden with
+    /// <c>--force</c>; the other two shapes carry no holder for it to override.
+    /// </summary>
+    private enum TakeAnswer
+    {
+        /// <summary>The task's ledger holder answers; <c>--force</c> overrides it once the request times out.</summary>
+        LedgerHolder,
+
+        /// <summary>The node a now-speed review's run is on answers; there is no ledger holder to force.</summary>
+        NowSpeedRun,
+
+        /// <summary>The node a queued, unheld task is placed on hands the placement over; there is no holder to force.</summary>
+        QueuedPlacement,
     }
 
     /// <summary>
@@ -777,7 +795,9 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
     /// already replicated. A ledger holder means the take moves nothing and asks that node instead.
     /// A sibling claim landing after this re-placement but before it replicates there is settled by
     /// the ledger's conditional write: this node's dispatch stands down on that holder. A task with
-    /// no ledger record has no such write to settle it, so the take refuses to move one.
+    /// no ledger record has no such write to settle it, so the take asks the placed node to hand the
+    /// placement over in its own store instead, where the stream fence settles the same race
+    /// (<c>ClaimRequestEngine.ReceiveRequestAsync</c>).
     /// </summary>
     private static async Task<int> TakeQueuedFromSiblingAsync(
         IDocumentStore store, IDocumentSession session, TaskAggregate task, StreamState fence, Guid placedOnNodeId,
@@ -804,13 +824,17 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         {
             // Without a record there is no conditional write for either node's claim to lose:
             // DispatchEngine.TryClaimLedgerHolderAsync lets a claim through on a confirmed absence, so
-            // a sibling that claims before this re-placement replicates to it would run alongside this
-            // node. Auto-created reviews are never published and carry no record, so this is the
-            // ordinary shape for them, not an edge.
-            throw new DomainConflictException(
-                $"Task {task.Id} is placed on {placedLabel}, but it has no ledger record, so nothing would stop "
-                + "that node's dispatch and this one's from both claiming it while the move replicates. Nothing "
-                + "moved. Once that node claims it, h9k task take asks it for the task instead.");
+            // a sibling that claims before a re-placement made here replicates to it would run
+            // alongside this node. Auto-created reviews are never published and carry no record, so
+            // this is the ordinary shape for them. The placed node moves it instead: its own append
+            // is fenced against its own dispatch claim on the same stream version.
+            AnsiConsole.MarkupLine(
+                $"[yellow]Task {task.Id} is placed on {placedLabel}[/] and has no ledger record, so this node "
+                + "cannot move it without racing that node's dispatch. Nothing moved here; asking that node to "
+                + "hand it over instead.");
+            return await AskAsync(
+                store, session, task, project, placedOnNodeId, context, ownerRootFingerprint, reason, take,
+                TakeAnswer.QueuedPlacement, isOwnersOwnTask: true, timeProvider, cancellationToken);
         }
 
         TaskRecord parsed = TaskRecord.TryParse(record.Content)
@@ -833,7 +857,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
                 + $"names it as the holder since {holder.Since:u}, so nothing moved. Asking that node for it instead.");
             return await AskAsync(
                 store, session, task, project, holder.NodeId, context, ownerRootFingerprint, reason, take,
-                timeProvider, cancellationToken);
+                TakeAnswer.LedgerHolder, isOwnersOwnTask: true, timeProvider, cancellationToken);
         }
 
         TaskPlacementChanged placed = TaskDecider.SetPlacement(task, context.NodeId, timeProvider.GetUtcNow(), context.OwnerId);
@@ -862,12 +886,13 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
     /// <summary>
     /// Queues a claim request to <paramref name="holderNodeId"/>, the node that answers for this
-    /// task: its ledger holder, or the node a now-speed review's run is on.
+    /// task: its ledger holder, the node a now-speed review's run is on, or the node a queued,
+    /// unheld task is placed on, as <paramref name="answer"/> says.
     /// </summary>
     private static async Task<int> AskAsync(
         IDocumentStore store, IDocumentSession session, TaskAggregate task, ProjectDetails project, Guid holderNodeId,
         BootstrapContext context, string? ownerRootFingerprint, string reason, TrackerAssignmentTake? take,
-        TimeProvider timeProvider, CancellationToken cancellationToken)
+        TakeAnswer answer, bool isOwnersOwnTask, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         Guid taskId = task.Id;
         if (ownerRootFingerprint is null)
@@ -915,15 +940,32 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         AnsiConsole.MarkupLine(
             $"[blue]Asked[/] {holderLabel} for task {taskId} — reason: "
             + $"{reason.Trim().EscapeMarkup()}");
+        string noAnswer = answer == TakeAnswer.LedgerHolder
+            ? $"no answer within {timeoutMinutes} minute(s) means --force is the way on."
+            : $"if there is no answer within {timeoutMinutes} minute(s), --force is no way on, since it has no ledger "
+                + $"holder to override: ask again once {holderLabel} is reachable.";
         AnsiConsole.MarkupLine(
             "[dim]Waiting — the daemon's next message sweep sends it, and its own reaction on "
             + $"{holderLabel} answers it. Check h9k task show {taskId} or h9k status for the "
-            + $"answer; no answer within {timeoutMinutes} minute(s) means --force is the way on.[/]");
-        if (task.Type == TaskType.PrReview)
+            + $"answer; {noAnswer}[/]");
+        if (answer == TakeAnswer.QueuedPlacement)
         {
             AnsiConsole.MarkupLine(
-                "[dim]Once granted, the review is placed on the asking node and runs again from the start there; "
-                + "the earlier run's findings report stays with that run.[/]");
+                "[dim]That node hands the placement over without asking anyone, and this node's next dispatch "
+                + "sweep claims it once the move reaches here. If that node claimed it first, nothing is handed "
+                + $"over; run h9k task take {taskId} again to ask it for the task as its holder.[/]");
+        }
+        else if (task.Type == TaskType.PrReview)
+        {
+            // A grant places the task on the grantee within one owner (TaskDecider.PlaceGrantWithinOwner)
+            // or when it was already placed somewhere; a grant to another owner of a review nobody
+            // placed leaves it unplaced, so any node of that owner may claim it.
+            string where = isOwnersOwnTask || task.PlacedOnNodeId is not null
+                ? "is placed on the asking node and runs again from the start there"
+                : "is assigned to this node's owner and runs again from the start on whichever of its nodes "
+                    + "claims it first";
+            AnsiConsole.MarkupLine(
+                $"[dim]Once granted, the review {where}; the earlier run's findings report stays with that run.[/]");
         }
 
         return ExitCodes.Ok;

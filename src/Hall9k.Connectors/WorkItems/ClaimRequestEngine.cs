@@ -88,6 +88,12 @@ public static class ClaimRequestEngine
         TaskAggregate task = await FetchAggregateAsync(session, taskId, fence, cancellationToken);
         RequireTasksOwnProject(task, project, taskId);
 
+        if (TaskDecider.IsUnheldQueuedPlacement(task, myNodeId))
+        {
+            return await HandOverQueuedPlacementAsync(
+                session, project, task, fence, request, myNodeId, myOwnerFingerprint, now, cancellationToken);
+        }
+
         // Checked before anything is appended (self-review, this branch): a claim-request envelope
         // is addressed to whichever node the requester believed held the task at send time, and the
         // holder can have moved on by the time this node's own sweep gets to it (this node released
@@ -138,6 +144,47 @@ public static class ClaimRequestEngine
             store, session, project, taskId, request.RequesterNodeId, request.RequesterOwnerId,
             request.RequesterTrackerIdentity, ledger, committer, signingKey, take, myNodeId, myOwnerFingerprint,
             now, cancellationToken);
+    }
+
+    /// <summary>
+    /// A sibling of this node's own owner asked for a Queued task placed on this node that no node
+    /// holds: hands the placement over (<see cref="TaskDecider.HandOverQueuedPlacement"/>) in this
+    /// node's own store, fenced on the stream version this node's own dispatch claim appends against,
+    /// so the asker runs it only if this node had not claimed it, and this node never claims it after.
+    /// Answered at once under either take policy: the owner may already move the placement of its own
+    /// queued task (<c>h9k task assign --node</c>), and nothing is running here to protect. No
+    /// <see cref="TaskTakeRequested"/> is recorded, since nothing is left pending; the
+    /// <see cref="MessageKind.ClaimGranted"/> reply tells the asker its ask was answered. A claim that
+    /// won the fence leaves the request unanswered on the asker's side, where the timeout wording
+    /// tells it to ask again, which then reaches this node as the task's holder.
+    /// </summary>
+    private static async Task<ClaimRequestOutcome> HandOverQueuedPlacementAsync(
+        IDocumentSession session, ProjectDetails project, TaskAggregate task, StreamState fence,
+        ClaimEnvelopeCodec.ClaimRequestRecord request, Guid myNodeId, string myOwnerFingerprint, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        TaskPlacementChanged handedOver = TaskDecider.HandOverQueuedPlacement(
+            task, myNodeId, myOwnerFingerprint, request.RequesterNodeId, request.RequesterOwnerId,
+            request.RequesterOwnerFingerprint, now);
+        session.Events.Append(task.Id, expectedVersion: fence.Version + 1, handedOver);
+        try
+        {
+            await session.SaveChangesAsync(cancellationToken);
+        }
+        catch (EventStreamUnexpectedMaxEventIdException)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} changed on this node while its placement was being handed over (most likely this "
+                + "node's dispatch claimed it), so nothing was handed over. A take asked again reaches this node as "
+                + "its holder.");
+        }
+
+        await MessageOutbox.QueueAsync(
+            session, myNodeId, project.Id, myOwnerFingerprint, MessageAudience.Node(request.RequesterNodeId),
+            task.Id.ToString(), MessageKind.ClaimGranted,
+            ClaimEnvelopeCodec.Encode(new ClaimEnvelopeCodec.ClaimGrantedRecord(task.Id)), now, cancellationToken);
+
+        return ClaimRequestOutcome.Granted(null);
     }
 
     /// <summary>

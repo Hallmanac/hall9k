@@ -83,17 +83,47 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     [Fact]
-    public async Task A_queued_task_with_no_ledger_record_is_not_moved_since_nothing_would_stop_the_sibling_claiming_it()
+    public async Task A_queued_task_with_no_ledger_record_is_not_moved_here_but_asked_of_the_node_it_is_placed_on()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Auto);
         Guid sibling = DomainId.New();
         Guid taskId = await SeedQueuedAsync(fleet, TaskType.PrReview, placedOn: sibling);
 
-        Func<Task> take = () => TakeAsync(taskId, new FakeLedger());
+        (int result, string output) = await TakeAsync(taskId, new FakeLedger());
 
-        await take.Should().ThrowAsync<DomainConflictException>().WithMessage("*no ledger record*Nothing moved*");
-        (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(sibling);
-        await NoClaimRequestQueuedAsync();
+        result.Should().Be(ExitCodes.Ok);
+        output.Should().Contain("no ledger record").And.Contain("hand it over");
+        output.Should().NotContain("--force is the way on", "a task no node holds has no holder for --force to override");
+        (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(
+            sibling, "nothing here would stop that node's dispatch claiming it while a move made here replicated");
+        await ClaimRequestQueuedToAsync(sibling);
+    }
+
+    [Fact]
+    public async Task The_placed_node_hands_a_queued_task_with_no_record_to_a_sibling_under_either_policy_and_never_to_another_owner()
+    {
+        Fleet fleet = await SetUpAsync(TakePolicy.Ask);
+        Guid taskId = await SeedQueuedAsync(fleet, TaskType.PrReview, placedOn: fleet.Context.NodeId);
+        Guid asker = DomainId.New();
+
+        Func<Task> fromAnotherOwner = () => ReceiveAsync(fleet, taskId, asker, "another-owners-root", new FakeLedger());
+        await fromAnotherOwner.Should().ThrowAsync<DomainConflictException>().WithMessage("*another owner*");
+        (await LoadAsync(taskId)).PlacedOnNodeId.Should().Be(fleet.Context.NodeId);
+
+        ClaimRequestOutcome outcome = await ReceiveAsync(fleet, taskId, asker, fleet.Root, new FakeLedger());
+
+        outcome.Verdict.Should().Be(ClaimRequestVerdict.Granted, "nothing runs here to protect, so even take-policy ask hands it over");
+        TaskAggregate task = await LoadAsync(taskId);
+        task.State.Should().Be(TaskState.Queued);
+        task.PlacedOnNodeId.Should().Be(asker);
+        task.PendingTakeRequestedByNodeId.Should().BeNull("nothing is left pending for anyone to answer");
+        Action askers = () => TaskDecider.Claim(task, asker, fleet.Context.OwnerId, DomainId.New(), Now, fleet.Root);
+        askers.Should().NotThrow("the asking node's dispatch claims it next");
+        Action mine = () => TaskDecider.Claim(task, fleet.Context.NodeId, fleet.Context.OwnerId, DomainId.New(), Now, fleet.Root);
+        mine.Should().Throw<DomainConflictException>().WithMessage("*placed on node*", "the node that handed it over never claims it after");
+        await using IQuerySession session = _postgres.Store.QuerySession();
+        (await session.Query<MessageDetails>().ToListAsync(CancellationToken.None)).Should().ContainSingle(message =>
+            message.Kind == MessageKind.ClaimGranted.Value && message.To == MessageAudience.Node(asker).Value);
     }
 
     [Fact]
