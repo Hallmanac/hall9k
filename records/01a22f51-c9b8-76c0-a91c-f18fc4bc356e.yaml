@@ -1,0 +1,38 @@
+hall9k-task-record: 1
+task-id: 01a22f51-c9b8-76c0-a91c-f18fc4bc356e
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#914
+objective: On a node a now-speed pr-review is placed on, `h9k status` shows a take request parked for it with the grant and refuse commands, and the requesting node's status names that placed node as the one it is waiting on.
+criteria:
+  - Under take-policy ask, when a sibling node asks for a pr-review whose run was started at the now speed and has parked (so the task carries no ledger holder and is placed on the answering node), `h9k status` on the placed node lists the request as one this node must answer, naming the requesting node and offering `h9k task grant` and `h9k task refuse`.
+  - In the same situation, `h9k status` on the requesting node lists the request as waiting on the placed node, labelled with that node's id (and member label when one is known), and never with the all-zero node id. This holds both before the request's record has replicated back to the requesting node (when status reads the ask from the node's own outbox) and after it has.
+  - A third node that is neither the placed node nor the requester still shows nothing for that request in `h9k status`.
+  - For a task in the Claimed state under an ordinary dispatch claim, where the claiming node is also the task's ledger holder, `h9k status` on the holder and on the requester reads exactly as it did before this change.
+  - An automated test covers the placed-node view, and the requester's label on both the replicated path and the own-outbox path, for a now-speed review with a parked take request, and fails against the code before this change.
+dependencies: [01a22e01-d966-73ca-b234-9630a6c17792]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/c4bc356e-on-a-node-a-now-speed-pr-revie
+published: 2026-12-01 02:03:53Z
+context: |-
+  ## What is wrong
+
+  `h9k status` prints outstanding cooperative take requests in `StatusCommand.WriteCooperativeTakeUnguardedAsync` (src/Hall9k.Cli/Commands/StatusCommand.cs, at commit 6780a5fd6). It decides which node answers a request with `task.ClaimedByNodeId == myNode.Id` (line 1337), and it labels the node the requester is waiting on from `ClaimedByNodeId` in two places: the replicated-request loop (line 1353) and the own-ask loop that reads this node's outbox (line 1395).
+
+  A pr-review run started at the now speed (and a mention follow-up lap or an `h9k pr review` lap) claims under the `Guid.Empty` sentinel, so `ClaimedByNodeId` is `Guid.Empty` and the task has no ledger holder (`TaskAggregate.IsInteractiveClaim`, `TaskAggregate.HolderNodeId`).
+
+  On main this never matters, because `TaskDecider.RequestTake` refuses a task with no holder. The task this one is stacked on (branch `task/a6c17792-within-one-owner-s-fleet-a-nod`) adds `TaskDecider.TakeRequestAddressee`: the ledger holder when there is one, otherwise, for a sentinel-claimed pr-review in Claimed or NeedsHuman, the node it is placed on (`PlacedOnNodeId`). `ClaimRequestEngine` and `h9k task grant`/`refuse` use that rule, but `StatusCommand` was not updated. So on the placed node the request is neither "held by me" nor "requested by me" and is skipped, and on the requester the counterpart prints as `node 00000000`. `h9k task show` still surfaces the request, which is the only way it is visible today.
+
+  ## Pointers
+
+  - The rule to agree with: `TaskDecider.TakeRequestAddressee` on the parent branch. It takes a `TaskAggregate`, while `StatusCommand` reads the `TaskListItem` and `TaskDetails` projections, which carry `ClaimedByNodeId`, `PlacedOnNodeId`, `Type`, and `State` but no `HolderNodeId`. How to share or mirror the rule is the implementer's call; keeping status and the grant/refuse commands from drifting apart again is the point.
+  - The projections status reads cannot express that rule, because they carry no ledger holder (`TaskDetails.LastRealHolderNodeId` is never cleared and is not one). Restating the rule over projection fields therefore leaves status disagreeing with grant and refuse for a task whose holder is retained while it is not claimed (for example, requeued for another lap). Loading the task's aggregate for each pending request and calling `TaskDecider.TakeRequestAddressee`, as `TaskGrantCommand` already loads it, keeps them in agreement, including the rule's state gate. That gate matters because a request on a now-speed review is not cleared when the review moves on (only `TaskHolderTakenOver`, `TaskHolderReleased`, and `TaskTakeRefused` clear it), so status must not offer grant and refuse once the commands would refuse them. If that route is taken, the requeued-holder case will start showing on its holder, which criterion 4 permits.
+  - The third-node scoping in the method's own doc comment (an uninvolved node must see neither the grant/refuse nor the `--force` lever) must survive the change.
+  - Existing coverage to extend: tests/Hall9k.Tests/Integration/StatusCommandCooperativeTakeOwnAskTests.cs, and the parent branch's tests/Hall9k.Tests/Integration/FleetTakeTests.cs for how a now-speed review with a parked take request is set up.
+
+  ## Provenance
+
+  Routed from the pre-PR review (Conformance lens, cycle 1, graded Medium) of task 01a22e01-d966-73ca-b234-9630a6c17792, run 01a22f34-d8ef-73a2-b279-1d5ab33356bc. The reviewer tagged it out of scope because the line is unchanged on main; the defect only reproduces once that task's change lands, which is why this task is stacked on its branch.
