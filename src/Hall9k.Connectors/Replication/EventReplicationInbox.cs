@@ -12,6 +12,7 @@ using Hall9k.Domain.Features.Replication;
 using Hall9k.Domain.Features.Run;
 using Hall9k.Domain.Features.Tasks;
 using Hall9k.Domain.Features.Tasks.Events;
+using Hall9k.Domain.Features.Tasks.Handlers;
 using Hall9k.Domain.Infrastructure.Persistence;
 using Hall9k.Domain.Shared.ValueObjects;
 using JasperFx.Events;
@@ -2036,6 +2037,25 @@ public sealed class EventReplicationInbox(
         && (started.QueuedForOwnerFingerprint is null || started.QueuedForOwnerFingerprint == sender.RootFingerprint);
 
     /// <summary>
+    /// Whether <paramref name="released"/> is a grant of a review claimed at the now speed, made by a
+    /// node of the review's own assignee to another node of that same owner. Such a review carries the
+    /// <see cref="Guid.Empty"/> sentinel claim and never a ledger holder, so the "only from the current
+    /// holder" rule would hold its grant on every peer for a Member-role owner and leave the asking node
+    /// reading it as still claimed. The sender's root must be the assignee and the grantee's owner, and
+    /// both the origin and the grantee must be nodes that root vouches for; anything else is judged by
+    /// the holder rule as before.
+    /// </summary>
+    internal static bool IsSameOwnerSentinelReviewGrant(
+        TaskAggregate task, TaskHolderReleased released, SenderResolution sender, Guid originNodeId) =>
+        TaskDecider.IsUnheldSentinelReviewClaim(task)
+        && task.HolderOwnerRootFingerprint is null
+        && task.AssigneeOwnerFingerprint == sender.RootFingerprint
+        && released.GrantedToOwnerFingerprint == sender.RootFingerprint
+        && released.GrantedToNodeId is { } granteeNodeId
+        && sender.FleetNodeIds.Contains(granteeNodeId)
+        && sender.FleetNodeIds.Contains(originNodeId);
+
+    /// <summary>
     /// Whether a <see cref="TaskHolderReleased"/> from <paramref name="originNodeId"/> reached a task
     /// that another node now holds. A task with no holder has nothing for the release to wipe, so it
     /// applies as ever; so does one from the node the holder names.
@@ -2075,7 +2095,8 @@ public sealed class EventReplicationInbox(
     /// that can also drop, and it never holds. <see cref="TaskClaimed"/> checks assignment alone
     /// (the fact it is itself about to set is the holder, which does not exist yet);
     /// <see cref="TaskHolderReleased"/> checks the current holder alone, per its own doc ("only
-    /// from the current holder").
+    /// from the current holder"), except for a same-owner grant of a review claimed at the now speed,
+    /// which has no holder to check (<see cref="IsSameOwnerSentinelReviewGrant"/>).
     /// </para>
     /// <para>
     /// <paramref name="creatorRootFingerprint"/> is <see cref="TaskCreatorRootRecord.CreatorRootFingerprint"/>
@@ -2187,7 +2208,8 @@ public sealed class EventReplicationInbox(
                     return TaskActVerdict.Held;
                 }
 
-                if (task.HolderOwnerRootFingerprint == sender.RootFingerprint)
+                if (task.HolderOwnerRootFingerprint == sender.RootFingerprint
+                    || IsSameOwnerSentinelReviewGrant(task, (TaskHolderReleased)eventData, sender, originNodeId))
                 {
                     return TaskActVerdict.Allowed;
                 }

@@ -1,8 +1,10 @@
 using FluentAssertions;
+using Hall9k.Connectors.Trust;
 using Hall9k.Domain.Features.Tasks;
 using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Features.Tasks.Handlers;
 using Hall9k.Domain.Infrastructure.Ids;
+using Hall9k.Domain.Shared.ValueObjects;
 using Hall9k.Tests.Fakes;
 using Marten;
 using Xunit;
@@ -64,6 +66,61 @@ public sealed class LateHolderReleaseReplicationTests(PostgresFixture postgres) 
 
         (await TaskOnAsync(fleet.B, taskId, cts.Token)).HolderNodeId.Should().BeNull(
             "the node that held the task gave it back, which is the ordinary release");
+    }
+
+    [Fact]
+    public async Task A_member_owners_grant_of_a_now_speed_review_to_its_own_other_node_lands_on_that_node()
+    {
+        // A now-speed review carries the sentinel claim and no ledger holder, so the release a grant
+        // writes has no holder root to match. Judged by the holder rule alone, a Member-role owner's
+        // grant was held on the asking node, which went on reading the review as claimed elsewhere.
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        await using ReplicatedFleet fleet = await ReplicatedFleet.StartAsync(
+            postgres, "late_holder_release_node_b", cleanPrimary: true, cts.Token, MembershipRole.Member);
+        Guid taskId = DomainId.New();
+        await SeedNowSpeedReviewAsync(fleet.A, fleet.ProjectId, taskId, cts.Token);
+        await fleet.ExchangeAsync(fleet.A, fleet.B, cts.Token);
+        (await TaskOnAsync(fleet.B, taskId, cts.Token)).State.Should().Be(TaskState.Claimed);
+
+        Guid askerOwnerId = fleet.B.Node.OwnerId;
+        Guid askerNodeId = fleet.B.Node.NodeId;
+        await AppendAsync(
+            fleet.A, taskId,
+            task => TaskDecider.RequestTake(
+                task, askerNodeId, askerOwnerId, ReplicatedFleet.OwnerRoot, "Room on this node.", Now,
+                currentRunNodeId: fleet.A.Node.NodeId),
+            cts.Token);
+        await AppendAsync(fleet.A, taskId, task => TaskDecider.GrantTake(task, askerNodeId, askerOwnerId, Now), cts.Token);
+        await fleet.ExchangeAsync(fleet.A, fleet.B, cts.Token);
+
+        TaskAggregate onB = await TaskOnAsync(fleet.B, taskId, cts.Token);
+        onB.State.Should().Be(TaskState.Queued, "the grant released the review for this node");
+        onB.PlacedOnNodeId.Should().Be(askerNodeId);
+    }
+
+    /// <summary>A review the minting node launched at the now speed: assigned to the owner's root, placed there, sentinel-claimed.</summary>
+    private static async Task SeedNowSpeedReviewAsync(
+        ReplicatedPeer peer, Guid projectId, Guid taskId, CancellationToken cancellationToken)
+    {
+        Guid ownerId = peer.Node.OwnerId;
+        TaskAggregate task = new();
+        TaskAdded added = TaskDecider.Add(
+            taskId, projectId, "Review pull request acme/widgets#42", ["every finding is directed"],
+            TaskType.PrReview, null, null, new ExternalReference(WorkItemProvider.GitHubPullRequest, "acme/widgets#42"),
+            Now, ownerId);
+        task.Apply(added);
+        TaskPublished published = TaskDecider.Publish(task, TaskDependencyGraph.Empty, Now, ownerId);
+        task.Apply(published);
+        TaskAssigned assigned = TaskDecider.Assign(
+            task, ownerId, dependencies: [], Now, ownerId, ReplicatedFleet.OwnerRoot,
+            placedOnNodeId: Optional<Guid?>.Of(peer.Node.NodeId));
+        task.Apply(assigned);
+        TaskClaimed claimed = TaskDecider.ClaimInteractively(
+            task, ownerId, DomainId.New(), Now, ownerRootFingerprint: ReplicatedFleet.OwnerRoot);
+
+        await using IDocumentSession session = peer.Store.LightweightSession();
+        session.Events.StartStream<TaskAggregate>(taskId, added, published, assigned, claimed);
+        await session.SaveChangesAsync(cancellationToken);
     }
 
     private static async Task AppendAsync(
