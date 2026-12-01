@@ -1907,6 +1907,49 @@ public static class TaskDecider
         && (task.State == TaskState.Claimed || task.State == TaskState.NeedsHuman);
 
     /// <summary>
+    /// A Queued task placed on <paramref name="nodeId"/> that no node holds: only that node's
+    /// dispatch can claim it, so a take request for it is answered there by handing the placement
+    /// over (<see cref="HandOverQueuedPlacement"/>) rather than by a grant.
+    /// </summary>
+    public static bool IsUnheldQueuedPlacement(TaskAggregate task, Guid nodeId) =>
+        task.State == TaskState.Queued && task.HolderNodeId is null && task.PlacedOnNodeId == nodeId;
+
+    /// <summary>
+    /// The node a Queued task is placed on hands that placement to a sibling node of its own owner
+    /// that asked for it with <c>h9k task take</c>. Appended on the placed node, in its own store,
+    /// fenced on the same stream version its own dispatch claim appends against, so either the
+    /// hand-over or that node's claim lands and never both: this is what keeps a task with no ledger
+    /// record (an auto-created review has none) running on one node only, where the asking node
+    /// could not re-place it itself without racing that claim. A request from another owner is
+    /// refused, since a placement is moved only within one owner's fleet.
+    /// </summary>
+    public static TaskPlacementChanged HandOverQueuedPlacement(
+        TaskAggregate task, Guid placedNodeId, string? placedOwnerFingerprint, Guid requesterNodeId,
+        Guid requesterOwnerId, string requesterOwnerFingerprint, DateTimeOffset handedOverAt)
+    {
+        if (!IsUnheldQueuedPlacement(task, placedNodeId))
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is not a queued task placed on this node that no node holds, so this node has no "
+                + "placement to hand over.");
+        }
+
+        if (requesterNodeId == placedNodeId)
+        {
+            throw new DomainConflictException($"Task {task.Id} is already placed on the node asking for it.");
+        }
+
+        if (placedOwnerFingerprint is null || requesterOwnerFingerprint != placedOwnerFingerprint)
+        {
+            throw new DomainConflictException(
+                $"Task {task.Id} is queued on this node, and only a node of this node's own owner can take a "
+                + "queued task from it; the request came from another owner, nothing recorded.");
+        }
+
+        return SetPlacement(task, requesterNodeId, handedOverAt, requesterOwnerId);
+    }
+
+    /// <summary>
     /// A member asks the current holder for this task (idea 202383dc, item 5, "a member can ask a
     /// holder for a task"): appended on the answering node the moment its own claim-request
     /// envelope is received, ahead of whatever answer follows. The answering node is

@@ -12,7 +12,8 @@ namespace Hall9k.Tests.Domain;
 
 /// <summary>
 /// The decider half of a take between two nodes of one owner: which node a take request is
-/// addressed to, and the placement a grant within one owner records beside its release.
+/// addressed to, the placement a grant within one owner records beside its release, and the
+/// placement a node hands over for a queued task it is placed on that no node holds.
 /// </summary>
 public sealed class FleetTakeDeciderTests
 {
@@ -62,9 +63,39 @@ public sealed class FleetTakeDeciderTests
         TaskAggregate task = Queued(TaskType.Chore);
         task.Apply(TaskDecider.SetPlacement(task, DomainId.New(), Now, task.AssignedOwnerId!.Value));
 
-        TaskDecider.TakeRequestAddressee(task, null).Should().BeNull("nothing holds it, so the take moves it instead of asking");
+        TaskDecider.TakeRequestAddressee(task, null).Should().BeNull(
+            "nothing holds it, so no take request is recorded: the take moves it, or the placed node hands it over");
         Action request = () => TaskDecider.RequestTake(task, DomainId.New(), DomainId.New(), OwnerRoot, "why", Now);
         request.Should().Throw<DomainConflictException>();
+    }
+
+    [Fact]
+    public void The_placed_node_hands_a_queued_unheld_task_to_a_sibling_of_its_own_owner_and_to_no_one_else()
+    {
+        Guid placed = DomainId.New();
+        Guid sibling = DomainId.New();
+        Guid siblingOwner = DomainId.New();
+        TaskAggregate task = Queued(TaskType.PrReview);
+        task.Apply(TaskDecider.SetPlacement(task, placed, Now, task.AssignedOwnerId!.Value));
+
+        TaskDecider.IsUnheldQueuedPlacement(task, placed).Should().BeTrue();
+        TaskDecider.IsUnheldQueuedPlacement(task, sibling).Should().BeFalse("only the placed node can hand it over");
+        Action fromOtherOwner = () => TaskDecider.HandOverQueuedPlacement(
+            task, placed, OwnerRoot, sibling, siblingOwner, OtherRoot, Now);
+        fromOtherOwner.Should().Throw<DomainConflictException>().WithMessage("*another owner*");
+        Action fromItself = () => TaskDecider.HandOverQueuedPlacement(
+            task, placed, OwnerRoot, placed, siblingOwner, OwnerRoot, Now);
+        fromItself.Should().Throw<DomainConflictException>();
+
+        TaskPlacementChanged handedOver = TaskDecider.HandOverQueuedPlacement(
+            task, placed, OwnerRoot, sibling, siblingOwner, OwnerRoot, Now);
+        task.Apply(handedOver);
+
+        task.PlacedOnNodeId.Should().Be(sibling);
+        task.State.Should().Be(TaskState.Queued);
+        Action again = () => TaskDecider.HandOverQueuedPlacement(
+            task, placed, OwnerRoot, sibling, siblingOwner, OwnerRoot, Now);
+        again.Should().Throw<DomainConflictException>("the placement is no longer this node's to hand over");
     }
 
     [Fact]

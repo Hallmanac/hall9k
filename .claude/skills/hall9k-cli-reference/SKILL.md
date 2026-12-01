@@ -43,7 +43,7 @@ h9k project set <name> --max-parallel-tasks <N|default>   # this project's own c
 h9k project set <name> --priority high|normal|low|default   # which tier this project's ready work competes in for a FREE dispatch slot. Default normal, and free slots rotate: the eligible project longest unserved wins the next one; which of its own tasks takes it is decided by rank then oldest assignment, a follow-up lap past its first pull request outranking a retry or hand-back outranking a plain first claim (nothing to set — Decisions Log #188). 'high' is focus — wins every free slot over lower tiers while it has ready work and RELEASES ITSELF when its queue drains, which is the opposite of the sticky --max-parallel-tasks 0 pause. 'default' is the clearing word, restoring normal. Nothing preempts; every claim logs why that project won (Decisions Log #141)
 h9k project set <name> --claim-gate off|tracker-assignee   # a task linked to a Jira card, GitHub issue, or Linear issue is claimed on this install only while the tracker shows that item assigned to this install's own identity; default off (Decisions Log #142)
 h9k project set <name> --merge-method rebase|semi-linear   # how the daemon's pre-approved merge lands a pull request, a team setting; rebase is the default, semi-linear merges with a merge commit only once the head contains the base tip and parks a behind branch naming h9k pr resolve <task> --rebase
-h9k project set <name> --take-policy auto|ask   # who answers a member's cooperative claim request (h9k task take with no --force): auto (default) has the asked node grant on receipt when no run of the task is live there (queued runs, now-speed launches, mention follow-up laps and h9k pr review laps all count), or refuse naming the run's start time, or refuse while an h9k pr review lap is open on the task; ask parks it for that node's own human, answered with h9k task grant/refuse (idea 202383dc, item 5). The asked node is the ledger holder, or, for a pr-review a sibling claimed at the now speed, the node its current run is on (same owner only); a Queued task placed on a sibling of your own fleet that no node holds moves without asking, provided it has a ledger record. A granted review runs again from the start on the asking node
+h9k project set <name> --take-policy auto|ask   # who answers a member's cooperative claim request (h9k task take with no --force): auto (default) has the asked node grant on receipt when no run of the task is live there (queued runs, now-speed launches, mention follow-up laps and h9k pr review laps all count), or refuse naming the run's start time, or refuse while an h9k pr review lap is open on the task; ask parks it for that node's own human, answered with h9k task grant/refuse (idea 202383dc, item 5). The asked node is the ledger holder, or, for a pr-review a sibling claimed at the now speed, the node its current run is on (same owner only); a Queued task placed on a sibling of your own fleet that no node holds moves without asking when it has a ledger record, and otherwise the placed node hands it over on receipt under either policy unless it already claimed it. A granted review runs again from the start on the asking node
 h9k project set <name> --take-timeout <minutes|default>   # how long a cooperative take request waits for an answer before h9k task take names --force as the way on; default 30 minutes, 'default' clears an override back to it (idea 202383dc, item 5)
 h9k project set <name> --close-linked-issue on-closeout|never|when-all-tasks-close|default   # whether true closeout closes a task's linked GitHub issue, and when; default when-all-tasks-close waits for every task linked to the same issue to close out or be abandoned, decided fresh at the last one — a task overrides it at publish/revise, --never-close-labels forces never for a labeled issue, Jira untouched (Decisions Log #154)
 h9k project set <name> --require-challenge on|off   # whether h9k task publish refuses a draft with no usable challenge verdict (h9k task challenge); reads ON for a project that recorded no value, and h9k project show prints the value and whether it was chosen or is the default
@@ -445,7 +445,9 @@ including a race against a sibling node under the same owner, whichever's own `T
 first. No answer within the project's own `take-timeout` (`h9k project set --take-timeout
 <minutes>`, default 30) is a read-time computation, not a background loop: `h9k task show` and `h9k
 status` (`CooperativeTakeAttention.IsOverdue`) name `--force` as the way on once
-`TaskAggregate.PendingTakeRequestedAt` is older than the timeout.
+`TaskAggregate.PendingTakeRequestedAt` is older than the timeout, but only when the task names a real
+holder: a now-speed review or a queued task asked of the node it is placed on has no ledger holder,
+`--force` refuses it, and the overdue line says to ask again once that node is reachable.
 
 Within one owner's fleet two more shapes reach the cooperative take. **A Queued task placed on a
 sibling node** (`TaskAggregate.PlacedOnNodeId` naming another node, the task assigned to this
@@ -455,7 +457,13 @@ this node only by replication. No ledger holder appends `TaskDecider.SetPlacemen
 fenced on the stream version, and this node's dispatch claims it; a ledger holder moves nothing,
 names that node, and sends it a claim request instead. If the sibling claims after the re-placement
 but before it replicates there, the ledger's conditional write in `DispatchEngine.TryClaimAsync`
-makes this node's dispatch stand down, so the task runs on one node only. Any task type qualifies.
+makes this node's dispatch stand down, so the task runs on one node only. A task with **no ledger
+record** (every auto-created review) has no such write, so the take moves nothing here and sends the
+placed node a claim request instead: `ClaimRequestEngine.ReceiveRequestAsync` sees
+`TaskDecider.IsUnheldQueuedPlacement` and appends `TaskDecider.HandOverQueuedPlacement` in that
+node's own store, fenced on the stream version its own dispatch claim appends against, so either the
+hand-over or that node's claim lands. It answers under either take policy, records no
+`TaskTakeRequested`, refuses another owner, and replies `ClaimGranted`. Any task type qualifies.
 **A pr-review task a sibling claimed at the now speed** (`TaskDecider.ClaimDeliberately`, the
 `Guid.Empty` sentinel, so no `HolderNodeId`) whose findings report is parked can be asked for too:
 `TaskDecider.TakeRequestAddressee` names the node its current run is on (`RunDetails.NodeId`, or
