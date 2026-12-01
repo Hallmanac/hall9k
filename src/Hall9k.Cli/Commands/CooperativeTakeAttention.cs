@@ -1,3 +1,5 @@
+using Hall9k.Domain.Features.Tasks;
+
 namespace Hall9k.Cli.Commands;
 
 /// <summary>
@@ -27,6 +29,17 @@ internal static class CooperativeTakeAttention
         DateTimeOffset? lastGrantedAt, DateTimeOffset? lastTakeRefusedAt, DateTimeOffset requestedAt) =>
         (lastGrantedAt is { } grantedAt && grantedAt >= requestedAt)
         || (lastTakeRefusedAt is { } refusedAt && refusedAt >= requestedAt);
+
+    /// <summary>
+    /// Whether <c>h9k task take --force</c> would get past its own guards on this task: it names a
+    /// ledger holder (<see cref="TaskAggregate.HolderNodeId"/>, the field the forced take reads) and
+    /// is in a state the takeover accepts. Read from the aggregate rather than the claim, because a
+    /// queue-dispatched review that a now-speed follow-up reclaimed carries the sentinel claim and
+    /// still names its ledger holder, and <c>--force</c> overrides that holder.
+    /// </summary>
+    public static bool ForceApplies(TaskAggregate task) =>
+        task.HolderNodeId is not null
+        && (task.State == TaskState.Claimed || task.State == TaskState.NeedsHuman);
 
     /// <summary>
     /// The one-line h9k status row for an outstanding request — scoped to the one node that reads
