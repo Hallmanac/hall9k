@@ -825,7 +825,10 @@ public sealed class TaskAggregate
     /// grant's own <see cref="Apply(TaskHolderReleased)"/>, but only when a placement already
     /// named some node — so a takeover or a grant retires an existing placement without a second
     /// command, while a task nobody ever placed stays unplaced and keeps every node of the granted
-    /// owner able to claim it; cleared by
+    /// owner able to claim it. The one exception is a grant between two nodes of one owner, which
+    /// records its own <see cref="TaskPlacementChanged"/> naming the grantee
+    /// (<see cref="Handlers.TaskDecider.PlaceGrantWithinOwner"/>) so the granting node never claims
+    /// it back; cleared by
     /// <see cref="Apply(TaskUnassigned)"/> and <see cref="Apply(TaskInteractiveClaimUnassigned)"/>,
     /// the same two doors that clear <see cref="AssignedOwnerFingerprint"/>. Never itself the
     /// security decision: <see cref="AssignedOwnerFingerprint"/> (or, absent one,
