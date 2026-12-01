@@ -48,7 +48,3 @@ context: |-
   - After a grant the review runs again from the start on the asking node; the earlier run's findings report stays with that run and is not carried into the new one.
   - Blocked on, not stacked on, the placement draft: this work needs that draft's behaviour in place (auto-minted reviews carry a placement), not its code in this branch.
   - The design and reasoning are in the discovery report, `ideas/b17e2587-per-node-auto-pr-review-opt-out-let-one-node-in-an-owner-s-f/workspace/discovery-cbad537c.md`, relative to the project home. The challenge that shaped these criteria is at `runs/01a22e0e-d9e2-7529-a94c-986bb47bf1c3/challenge-report.md` under the hall9k home.
-holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
-holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
-holder-node-name: Hallmamac-Max36
-holder-since: 2026-12-01 03:15:11Z
