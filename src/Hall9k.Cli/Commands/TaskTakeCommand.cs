@@ -76,7 +76,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         await using IDocumentSession session = store.LightweightSession();
         return await RunAsync(
             store, session, settings, new GitLedger(new ConsoleWorktreeLogger<GitLedger>()), new GitLedgerChainReader(),
-            take: null, new NodeKeyStore(), cancellationToken);
+            take: null, new NodeKeyStore(), TimeProvider.System, cancellationToken);
     }
 
     /// <summary>Testable core — every external seam (the ledger, the chain read, the tracker take, the signing key) is injectable, the same shape <c>ProjectMemberRemoveCommand.RunAsync</c> already gives its own owner-role gate.</summary>
@@ -88,6 +88,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         ILedgerChainReader chainReader,
         TrackerAssignmentTake? take,
         NodeKeyStore keyStore,
+        TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
         if (settings.Reason.IsBlank())
@@ -104,7 +105,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         if (!settings.Force)
         {
-            return await RunCooperativeAsync(store, session, taskId, reason, ledger, take, cancellationToken);
+            return await RunCooperativeAsync(store, session, taskId, reason, ledger, take, timeProvider, cancellationToken);
         }
 
         StreamState? fence = await session.Events.FetchStreamStateAsync(taskId, cancellationToken)
@@ -132,7 +133,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         (LedgerCommitter committer, LedgerSigningKey signingKey, string ownerFingerprint) =
             await TaskRecordPublication.ResolveIdentityAsync(session, context, cancellationToken);
         NodeDetails? myNode = await session.LoadAsync<NodeDetails>(context.NodeId, cancellationToken);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset now = timeProvider.GetUtcNow();
 
         // The state/reason guard runs before anything external is written (adversarial +
         // conformance pre-PR review, cycle 1): a task this decider refuses has no holder for a
@@ -601,7 +602,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
     /// </summary>
     private static async Task<int> RunCooperativeAsync(
         IDocumentStore store, IDocumentSession session, Guid taskId, string reason, ILedger ledger,
-        TrackerAssignmentTake? take, CancellationToken cancellationToken)
+        TrackerAssignmentTake? take, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         StreamState? fence = await session.Events.FetchStreamStateAsync(taskId, cancellationToken)
             ?? throw new DomainNotFoundException($"No task {taskId}.");
@@ -614,17 +615,37 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
         string? ownerRootFingerprint = await OwnerRootFingerprintResolver.ResolveAsync(session, context.OwnerId, cancellationToken);
 
-        if (TaskDecider.TakeRequestAddressee(task) is not { } holderNodeId)
+        bool isOwnersOwnTask = TaskDecider.IsGrantedToThisOwner(
+            task.AssignedOwnerId, task.AssignedOwnerFingerprint, context.OwnerId, ownerRootFingerprint);
+        Guid? addressee = await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, cancellationToken);
+
+        // A review claimed at the now speed is answered only within one owner's fleet; another
+        // owner's take of it keeps the no-lever answer it always had, and the node it is on refuses
+        // such a request anyway (ClaimRequestEngine.ReceiveRequestAsync).
+        if (TaskDecider.IsUnheldSentinelReviewClaim(task) && !isOwnersOwnTask)
+        {
+            addressee = null;
+        }
+
+        if (addressee is null && TaskDecider.IsUnheldSentinelReviewClaim(task) && isOwnersOwnTask)
+        {
+            AnsiConsole.MarkupLine(
+                $"[yellow]Task {taskId} is a review claimed at the now speed[/], but the run it is under has not "
+                + "reached this node yet, so there is no telling which node to ask. Nothing was asked; retry once "
+                + "replication catches up.");
+            return ExitCodes.Ok;
+        }
+
+        if (addressee is not { } holderNodeId)
         {
             if (task.State == TaskState.Queued
                 && task.PlacedOnNodeId is { } placedOnNodeId
                 && placedOnNodeId != context.NodeId
-                && TaskDecider.IsGrantedToThisOwner(
-                    task.AssignedOwnerId, task.AssignedOwnerFingerprint, context.OwnerId, ownerRootFingerprint))
+                && isOwnersOwnTask)
             {
                 return await TakeQueuedFromSiblingAsync(
                     store, session, task, fence, placedOnNodeId, context, ownerRootFingerprint, reason, ledger, take,
-                    cancellationToken);
+                    timeProvider, cancellationToken);
             }
 
             // The ordinary dispatch sweep claims a Queued task granted to the claiming node's
@@ -635,8 +656,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
             // assigned to somebody else's owner (independent pre-PR review, cycle 1, conformance
             // lens: the earlier version promised the sweep would claim it regardless, which is
             // simply false when the owners differ, and nothing here reassigns it).
-            if (TaskDecider.IsGrantedToThisOwner(
-                task.AssignedOwnerId, task.AssignedOwnerFingerprint, context.OwnerId, ownerRootFingerprint))
+            if (isOwnersOwnTask)
             {
                 if (task.State == TaskState.Queued)
                 {
@@ -732,7 +752,8 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
         ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
             ?? throw new DomainNotFoundException($"No project {task.ProjectId}.");
         return await AskAsync(
-            store, session, task, project, holderNodeId, context, ownerRootFingerprint, reason, take, cancellationToken);
+            store, session, task, project, holderNodeId, context, ownerRootFingerprint, reason, take, timeProvider,
+            cancellationToken);
     }
 
     /// <summary>
@@ -749,7 +770,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
     private static async Task<int> TakeQueuedFromSiblingAsync(
         IDocumentStore store, IDocumentSession session, TaskAggregate task, StreamState fence, Guid placedOnNodeId,
         BootstrapContext context, string? ownerRootFingerprint, string reason, ILedger ledger,
-        TrackerAssignmentTake? take, CancellationToken cancellationToken)
+        TrackerAssignmentTake? take, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
             ?? throw new DomainNotFoundException($"No project {task.ProjectId}.");
@@ -800,10 +821,10 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
                 + $"names it as the holder since {holder.Since:u}, so nothing moved. Asking that node for it instead.");
             return await AskAsync(
                 store, session, task, project, holder.NodeId, context, ownerRootFingerprint, reason, take,
-                cancellationToken);
+                timeProvider, cancellationToken);
         }
 
-        TaskPlacementChanged placed = TaskDecider.SetPlacement(task, context.NodeId, DateTimeOffset.UtcNow, context.OwnerId);
+        TaskPlacementChanged placed = TaskDecider.SetPlacement(task, context.NodeId, timeProvider.GetUtcNow(), context.OwnerId);
         session.Events.Append(task.Id, expectedVersion: fence.Version + 1, placed);
         try
         {
@@ -829,12 +850,12 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
 
     /// <summary>
     /// Queues a claim request to <paramref name="holderNodeId"/>, the node that answers for this
-    /// task: its ledger holder, or the placed node of a review claimed at the now speed.
+    /// task: its ledger holder, or the node a now-speed review's run is on.
     /// </summary>
     private static async Task<int> AskAsync(
         IDocumentStore store, IDocumentSession session, TaskAggregate task, ProjectDetails project, Guid holderNodeId,
         BootstrapContext context, string? ownerRootFingerprint, string reason, TrackerAssignmentTake? take,
-        CancellationToken cancellationToken)
+        TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         Guid taskId = task.Id;
         if (ownerRootFingerprint is null)
@@ -871,7 +892,7 @@ public sealed class TaskTakeCommand : Hall9kAsyncCommand<TaskTakeCommand.Setting
             }
         }
 
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset now = timeProvider.GetUtcNow();
         ClaimEnvelopeCodec.ClaimRequestRecord request = new(
             taskId, context.NodeId, context.OwnerId, ownerRootFingerprint, reason.Trim(), trackerIdentity);
         await MessageOutbox.QueueAsync(

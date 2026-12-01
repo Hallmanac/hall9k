@@ -27,31 +27,33 @@ public sealed class FleetTakeDeciderTests
         TaskAggregate task = Queued(TaskType.Chore);
         task.Apply(TaskDecider.Claim(task, holder, task.AssignedOwnerId!.Value, DomainId.New(), Now));
 
-        TaskDecider.TakeRequestAddressee(task).Should().Be(holder);
+        TaskDecider.TakeRequestAddressee(task, DomainId.New()).Should().Be(holder);
     }
 
     [Fact]
-    public void A_now_speed_review_with_no_holder_is_addressed_to_the_node_it_is_placed_on()
+    public void A_now_speed_review_with_no_holder_is_addressed_to_the_node_its_run_is_on_not_where_it_is_placed()
     {
         Guid placed = DomainId.New();
+        Guid runNode = DomainId.New();
         TaskAggregate task = NowSpeedReview(placed);
 
         task.HolderNodeId.Should().BeNull("a now-speed claim carries the sentinel and never writes a holder");
-        TaskDecider.TakeRequestAddressee(task).Should().Be(placed);
+        TaskDecider.TakeRequestAddressee(task, runNode).Should().Be(
+            runNode, "h9k pr review can claim a review placed on one node from a sibling without moving it");
+        TaskDecider.TakeRequestAddressee(task, null).Should().BeNull(
+            "a run this node cannot place yet leaves no one to ask, rather than a guess");
     }
 
     [Fact]
-    public void A_sentinel_claim_that_is_not_a_review_or_is_unplaced_has_no_one_to_ask()
+    public void A_sentinel_claim_that_is_not_a_review_has_no_one_to_ask()
     {
         TaskAggregate chore = Queued(TaskType.Chore);
         chore.Apply(TaskDecider.SetPlacement(chore, DomainId.New(), Now, chore.AssignedOwnerId!.Value));
         chore.Apply(TaskDecider.ClaimDeliberately(chore, chore.AssignedOwnerId.Value, DomainId.New(), Now, false));
-        TaskDecider.TakeRequestAddressee(chore).Should().BeNull("only a review's now-speed claim is answered by its placed node");
 
-        TaskAggregate unplacedReview = Queued(TaskType.PrReview);
-        unplacedReview.Apply(TaskDecider.ClaimDeliberately(
-            unplacedReview, unplacedReview.AssignedOwnerId!.Value, DomainId.New(), Now, false));
-        TaskDecider.TakeRequestAddressee(unplacedReview).Should().BeNull();
+        TaskDecider.IsUnheldSentinelReviewClaim(chore).Should().BeFalse();
+        TaskDecider.TakeRequestAddressee(chore, DomainId.New()).Should().BeNull(
+            "only a review's now-speed claim is answered by the node its run is on");
     }
 
     [Fact]
@@ -60,23 +62,25 @@ public sealed class FleetTakeDeciderTests
         TaskAggregate task = Queued(TaskType.Chore);
         task.Apply(TaskDecider.SetPlacement(task, DomainId.New(), Now, task.AssignedOwnerId!.Value));
 
-        TaskDecider.TakeRequestAddressee(task).Should().BeNull("nothing holds it, so the take moves it instead of asking");
+        TaskDecider.TakeRequestAddressee(task, null).Should().BeNull("nothing holds it, so the take moves it instead of asking");
         Action request = () => TaskDecider.RequestTake(task, DomainId.New(), DomainId.New(), OwnerRoot, "why", Now);
         request.Should().Throw<DomainConflictException>();
     }
 
     [Fact]
-    public void A_take_request_for_a_now_speed_review_is_recorded_and_one_from_the_placed_node_itself_is_refused()
+    public void A_take_request_for_a_now_speed_review_is_recorded_and_one_from_its_run_node_itself_is_refused()
     {
-        Guid placed = DomainId.New();
+        Guid runNode = DomainId.New();
         Guid requester = DomainId.New();
-        TaskAggregate task = NowSpeedReview(placed);
+        TaskAggregate task = NowSpeedReview(runNode);
 
-        TaskTakeRequested requested = TaskDecider.RequestTake(task, requester, DomainId.New(), OwnerRoot, "  room here  ", Now);
+        TaskTakeRequested requested = TaskDecider.RequestTake(
+            task, requester, DomainId.New(), OwnerRoot, "  room here  ", Now, currentRunNodeId: runNode);
         requested.RequesterNodeId.Should().Be(requester);
         requested.Reason.Should().Be("room here");
 
-        Action self = () => TaskDecider.RequestTake(task, placed, DomainId.New(), OwnerRoot, "why", Now);
+        Action self = () => TaskDecider.RequestTake(
+            task, runNode, DomainId.New(), OwnerRoot, "why", Now, currentRunNodeId: runNode);
         self.Should().Throw<DomainConflictException>().WithMessage("*already held by this node*");
     }
 

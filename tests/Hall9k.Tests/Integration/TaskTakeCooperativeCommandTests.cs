@@ -60,7 +60,7 @@ public sealed class TaskTakeCooperativeCommandTests : IClassFixture<PostgresFixt
         TaskTakeCommand.Settings settings = new() { Id = taskId.ToString(), Force = false, Reason = null };
         Func<Task> act = () => TaskTakeCommand.RunAsync(
             _postgres.Store, session, settings, new FakeLedger(), new FakeLedgerChainReader(TrustChainOf()),
-            take: null, new NodeKeyStore(), CancellationToken.None);
+            take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainValidationException>().WithMessage("*reason*");
     }
@@ -74,7 +74,7 @@ public sealed class TaskTakeCooperativeCommandTests : IClassFixture<PostgresFixt
         TaskTakeCommand.Settings settings = new() { Id = taskId.ToString(), Force = false, Reason = "Picking this back up." };
         int result = await TaskTakeCommand.RunAsync(
             _postgres.Store, session, settings, new FakeLedger(), new FakeLedgerChainReader(TrustChainOf()),
-            take: null, new NodeKeyStore(), CancellationToken.None);
+            take: null, new NodeKeyStore(), TimeProvider.System, CancellationToken.None);
 
         result.Should().Be(ExitCodes.Ok);
         IReadOnlyList<MessageDetails> queued = await session.Query<MessageDetails>().ToListAsync(CancellationToken.None);

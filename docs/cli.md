@@ -1049,7 +1049,7 @@ is read back, and `TrackerAssignmentReassigned` records who was replaced and who
 already queued for you reaches the same offer through `h9k task queue <id>` and stays in the queue
 with its rank and placement. When the ledger says another node holds the task, nothing is offered and
 the line points at the cooperative take, `h9k task take <id> --reason "<why>"`, which also moves a
-queued task placed on another of your own nodes when no node holds it, asks for a review another of
+queued task placed on another of your own nodes when no node holds it and its ledger record exists, asks for a review another of
 your nodes claimed at the now speed, and runs a granted review again from the start on the asking
 node. Jira and Linear
 overwrite their one assignee; GitHub makes a single `gh issue edit` that adds you and removes every
@@ -1514,7 +1514,7 @@ also appear elsewhere on this page stays where it is.
 |---|---|
 | `h9k task queue <id> --node [node]` | Queues the task and places it on one node of your fleet so only that node claims it, and a bare `--node` clears the placement. `h9k task assign <id> --node [node]` does the same placement for a task that is already queued. |
 | `h9k task dequeue <id> --reason "..."` | Takes a queued or blocked task back to Published and keeps its assignee. Refused on another owner's task unless an Owner-role member passes `--holder <name>` with `--reason`. |
-| `h9k task take <id> --reason "..."` | Asks the node that holds a task to hand it over, and the project's take policy decides how that node answers. Within your own fleet, a queued task placed on another of your nodes that no node holds moves to this node at once, and a review another of your nodes claimed at the now speed is asked for from the node it is placed on. A granted review runs again from the start on the asking node. |
+| `h9k task take <id> --reason "..."` | Asks the node that holds a task to hand it over, and the project's take policy decides how that node answers. Within your own fleet, a queued task placed on another of your nodes that no node holds moves to this node at once (a task with no ledger record is refused, since nothing would stop both nodes claiming it), and a review another of your nodes claimed at the now speed is asked for from the node its run is on. A granted review runs again from the start on the asking node. |
 | `h9k task take <id> --force --reason "..."` | Overrides the holder on your own judgment when it has gone quiet, refused unless your root holds the owner role. |
 | `h9k task grant <id>` | Grants a cooperative take request that the holder's take policy parked for a person. |
 | `h9k task refuse <id> --reason "..."` | Refuses a parked take request and tells the requester why. |
