@@ -48,14 +48,17 @@ internal sealed class ReplicatedFleet : IAsyncDisposable
     private readonly EventReplicationOutbox _eventOutbox = new(new ReplicationProjectResolver());
     private readonly EventReplicationInbox _eventInbox;
     private readonly MessageOutbox _messageOutbox;
+    private readonly MembershipRole _ownerRole;
     private DateTimeOffset _clock = new(2026, 9, 24, 16, 0, 0, TimeSpan.Zero);
 
-    private ReplicatedFleet(ReplicatedPeer a, ReplicatedPeer b, Guid projectId, InMemoryMessageTransport transport)
+    private ReplicatedFleet(
+        ReplicatedPeer a, ReplicatedPeer b, Guid projectId, InMemoryMessageTransport transport, MembershipRole ownerRole)
     {
         A = a;
         B = b;
         ProjectId = projectId;
         Transport = transport;
+        _ownerRole = ownerRole;
         _eventInbox = new EventReplicationInbox(transport);
         _messageOutbox = new MessageOutbox(transport);
     }
@@ -66,8 +69,10 @@ internal sealed class ReplicatedFleet : IAsyncDisposable
 
     public Guid ProjectId { get; }
 
+    /// <summary>The fleet's owner is the project's Owner unless <paramref name="ownerRole"/> says otherwise.</summary>
     public static async Task<ReplicatedFleet> StartAsync(
-        PostgresFixture postgres, string secondSchema, bool cleanPrimary, CancellationToken cancellationToken)
+        PostgresFixture postgres, string secondSchema, bool cleanPrimary, CancellationToken cancellationToken,
+        MembershipRole ownerRole = MembershipRole.Owner)
     {
         if (cleanPrimary)
         {
@@ -92,7 +97,8 @@ internal sealed class ReplicatedFleet : IAsyncDisposable
 
         ReplicatedPeer peerA = Peer("node-a", postgres.Store, nodeA);
         ReplicatedPeer peerB = Peer("node-b", second, nodeB);
-        ReplicatedFleet fleet = new(peerA, peerB, DomainId.New(), new InMemoryMessageTransport(ledger));
+        ReplicatedFleet fleet = new(
+            peerA, peerB, DomainId.New(), new InMemoryMessageTransport(ledger), ownerRole);
 
         // Replication switches on at a point in time; only what is appended after it travels.
         foreach (ReplicatedPeer peer in new[] { peerA, peerB })
@@ -140,15 +146,18 @@ internal sealed class ReplicatedFleet : IAsyncDisposable
     /// would gate every one of those out unconditionally rather than exercise the ordinary,
     /// already-trusted case this fleet stands in for.
     /// </summary>
+    /// <summary>The one root <see cref="OneOwnerChain"/> vouches for both nodes under.</summary>
+    public const string OwnerRoot = "fleet-owner-root-fingerprint";
+
     private TrustChain OneOwnerChain()
     {
-        const string root = "fleet-owner-root-fingerprint";
+        const string root = OwnerRoot;
         TrustedOwner owner = new(
             root, "ssh-ed25519 AAAAFAKEroot test",
             [NodeFor(A), NodeFor(B)]);
         return new TrustChain(
             new Dictionary<string, TrustedOwner> { [root] = owner },
-            [new ProjectMember(root, MembershipRole.Owner, DateTimeOffset.UnixEpoch)]);
+            [new ProjectMember(root, _ownerRole, DateTimeOffset.UnixEpoch)]);
     }
 
     /// <summary>Mirrors <see cref="SeedNodeFileAsync"/>'s own key line exactly, so the fingerprint
