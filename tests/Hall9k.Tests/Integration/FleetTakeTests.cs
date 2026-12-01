@@ -351,6 +351,39 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
     }
 
     [Fact]
+    public async Task A_review_lap_attached_to_the_parked_run_holds_off_both_the_auto_answer_and_a_grant()
+    {
+        // h9k pr review attaching to an already-parked run records only the lap on the task: the
+        // run stays ReviewParked on the node that dispatched it, so no live-run check sees the lap.
+        Fleet autoFleet = await SetUpAsync(TakePolicy.Auto);
+        Guid autoTask = await SeedNowSpeedReviewAsync(autoFleet, placedOn: autoFleet.Context.NodeId);
+        Guid autoLapRun = await OpenLapOnCurrentRunAsync(autoTask);
+
+        ClaimRequestOutcome outcome = await ReceiveAsync(autoFleet, autoTask, DomainId.New(), autoFleet.Root, new FakeLedger());
+
+        outcome.Verdict.Should().Be(ClaimRequestVerdict.Refused);
+        outcome.RefusalReason.Should().Contain("review lap").And.Contain(autoLapRun.ToString());
+        TaskAggregate refused = await LoadAsync(autoTask);
+        refused.State.Should().Be(TaskState.Claimed);
+        refused.ReviewLapOpen.Should().BeTrue("the person's lap is left open");
+
+        Fleet askFleet = await SetUpAsync(TakePolicy.Ask);
+        Guid askTask = await SeedNowSpeedReviewAsync(askFleet, placedOn: askFleet.Context.NodeId);
+        FakeLedger ledger = new();
+        (await ReceiveAsync(askFleet, askTask, DomainId.New(), askFleet.Root, ledger)).Verdict
+            .Should().Be(ClaimRequestVerdict.Parked);
+        await OpenLapOnCurrentRunAsync(askTask);
+
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        Func<Task> grant = () => TaskGrantCommand.RunAsync(
+            _postgres.Store, session, new TaskGrantCommand.Settings { Id = askTask.ToString() }, ledger, take: null,
+            new NodeKeyStore(), CancellationToken.None);
+
+        await grant.Should().ThrowAsync<DomainConflictException>().WithMessage("*review lap*");
+        (await LoadAsync(askTask)).State.Should().Be(TaskState.Claimed);
+    }
+
+    [Fact]
     public async Task Grant_under_ask_refuses_while_a_sentinel_run_is_live_naming_its_start_time()
     {
         Fleet fleet = await SetUpAsync(TakePolicy.Ask);
@@ -477,6 +510,18 @@ public sealed class FleetTakeTests : IClassFixture<PostgresFixture>, IAsyncLifet
             DispatchedAt = dispatchedAt ?? Now.AddHours(-1),
         });
         await session.SaveChangesAsync(CancellationToken.None);
+    }
+
+    /// <summary>Opens an h9k pr review lap on the task's current run, the attach path that leaves the run itself untouched.</summary>
+    private async Task<Guid> OpenLapOnCurrentRunAsync(Guid taskId)
+    {
+        TaskAggregate task = await LoadAsync(taskId);
+        Guid runId = task.CurrentRunId ?? throw new InvalidOperationException("The seeded review has no current run.");
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        session.Events.Append(taskId, new PullRequestReviewLapOpened(
+            DomainId.New(), runId, "/does/not/matter/lap", "https://github.com/acme/web/pull/42", Now, task.AssignedOwnerId ?? Guid.Empty));
+        await session.SaveChangesAsync(CancellationToken.None);
+        return runId;
     }
 
     private async Task<(int Result, string Output)> TakeAsync(Guid taskId, ILedger ledger)

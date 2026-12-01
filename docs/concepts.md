@@ -2254,7 +2254,9 @@ releasing the holder and reassigning the task to the requester's owner so the re
 claims it, and refuses, naming when the live run started, when one is. Under `ask` the request is
 parked for the holder's person, who answers with `h9k task grant <id>`, or with `h9k task refuse <id>
 --reason "..."` which tells the requester why. `grant` is refused while a run of the task is live on
-the holder's node, under either policy, and names `h9k run kill` as the way to stop it first. A
+the holder's node, under either policy, and names `h9k run kill` as the way to stop it first. Both
+answers also wait while someone has an `h9k pr review` lap open on the task: the auto answer refuses
+and `grant` is refused, naming the lap's run, until the reviewer delivers a verdict. A
 request nobody answers within the project's take timeout (30 minutes, `h9k project set <project>
 --take-timeout`) is not resolved for you: nothing expires, and the requester's `h9k status` and
 `h9k task show` change their wording to name `--force` as the way on. Both sides see the request in
