@@ -101,7 +101,12 @@ internal sealed record TaskStatusRow(
     /// fingerprint's short form. Empty for the viewer's own task and for a teammate's task whose
     /// owner root this node cannot resolve at all.
     /// </summary>
-    string TeammateOwner = "")
+    string TeammateOwner = "",
+    /// <summary>
+    /// For a teammate's task, which node it is on (<see cref="TaskNodeStanding"/>): the holder, the
+    /// node its now-speed run is on, or while Queued the node it is placed on. Empty for the viewer's own.
+    /// </summary>
+    string TeammateNode = "")
 {
     /// <summary>
     /// Whether this task is another owner's, which is what every surface that shows a person their
@@ -170,8 +175,10 @@ internal sealed record TaskStatusRow(
 
     /// <summary>The line that stands in for a teammate's detail: whose task it is, named the way <c>MemberLabelResolver</c> names them.</summary>
     private string TeammateMarkup => TeammateOwner.IsBlank()
-        ? "[dim]a teammate's task; its owner is not known on this node[/]"
-        : $"[dim]a teammate's task, owned by {ExternalText.OneLineMarkup(TeammateOwner)}[/]";
+        ? $"[dim]a teammate's task; its owner is not known on this node{TeammateNodeMarkup}[/]"
+        : $"[dim]a teammate's task, owned by {ExternalText.OneLineMarkup(TeammateOwner)}{TeammateNodeMarkup}[/]";
+
+    private string TeammateNodeMarkup => TeammateNode.IsBlank() ? string.Empty : $", {TeammateNode.EscapeMarkup()}";
 
     /// <summary>
     /// The one detail line a browse surface can afford: the phase where the row has one, the

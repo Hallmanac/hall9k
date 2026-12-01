@@ -16,8 +16,9 @@ internal static class TeammateRows
         + "node's owner root may act on, or has asked to take. A teammate's task, and one whose owner "
         + "root this node cannot resolve, is held back, counted in no group, and summarised in one line "
         + "saying how many rows were hidden. With this flag they appear as a Teammates group of their "
-        + "own, naming each owner, with their state and objective but never a cause, phase or next step "
-        + "written for the owner.";
+        + "own, naming each owner and the node each task is on (the node holding it, the node a now-speed "
+        + "review's run is on, or the node a Queued task is placed on), with their state and objective but "
+        + "never a cause, phase or next step written for the owner.";
 
     /// <summary>
     /// <paramref name="rows"/> without the teammates' rows unless <paramref name="everyone"/>, and how

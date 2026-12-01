@@ -324,6 +324,39 @@ public sealed class EventReplicationInboxTaskActGateTests
         verdict.Should().Be(EventReplicationInbox.TaskActVerdict.DroppedAndRefusedPermanently);
     }
 
+    /// <summary>A grant of a review no node holds is judged by its assignee, and only for the two
+    /// unheld review shapes a take is ever addressed for: a queued review and one claimed at the now
+    /// speed. The member it is assigned to may grant either; a plain release from them, a grant from
+    /// anyone else, and a grant of an unheld chore or a closed review all wait.</summary>
+    [Fact]
+    public void A_grant_of_an_unheld_review_applies_from_its_assignee_and_holds_for_any_other_shape()
+    {
+        Guid taskId = DomainId.New();
+        Guid memberNodeId = DomainId.New();
+        TaskAggregate queuedReview = AssignedToMemberTask(taskId, TaskType.PrReview);
+        TaskAggregate nowSpeedReview = AssignedToMemberTask(taskId, TaskType.PrReview);
+        nowSpeedReview.Apply(new TaskClaimed(
+            taskId, Guid.Empty, Guid.NewGuid(), LeaseGeneration: 1, DomainId.New(), Now, InteractiveMode: true));
+        TaskAggregate closedReview = AssignedToMemberTask(taskId, TaskType.PrReview);
+        closedReview.Apply(new TaskAbandoned(taskId, null, Now, Guid.NewGuid()));
+        TaskAggregate queuedChore = AssignedToMemberTask(taskId);
+        TaskAggregate reviewAssignedToOwner = AssignedToOwnerTask(DomainId.New(), TaskType.PrReview);
+        TaskHolderReleased grant = new(taskId, Now, DomainId.New(), DomainId.New(), OwnerRoot);
+        TaskHolderReleased plain = new(taskId, Now);
+
+        EventReplicationInbox.TaskActVerdict Verdict(TaskHolderReleased released, TaskAggregate task) =>
+            EventReplicationInbox.EvaluateTaskActVerdict(
+                TaskActClassification.Conditional, typeof(TaskHolderReleased), released, task, MemberSender(memberNodeId),
+                memberNodeId, memberNodeId);
+
+        Verdict(grant, queuedReview).Should().Be(EventReplicationInbox.TaskActVerdict.Allowed);
+        Verdict(grant, nowSpeedReview).Should().Be(EventReplicationInbox.TaskActVerdict.Allowed);
+        Verdict(plain, queuedReview).Should().Be(EventReplicationInbox.TaskActVerdict.Held);
+        Verdict(grant, reviewAssignedToOwner).Should().Be(EventReplicationInbox.TaskActVerdict.Held);
+        Verdict(grant, queuedChore).Should().Be(EventReplicationInbox.TaskActVerdict.Held);
+        Verdict(grant, closedReview).Should().Be(EventReplicationInbox.TaskActVerdict.Held);
+    }
+
     /// <summary>An unassigned, unheld task is still its own creator's — a pre-assignment-capable
     /// conditional act (TaskPublished's own bucket) from a sender this read cannot resolve at all
     /// is refused, never blanket-allowed just because nobody has been assigned or has claimed the
@@ -819,24 +852,24 @@ public sealed class EventReplicationInboxTaskActGateTests
 private static EventReplicationInbox.SenderResolution MemberSender(Guid memberNodeId) =>
         new(MemberRoot, MembershipRole.Member, new HashSet<Guid> { memberNodeId });
 
-    private static TaskAggregate PublishedUnassignedTask(Guid taskId)
+    private static TaskAggregate PublishedUnassignedTask(Guid taskId, TaskType? type = null)
     {
         TaskAggregate task = new();
-        task.Apply(new TaskAdded(taskId, DomainId.New(), "Ship the thing", ["it ships"], TaskType.Feature, null, null, null, Now, Guid.NewGuid()));
+        task.Apply(new TaskAdded(taskId, DomainId.New(), "Ship the thing", ["it ships"], type ?? TaskType.Feature, null, null, null, Now, Guid.NewGuid()));
         task.Apply(new TaskPublished(taskId, Now, Guid.NewGuid()));
         return task;
     }
 
-    private static TaskAggregate AssignedToOwnerTask(Guid taskId)
+    private static TaskAggregate AssignedToOwnerTask(Guid taskId, TaskType? type = null)
     {
-        TaskAggregate task = PublishedUnassignedTask(taskId);
+        TaskAggregate task = PublishedUnassignedTask(taskId, type);
         task.Apply(new TaskAssigned(taskId, Guid.NewGuid(), UnmetDependencies: [], Now, Guid.NewGuid(), AssignedOwnerRootFingerprint: OwnerRoot));
         return task;
     }
 
-    private static TaskAggregate AssignedToMemberTask(Guid taskId)
+    private static TaskAggregate AssignedToMemberTask(Guid taskId, TaskType? type = null)
     {
-        TaskAggregate task = PublishedUnassignedTask(taskId);
+        TaskAggregate task = PublishedUnassignedTask(taskId, type);
         task.Apply(new TaskAssigned(taskId, Guid.NewGuid(), UnmetDependencies: [], Now, Guid.NewGuid(), AssignedOwnerRootFingerprint: MemberRoot));
         return task;
     }

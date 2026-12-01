@@ -4,6 +4,7 @@ using Hall9k.Cli.DaemonControl;
 using Hall9k.Cli.Infrastructure;
 using Hall9k.Cli.Orchestrator;
 using Hall9k.Connectors.Replication;
+using Hall9k.Connectors.Text;
 using Hall9k.Connectors.WorkItems;
 using Hall9k.Domain.Features.Learning;
 using Hall9k.Domain.Features.Learning.Queries;
@@ -1333,14 +1334,18 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             return;
         }
 
+        await WriteOffersToThisOwnerAsync(session, myNode.OwnerId, cancellationToken);
+
+        string? myRoot = await OwnerRootFingerprintResolver.ResolveAsync(session, myNode.OwnerId, cancellationToken);
         HashSet<Guid> shown = [];
         foreach (TaskListItem task in pending)
         {
             TaskAggregate? aggregate = await session.Events.AggregateStreamAsync<TaskAggregate>(
                 task.Id, token: cancellationToken);
+            // A teammate's request for a queued review is answered by the node it is placed on.
             Guid? addressee = aggregate is null
                 ? null
-                : await ClaimRequestEngine.FindTakeAddresseeAsync(session, aggregate, cancellationToken);
+                : await ClaimRequestEngine.FindTakeAddresseeAsync(session, aggregate, myRoot, cancellationToken);
             bool isHolder = addressee == myNode.Id;
             bool isRequester = task.PendingTakeRequestedByNodeId == myNode.Id;
             if (!isHolder && !isRequester)
@@ -1403,7 +1408,7 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
                 task.Id, token: cancellationToken);
             Guid? addressee = aggregate is null
                 ? null
-                : await ClaimRequestEngine.FindTakeAddresseeAsync(session, aggregate, cancellationToken);
+                : await ClaimRequestEngine.FindTakeAddresseeAsync(session, aggregate, myRoot, cancellationToken);
             string counterpart = addressee is { } addresseeNodeId
                 ? MemberLabelling.NodeMarkup(
                     addresseeNodeId, await MemberLabelling.LoadAsync(session, task.ProjectId, cancellationToken))
@@ -1411,6 +1416,38 @@ public sealed class StatusCommand : Hall9kAsyncCommand<StatusCommand.Settings>
             AnsiConsole.MarkupLine(CooperativeTakeAttention.ComposeStatusLine(
                 id, task.Objective.EscapeMarkup(), counterpart, ask.Reason.EscapeMarkup(), isHolder: false, overdue,
                 timeoutMinutes, forceApplies: aggregate is not null && CooperativeTakeAttention.ForceApplies(aggregate)));
+        }
+    }
+
+    /// <summary>
+    /// Every review a teammate has offered to this node's owner and that offer still stands, one line
+    /// each: the task, who offered it, their reason, and the take that accepts it. An ended offer (the
+    /// review moved, closed, or was offered again to someone else) is no longer an open offer and is
+    /// not shown.
+    /// </summary>
+    private static async Task WriteOffersToThisOwnerAsync(
+        IQuerySession session, Guid ownerId, CancellationToken cancellationToken)
+    {
+        string? myRoot = await OwnerRootFingerprintResolver.ResolveAsync(session, ownerId, cancellationToken);
+        if (myRoot is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<TaskListItem> offered = await session.Query<TaskListItem>()
+            .Where(task => task.OfferedToOwnerFingerprint == myRoot)
+            .ToListAsync(cancellationToken);
+        foreach (TaskListItem task in offered.Where(task => task.HasOpenOffer).OrderBy(task => task.OfferedAt))
+        {
+            ProjectMemberLabels? labels = await session.LoadAsync<ProjectMemberLabels>(task.ProjectId, cancellationToken);
+            string offeredBy = task.OfferedByOwnerFingerprint is { } byRoot
+                ? ExternalText.OneLineMarkup(RelayedText.Truncate(
+                    MemberLabelResolver.LabelForFingerprint(labels, byRoot), MemberLabelResolver.RenderLimit))
+                : "a teammate";
+            string id = TaskListCommand.ShortId(task.Id);
+            AnsiConsole.MarkupLine(
+                $"[blue bold]Offered to you[/] {id} {ExternalText.OneLineMarkup(task.Objective)}[dim]. {offeredBy} offers it to you: "
+                + $"{ExternalText.OneLineMarkup(task.OfferReason ?? string.Empty)}[/] [dim]→[/] h9k task take {id} --reason \"<why>\"");
         }
     }
 

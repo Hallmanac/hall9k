@@ -106,7 +106,7 @@ public sealed class ClaimRequestEngineTests : IClassFixture<PostgresFixture>, IA
             myNodeId, ownerFingerprint, Now, CancellationToken.None);
         Func<Task> grant = () => ClaimRequestEngine.GrantAsync(
             _postgres.Store, session, otherProject, taskId, requesterNodeId, requesterOwnerId, null, ledger,
-            committer, signingKey, take: null, myNodeId, ownerFingerprint, Now, CancellationToken.None);
+            committer, signingKey, take: null, myNodeId, ownerFingerprint, Now, checkedVersion: null, CancellationToken.None);
         Func<Task> refuse = () => ClaimRequestEngine.RefuseAsync(
             _postgres.Store, session, otherProject, taskId, requesterNodeId, requesterOwnerId, "no", myNodeId,
             ownerFingerprint, Now, CancellationToken.None);
@@ -234,7 +234,8 @@ public sealed class ClaimRequestEngineTests : IClassFixture<PostgresFixture>, IA
         await using IDocumentSession grantSession = _postgres.Store.LightweightSession();
         ClaimRequestOutcome granted = await ClaimRequestEngine.GrantAsync(
             _postgres.Store, grantSession, project, taskId, requesterNodeId, requesterOwnerId, null, ledger,
-            committer, signingKey, take: null, myNodeId, ownerFingerprint, Now.AddMinutes(5), CancellationToken.None);
+            committer, signingKey, take: null, myNodeId, ownerFingerprint, Now.AddMinutes(5), checkedVersion: null,
+            CancellationToken.None);
 
         granted.Verdict.Should().Be(ClaimRequestVerdict.Granted);
         ledger.Writes.Should().NotBeEmpty();
@@ -446,7 +447,7 @@ public sealed class ClaimRequestEngineTests : IClassFixture<PostgresFixture>, IA
 
         Func<Task> act = () => ClaimRequestEngine.GrantAsync(
             _postgres.Store, session, project, taskId, requesterNodeId, requesterOwnerId, "teammate-login", ledger,
-            committer, signingKey, take, myNodeId, ownerFingerprint, Now, CancellationToken.None);
+            committer, signingKey, take, myNodeId, ownerFingerprint, Now, checkedVersion: null, CancellationToken.None);
 
         await act.Should().ThrowAsync<DomainConflictException>().WithMessage("*rolled back*");
 

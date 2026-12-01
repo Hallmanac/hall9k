@@ -61,7 +61,8 @@ public sealed class TaskRefuseCommand : Hall9kAsyncCommand<TaskRefuseCommand.Set
         BootstrapContext context = await NodeBootstrap.EnsureAsync(session, cancellationToken);
         await session.SaveChangesAsync(cancellationToken);
 
-        if (await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, cancellationToken) != context.NodeId)
+        string? myRoot = await OwnerRootFingerprintResolver.ResolveAsync(session, context.OwnerId, cancellationToken);
+        if (await ClaimRequestEngine.FindTakeAddresseeAsync(session, task, myRoot, cancellationToken) != context.NodeId)
         {
             throw new DomainConflictException(
                 $"Task {taskId} is not held by this node — only the current holder can refuse a "
@@ -76,7 +77,7 @@ public sealed class TaskRefuseCommand : Hall9kAsyncCommand<TaskRefuseCommand.Set
 
         ProjectDetails project = await session.LoadAsync<ProjectDetails>(task.ProjectId, cancellationToken)
             ?? throw new DomainNotFoundException($"No project {task.ProjectId}.");
-        string? ownerRootFingerprint = await OwnerRootFingerprintResolver.ResolveAsync(session, context.OwnerId, cancellationToken)
+        string ownerRootFingerprint = myRoot
             ?? throw new DomainValidationException("This node's owner has not claimed a root fingerprint yet. Run h9k project join first.");
 
         await ClaimRequestEngine.RefuseAsync(
