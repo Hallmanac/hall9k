@@ -89,19 +89,22 @@ public sealed class RunSupervisor(
     private const int MaxLaunchHeldSpawnFailures = 5;
 
     /// <summary>
-    /// How many times each run's monitor has crashed in this daemon's lifetime, with the last
-    /// crash's exception message and whether the run's most recent monitor ended in that crash.
-    /// In memory only, like <see cref="_launchHeldSpawnFailures"/>, so a restart starts every count over.
+    /// How many times in a row each run's monitor has crashed, with the last crash's exception
+    /// message. A run has an entry only while its streak is unbroken: a monitor that completes a
+    /// full poll, or ends without crashing, removes it, so transient crashes hours apart never add
+    /// up to the limit. <see cref="ReattachUnmonitoredRunsAsync"/> drops the entry of a run that is
+    /// no longer Running. In memory only, like <see cref="_launchHeldSpawnFailures"/>, so a restart
+    /// starts every count over.
     /// </summary>
     private readonly ConcurrentDictionary<Guid, MonitorCrashes> _monitorCrashes = new();
 
     /// <summary>
-    /// The crashes after which <see cref="ReattachUnmonitoredRunsAsync"/> fails a run instead of
-    /// re-attaching it, so a monitor that crashes on every attempt cannot loop forever.
+    /// The crashes in a row after which <see cref="ReattachUnmonitoredRunsAsync"/> fails a run
+    /// instead of re-attaching it, so a monitor that crashes on every attempt cannot loop forever.
     /// </summary>
     internal const int MaxMonitorCrashes = 3;
 
-    private sealed record MonitorCrashes(int Count, string LastMessage, bool LatestEndWasCrash);
+    private sealed record MonitorCrashes(int Count, string LastMessage);
 
     /// <summary>
     /// Bounds the reread-and-redecide retry <see cref="CompletePreflightAsync"/> and
@@ -159,14 +162,8 @@ public sealed class RunSupervisor(
         Guid runId, string runDirectory, Guid taskId, int processId, DateTimeOffset processStartedAt,
         CancellationToken cancellationToken, bool isDeliberateHeadlessStart = false)
     {
-        string resolvedRunDirectory = RunPaths.ResolveCurrentDirectory(runDirectory);
-        Task<Task> monitor = new(
-            () => HoldOnAccountRefusalAsync(
-                runId,
-                () => MonitorAsync(
-                    runId, resolvedRunDirectory, taskId, processId, processStartedAt, cancellationToken,
-                    isDeliberateHeadlessStart),
-                cancellationToken));
+        Task<Task> monitor = CreateMonitor(
+            runId, runDirectory, taskId, processId, processStartedAt, cancellationToken, isDeliberateHeadlessStart);
         if (!_monitors.TryAdd(runId, monitor.Unwrap()))
         {
             return false;
@@ -174,6 +171,25 @@ public sealed class RunSupervisor(
 
         monitor.Start(TaskScheduler.Default);
         return true;
+    }
+
+    /// <summary>
+    /// Builds a run's monitor unstarted, so a caller can put it in its <see cref="_monitors"/> slot
+    /// before it runs: <see cref="StartMonitoring"/> by reserving the slot with it, and
+    /// <see cref="ReattachUnmonitoredRunsAsync"/> by replacing the placeholder it already holds.
+    /// </summary>
+    private Task<Task> CreateMonitor(
+        Guid runId, string runDirectory, Guid taskId, int processId, DateTimeOffset processStartedAt,
+        CancellationToken cancellationToken, bool isDeliberateHeadlessStart = false)
+    {
+        string resolvedRunDirectory = RunPaths.ResolveCurrentDirectory(runDirectory);
+        return new Task<Task>(
+            () => HoldOnAccountRefusalAsync(
+                runId,
+                () => MonitorAsync(
+                    runId, resolvedRunDirectory, taskId, processId, processStartedAt, cancellationToken,
+                    isDeliberateHeadlessStart),
+                cancellationToken));
     }
 
     /// <summary>
@@ -1188,8 +1204,9 @@ public sealed class RunSupervisor(
     /// sentinel pr-review runs it dispatched, each its task's current run, not under its task's open
     /// review lap, and with a recorded process. Alive, dead or finished is left to
     /// <see cref="MonitorAsync"/>, which already decides it from the persisted cursor. A run whose
-    /// monitor has crashed <see cref="MaxMonitorCrashes"/> times, the latest of them its most recent
-    /// monitor's end, is failed instead so <c>h9k task retry</c> can take it.
+    /// monitor has crashed <see cref="MaxMonitorCrashes"/> times in a row, with no monitor between
+    /// those crashes completing a poll or ending normally, is failed instead so
+    /// <c>h9k task retry</c> can take it.
     /// </summary>
     public async Task ReattachUnmonitoredRunsAsync(CancellationToken cancellationToken)
     {
@@ -1203,79 +1220,114 @@ public sealed class RunSupervisor(
             query, nodeId, ReattachableRunStates, cancellationToken);
 
         IReadOnlyList<RunDetails> candidates = [.. ownNode, .. sentinelPrReview];
+
+        // A run that left Running by any other path (superseded, taken over, cancelled) is never
+        // re-attached again, so its crash streak is dropped here rather than kept for the daemon's life.
+        HashSet<Guid> runningIds = [.. candidates.Select(r => r.Id)];
+        foreach (Guid crashedRunId in _monitorCrashes.Keys)
+        {
+            if (!runningIds.Contains(crashedRunId))
+            {
+                _monitorCrashes.TryRemove(crashedRunId, out _);
+            }
+        }
+
         foreach (RunDetails run in candidates)
         {
             // A deliberate headless start is AdoptDeliberateHeadlessStartsAsync's to watch.
             if (_monitors.ContainsKey(run.Id) || run.IsDeliberateHeadlessStart
-                || run.ProcessId is not { } processId || run.ProcessStartedAt is not { } processStartedAt)
+                || run.ProcessId is null || run.ProcessStartedAt is null)
             {
                 continue;
             }
 
-            TaskDetails? owningTask = await query.LoadAsync<TaskDetails>(run.TaskId, cancellationToken);
-            if (owningTask is null || owningTask.CurrentRunId != run.Id
-                || (owningTask.ReviewLapOpen && owningTask.ReviewLapRunId == run.Id))
+            // The slot is reserved before anything is re-checked and held through the start or
+            // fail decision. Checked and started separately, a launcher's monitor could start after
+            // the check, park the run and release its slot after the reread below, and this sweep
+            // would then start a monitor from a stale Running snapshot and complete the parked
+            // session's result a second time.
+            if (!_monitors.TryAdd(run.Id, Task.CompletedTask))
             {
                 continue;
             }
 
-            // Read again after the monitor check: a monitor that ended since the query above has
-            // already committed where it left the run (Failed or parked, say), and the snapshot
-            // would re-attach a run that is no longer Running.
-            RunDetails? current = await query.LoadAsync<RunDetails>(run.Id, cancellationToken);
-            if (current is null || current.State != RunState.Running
-                || current.ProcessId != processId || current.ProcessStartedAt != processStartedAt)
+            bool handedToMonitor = false;
+            try
             {
-                continue;
+                handedToMonitor = await ReattachReservedRunAsync(query, run.Id, run.TaskId, cancellationToken);
             }
-
-            if (_monitorCrashes.TryGetValue(run.Id, out MonitorCrashes? crashes)
-                && crashes.LatestEndWasCrash && crashes.Count >= MaxMonitorCrashes)
+            finally
             {
-                await FailRunWhoseMonitorKeepsCrashingAsync(run, processId, processStartedAt, crashes, cancellationToken);
-                continue;
-            }
-
-            if (StartMonitoring(run.Id, run.RunDirectory, run.TaskId, processId, processStartedAt, cancellationToken))
-            {
-                logger.LogInformation(
-                    "Run {RunId} is Running with no monitor: re-attached (pid {ProcessId})", run.Id, processId);
+                if (!handedToMonitor)
+                {
+                    _monitors.TryRemove(run.Id, out _);
+                }
             }
         }
     }
 
     /// <summary>
+    /// Decides, with the run's <see cref="_monitors"/> slot already held, whether
+    /// <see cref="ReattachUnmonitoredRunsAsync"/> re-attaches the run, fails it, or leaves it, from
+    /// state read after the slot was reserved. Returns true only when a monitor now owns the slot.
+    /// </summary>
+    private async Task<bool> ReattachReservedRunAsync(
+        IQuerySession query, Guid runId, Guid taskId, CancellationToken cancellationToken)
+    {
+        TaskDetails? owningTask = await query.LoadAsync<TaskDetails>(taskId, cancellationToken);
+        if (owningTask is null || owningTask.CurrentRunId != runId
+            || (owningTask.ReviewLapOpen && owningTask.ReviewLapRunId == runId))
+        {
+            return false;
+        }
+
+        // Read again with the slot held: a monitor that ended since the query above has already
+        // committed where it left the run (Failed or parked, say), and no monitor can start or end
+        // on it from here on, so this read is the one the decision below acts on.
+        RunDetails? current = await query.LoadAsync<RunDetails>(runId, cancellationToken);
+        if (current is null || current.State != RunState.Running
+            || current.IsDeliberateHeadlessStart
+            || current.ProcessId is not { } processId || current.ProcessStartedAt is not { } processStartedAt)
+        {
+            return false;
+        }
+
+        if (_monitorCrashes.TryGetValue(runId, out MonitorCrashes? crashes)
+            && crashes.Count >= MaxMonitorCrashes)
+        {
+            await FailRunWhoseMonitorKeepsCrashingAsync(current, processId, processStartedAt, crashes, cancellationToken);
+            return false;
+        }
+
+        Task<Task> monitor = CreateMonitor(
+            runId, current.RunDirectory, current.TaskId, processId, processStartedAt, cancellationToken);
+        _monitors[runId] = monitor.Unwrap();
+        monitor.Start(TaskScheduler.Default);
+        logger.LogInformation(
+            "Run {RunId} is Running with no monitor: re-attached (pid {ProcessId})", runId, processId);
+        return true;
+    }
+
+    /// <summary>
     /// Ends the session's process tree first, since repeated crashes can come from a live session,
     /// and a retry must not start a second agent in a worktree the first is still writing to. The
-    /// monitor slot is held throughout so nothing else starts a monitor on the run meanwhile.
+    /// caller holds the run's monitor slot throughout, so nothing else starts a monitor on the run meanwhile.
     /// </summary>
     private async Task FailRunWhoseMonitorKeepsCrashingAsync(
         RunDetails run, int processId, DateTimeOffset processStartedAt, MonitorCrashes crashes,
         CancellationToken cancellationToken)
     {
-        if (!_monitors.TryAdd(run.Id, Task.CompletedTask))
+        IReadOnlyList<int> endedPids = processManager.TerminateTree(processId, processStartedAt);
+        if (endedPids.Count > 0)
         {
-            return;
+            logger.LogWarning(
+                "Run {RunId}: ended its still-running session (pid(s) {Pids}) before failing it",
+                run.Id, string.Join(", ", endedPids));
         }
 
-        try
-        {
-            IReadOnlyList<int> endedPids = processManager.TerminateTree(processId, processStartedAt);
-            if (endedPids.Count > 0)
-            {
-                logger.LogWarning(
-                    "Run {RunId}: ended its still-running session (pid(s) {Pids}) before failing it",
-                    run.Id, string.Join(", ", endedPids));
-            }
-
-            string reason = $"The run's monitor kept crashing ({crashes.Count} times); the last crash was: {crashes.LastMessage}";
-            await FailRunAsync(run.Id, run.TaskId, reason, cancellationToken);
-            _monitorCrashes.TryRemove(run.Id, out _);
-        }
-        finally
-        {
-            _monitors.TryRemove(run.Id, out _);
-        }
+        string reason = $"The run's monitor kept crashing ({crashes.Count} times in a row); the last crash was: {crashes.LastMessage}";
+        await FailRunAsync(run.Id, run.TaskId, reason, cancellationToken);
+        _monitorCrashes.TryRemove(run.Id, out _);
     }
 
     /// <summary>
@@ -1460,6 +1512,7 @@ public sealed class RunSupervisor(
         CancellationToken cancellationToken, bool isDeliberateHeadlessStart = false)
     {
         bool crashed = false;
+        bool completedAPoll = false;
         try
         {
             string streamFile = RunPaths.StreamFile(runDirectory);
@@ -1630,6 +1683,14 @@ public sealed class RunSupervisor(
                     }
                 }
 
+                // A full poll without a crash ends the run's crash streak: the limit is for a
+                // monitor that crashes on every attempt, not for transient crashes hours apart.
+                if (!completedAPoll)
+                {
+                    completedAPoll = true;
+                    _monitorCrashes.TryRemove(runId, out _);
+                }
+
                 await Task.Delay(TailInterval, cancellationToken);
             }
         }
@@ -1642,17 +1703,19 @@ public sealed class RunSupervisor(
             crashed = true;
             MonitorCrashes crashes = _monitorCrashes.AddOrUpdate(
                 runId,
-                _ => new MonitorCrashes(1, exception.Message, LatestEndWasCrash: true),
-                (_, previous) => new MonitorCrashes(previous.Count + 1, exception.Message, LatestEndWasCrash: true));
+                _ => new MonitorCrashes(1, exception.Message),
+                (_, previous) => new MonitorCrashes(previous.Count + 1, exception.Message));
             logger.LogError(
-                exception, "Monitor for run {RunId} crashed ({Count}/{Max} this daemon lifetime)",
+                exception, "Monitor for run {RunId} crashed ({Count}/{Max} in a row)",
                 runId, crashes.Count, MaxMonitorCrashes);
         }
         finally
         {
-            if (!crashed && _monitorCrashes.TryGetValue(runId, out MonitorCrashes? crashes) && crashes.LatestEndWasCrash)
+            // Ending without a crash breaks the streak too, and drops the entry so a finished run
+            // leaves nothing behind.
+            if (!crashed)
             {
-                _monitorCrashes.TryUpdate(runId, crashes with { LatestEndWasCrash = false }, crashes);
+                _monitorCrashes.TryRemove(runId, out _);
             }
 
             _monitors.TryRemove(runId, out _);

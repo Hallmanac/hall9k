@@ -1910,7 +1910,8 @@ run's monitor can crash (a database timeout or outage, for example) and leave th
 but the running daemon re-attaches such a run on its own within one dispatch cycle: a session that
 wrote its result is completed from it and goes on to verification, and one that died without a
 result is failed with its stderr tail, so `h9k task retry` can take it. A run whose monitor keeps
-crashing is failed after a few crashes instead, with the last crash's message as its reason. So a
+crashing is failed after a few crashes in a row instead, with the last crash's message as its
+reason; a monitor that keeps watching between crashes starts the count over. So a
 row that stays "the recorded process is gone" means the daemon itself is not running: start it
 (`h9k daemon start`) and the row resolves.
 

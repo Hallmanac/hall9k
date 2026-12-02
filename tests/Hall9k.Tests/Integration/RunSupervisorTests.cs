@@ -1757,7 +1757,7 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
             }
 
             // What a budget retry or a launch-hold resume does: start the run's monitor again. This
-            // one ends without crashing, which is what the limit reads, not the count.
+            // one does not crash, which breaks the streak the limit counts.
             using (CancellationTokenSource resumed = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
             {
                 supervisor.StartMonitoring(
@@ -1770,6 +1770,46 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
             await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
 
             supervisor.IsMonitoring(runId).Should().BeTrue("the latest monitor did not crash, so the run is re-attached");
+            processes.TreeTerminations.Should().NotContain(termination => termination.ProcessId == processId);
+            await using IQuerySession query = store.QuerySession();
+            (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Running);
+        }
+        finally
+        {
+            monitors.Cancel();
+            await RetireLeftoverRunAsync(store, runId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_run_whose_monitor_completes_a_poll_between_crashes_is_reattached_past_the_limit()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        int processId = 970_000 + Random.Shared.Next(10_000);
+        DateTimeOffset startedAt = await AppendRunProcessStartedAsync(store, runId, processId, cts.Token);
+
+        FakeProcessManager processes = new();
+        processes.MarkAlive(processId);
+        CrashingProcessManager crashing = new(
+            processes, processId, RunSupervisor.MaxMonitorCrashes + 1, healthyPollBetweenCrashes: true);
+        using CancellationTokenSource monitors = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        RunSupervisor supervisor = NewSupervisor(store, node, crashing);
+        try
+        {
+            supervisor.StartMonitoring(runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, monitors.Token);
+            await WaitForCrashedMonitorAsync(supervisor, crashing, runId, 1, cts.Token);
+            for (int crash = 2; crash <= RunSupervisor.MaxMonitorCrashes + 1; crash++)
+            {
+                await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+                await WaitForCrashedMonitorAsync(supervisor, crashing, runId, crash, cts.Token);
+            }
+
+            await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+
+            supervisor.IsMonitoring(runId).Should().BeTrue(
+                "every re-attached monitor completed a poll before it crashed, so no streak reached the limit");
             processes.TreeTerminations.Should().NotContain(termination => termination.ProcessId == processId);
             await using IQuerySession query = store.QuerySession();
             (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Running);
@@ -1838,16 +1878,16 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
         return (node, runId);
     }
 
+    /// <summary>
+    /// Flagged a deliberate headless start, but recorded on this node with a process of its own, so
+    /// it is a candidate the sweep selects and only the deliberate-start check keeps it away.
+    /// </summary>
     private async Task<(NodeContext Node, Guid RunId)> SeedRunningDeliberateHeadlessStartAsync(
         DocumentStore store, int processId, CancellationToken cancellationToken)
     {
-        (NodeContext node, Guid taskId, Guid runId, _) =
-            await SeedDeliberateHeadlessStartTaskAsync(store, withTaskCommit: true, dirty: false, cancellationToken);
-        await using IDocumentSession session = store.LightweightSession();
-        session.Events.Append(runId, new InteractiveSessionStarted(
-            runId, DomainId.New(), DateTimeOffset.UtcNow, processId, Environment.MachineName,
-            SessionRoleName.For(DomainId.Short(taskId), SessionRoleName.Build)));
-        await session.SaveChangesAsync(cancellationToken);
+        (NodeContext node, _, Guid runId) =
+            await SeedClaimedTaskAsync(store, cancellationToken, isDeliberateHeadlessStart: true);
+        await AppendRunProcessStartedAsync(store, runId, processId, cancellationToken);
         return (node, runId);
     }
 
@@ -1873,11 +1913,15 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
     /// <summary>
     /// Throws from <see cref="IsAlive"/> for one pid a set number of times, standing in for the
     /// database timeout that crashes a real monitor mid-tail; every other call goes to the inner fake.
+    /// With <paramref name="healthyPollBetweenCrashes"/>, every other check for that pid succeeds
+    /// first, so each monitor after the first completes one poll before it crashes.
     /// </summary>
-    private sealed class CrashingProcessManager(FakeProcessManager inner, int crashingProcessId, int crashLimit)
+    private sealed class CrashingProcessManager(
+        FakeProcessManager inner, int crashingProcessId, int crashLimit, bool healthyPollBetweenCrashes = false)
         : IProcessManager
     {
         private int _crashes;
+        private int _checks;
 
         public int Crashes => Volatile.Read(ref _crashes);
 
@@ -1887,7 +1931,9 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
 
         public bool IsAlive(int processId, DateTimeOffset startedAt)
         {
-            if (processId == crashingProcessId && Volatile.Read(ref _crashes) < crashLimit)
+            bool healthyTurn = processId == crashingProcessId && healthyPollBetweenCrashes
+                && Interlocked.Increment(ref _checks) % 2 == 0;
+            if (processId == crashingProcessId && !healthyTurn && Volatile.Read(ref _crashes) < crashLimit)
             {
                 throw new InvalidOperationException(MessageFor(Interlocked.Increment(ref _crashes)));
             }
@@ -4680,7 +4726,8 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
         DocumentStore store, CancellationToken cancellationToken,
         bool asFollowUp = false, FollowUpKind? followUpKind = null,
         IReadOnlyList<ReviewThreadReference>? humanReviewThreads = null,
-        IReadOnlyList<ChangesRequestedReview>? changesRequestedReviews = null)
+        IReadOnlyList<ChangesRequestedReview>? changesRequestedReviews = null,
+        bool isDeliberateHeadlessStart = false)
     {
         NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cancellationToken);
 
@@ -4725,7 +4772,8 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
         // be a real directory).
         session.Events.StartStream<RunAggregate>(runId, new RunDispatched(
             runId, taskId, node.NodeId, node.OwnerId, 1, DomainId.New(),
-            "/tmp/wt-test", "task/test", ExecutorMode.Subscription, Now, IsFollowUp: asFollowUp));
+            "/tmp/wt-test", "task/test", ExecutorMode.Subscription, Now, IsFollowUp: asFollowUp,
+            IsDeliberateHeadlessStart: isDeliberateHeadlessStart));
         await session.SaveChangesAsync(cancellationToken);
 
         return (node, taskId, runId);
