@@ -138,13 +138,19 @@ public enum StackedParentVerdict
 /// there is no onto commit to name, but the boundary is still the observed fact the retarget records.
 /// </param>
 /// <param name="Detail">What was observed, in a sentence for the log and the reopen's reason.</param>
+/// <param name="ParentHasMerged">
+/// Whether the parent read as merged when this was observed. Carried so a reader that only sees the
+/// observation can word a <see cref="StackedParentVerdict.ParentUnresolvable"/> park for a parent
+/// that merged rather than one that has not pushed yet, without reading <paramref name="Detail"/>.
+/// </param>
 public sealed record StackedParentObservation(
     StackedParentVerdict Verdict,
     string ParentBranch,
     string BoundaryCommit,
     string OntoCommit,
     string Detail,
-    string MergedIntoBranch = "")
+    string MergedIntoBranch = "",
+    bool ParentHasMerged = false)
 {
     public static StackedParentObservation Aligned(string detail) =>
         new(StackedParentVerdict.Aligned, string.Empty, string.Empty, string.Empty, detail);
@@ -179,9 +185,14 @@ public sealed record StackedParentObservation(
     public static StackedParentObservation ParentDead(string parentBranch, string detail) =>
         new(StackedParentVerdict.ParentDead, parentBranch, string.Empty, string.Empty, detail);
 
-    /// <summary>Carries the parent's branch for the reason <see cref="ParentMergedElsewhere"/> gives.</summary>
-    public static StackedParentObservation ParentUnresolvable(string parentBranch, string detail) =>
-        new(StackedParentVerdict.ParentUnresolvable, parentBranch, string.Empty, string.Empty, detail);
+    /// <summary>
+    /// Carries the parent's branch for the reason <see cref="ParentMergedElsewhere"/> gives, and
+    /// whether the parent had merged, which decides how the checkpoint's park reads.
+    /// </summary>
+    public static StackedParentObservation ParentUnresolvable(
+        string parentBranch, string detail, bool parentHasMerged = false) =>
+        new(StackedParentVerdict.ParentUnresolvable, parentBranch, string.Empty, string.Empty, detail,
+            ParentHasMerged: parentHasMerged);
 }
 
 /// <summary>
@@ -742,10 +753,16 @@ public sealed class StackedParentWatch(
                     ? "and the parent's records carry no pull request whose head could be fetched instead"
                     : "and the parent's own pull-request head — the ref GitHub keeps after a branch is deleted — "
                       + "does not exist either";
+                // A merged parent says so first: its branch is not coming back, so the account must
+                // not read like one that has not been pushed yet.
+                string mergedAccount = parentMerged
+                    ? "the parent's pull request merged and its head could not be read: "
+                    : string.Empty;
                 return StackedParentObservation.ParentUnresolvable(
                     parentBranch,
-                    $"origin has no branch {parentBranch} {fallbackAccount}, so there is no parent head for this "
-                    + "branch to be brought onto");
+                    $"{mergedAccount}origin has no branch {parentBranch} {fallbackAccount}, so there is no parent "
+                    + "head for this branch to be brought onto",
+                    parentMerged);
             }
 
             ProcessResult isAncestor = await git(
