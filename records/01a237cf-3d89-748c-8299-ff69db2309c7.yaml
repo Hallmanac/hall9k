@@ -1,0 +1,56 @@
+hall9k-task-record: 1
+task-id: 01a237cf-3d89-748c-8299-ff69db2309c7
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#921
+objective: A Running run on this node whose session monitor has crashed is picked up again by the running daemon within one dispatch cycle, so an agent session that has ended is reconciled without a daemon restart, and a run whose monitor keeps crashing is failed after its monitor has crashed a small fixed number of times so that `h9k task retry` can take it.
+criteria:
+  - |-
+    While the daemon is running, a run of this node in Running whose monitor is gone (a monitor that crashed, for example on a database timeout or outage) gets a new monitor on the next successful dispatch cycle, with no daemon restart, and the daemon log has one line naming the run as re-attached. The runs in scope are the same Running runs startup adoption re-attaches: this node's own, plus the sentinel pr-review runs this node dispatched, each the current run of its task, not under its task's open review lap, and with a recorded process id and process start time.
+  - A re-attached run ends the way its monitor would have ended it had the monitor not crashed. A session that wrote its result is completed from that result, so a build run goes on to verification and review; a session whose process died without a result is failed with its stderr tail, so its task reaches Failed; a session still alive keeps being tailed from its last saved cursor.
+  - |-
+    The re-attach leaves these runs alone: a run that already has a monitor, a run that is not its task's current run, a run under its task's open review lap, a Running run with no recorded process id or start time, and a deliberate headless start (which the existing deliberate-headless-start sweep already watches).
+  - Asking the supervisor to monitor a run that already has a monitor starts nothing, so a run never has two monitors on the same process, including when the re-attach and a budget retry, a launch-hold resume, or an auto-pr-review launch reach the same run at the same moment.
+  - The daemon counts, in memory for its current lifetime, how many times each run's monitor has crashed, and keeps the last crash's exception message; the count starts over when the daemon restarts. When a run's monitor has crashed a small fixed number of times (a named constant) and the run's most recent monitor ended in that crash, the daemon does not re-attach it. Instead it ends the run's session process tree if it is still alive, then fails the run with a reason saying its monitor kept crashing and quoting the last crash's exception message, so the task reaches Failed and `h9k task retry` accepts it. A run whose most recent monitor ended without crashing, for example one that a budget retry or a launch-hold resume has just started again, is never failed by this rule, whatever its count.
+  - |-
+    Integration tests in tests/Hall9k.Tests/Integration/RunSupervisorTests.cs show each outcome above: an unmonitored Running run with a dead process and a result on disk reaches verification; one with a dead process and no result is failed with its stderr tail; each excluded run is left alone; a second monitor request for a monitored run starts nothing, shown by something a duplicate monitor would change (such as the test process manager's liveness checks for that run) and not by the active monitor count alone; a run whose monitor has crashed fewer times than the limit is re-attached; a run whose monitor has crashed the limit number of times is failed with the last exception's message, with a still-alive session process ended first; and a run that has reached the limit but whose most recent monitor did not crash is re-attached rather than failed.
+  - docs/operations.md, where it describes a stalled row whose recorded process is gone, says that the running daemon re-attaches such a run on its own within a dispatch cycle, so a row that stays that way means the daemon itself is not running.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/db2309c7-a-running-run-on-this-node-who
+published: 2026-12-02 17:43:51Z
+context: |-
+  ## The problem
+
+  An ended agent session can leave its run stuck in Running for good. The board shows "building · the recorded process is gone", `h9k run kill` refuses because the session ended on its own, and `h9k task retry` refuses because the task never reached Failed. Only a daemon restart has cleared it. It was seen after a database outage (three build sessions finished while Postgres was down) and again with no outage, on a checks follow-up run that finished normally.
+
+  ## Root cause, verified at 0bacd8771
+
+  - `RunSupervisor.MonitorAsync` (`src/Hall9k.Daemon/Execution/RunSupervisor.cs:1330`) runs its whole tail loop in one `try`. Any exception other than an account refusal lands in the general catch at `:1511-1514` ("Monitor for run {RunId} crashed"), and the `finally` at `:1515-1518` removes the run from `_monitors`. The loop writes to Postgres on every cursor advance (`SaveActivityAsync`, called at `:1375`), so a single database timeout is enough. The node's own daemon log has exactly that: a Marten timeout from `SaveActivityAsync`, then the run unwatched until a restart.
+  - Only startup puts a monitor back on a Running run: `AdoptOrphansAsync` (`:730`, Running arm at `:936-958`), called once from `src/Hall9k.Daemon/Dispatch/DispatchLoop.cs:149`.
+  - The per-cycle sweeps (`DispatchLoop.cs:163-172`) cover Verifying and UnderReview (`ResumeStrandedPipelinesAsync`, `:1122`, states at `:1089`) and deliberate headless starts (`AdoptDeliberateHeadlessStartsAsync`, `:2043`). Running is the one state left out. `AdoptDeliberateHeadlessStartsAsync` is the closest precedent: query candidates, skip `_monitors.ContainsKey`, call `StartMonitoring`.
+  - The lease does not rescue the run either: `LeaseHeartbeatService` (`src/Hall9k.Daemon/Dispatch/LeaseHeartbeatService.cs`) heartbeats every lease this node holds whether or not a monitor is watching, so the lease sweep never requeues it.
+
+  ## Pointers for the implementer
+
+  - Put the new sweep beside `ResumeStrandedPipelinesAsync` and call it from the same per-cycle block in `DispatchLoop`. Mirror `AdoptOrphansAsync`'s candidate filters for the Running arm: the `NodeId == nodeId` query plus `SentinelPrReviewCandidatesAsync` (`:1303`), the current-run check (`:751`), the open review lap skip (`:913`), and the recorded `ProcessId`/`ProcessStartedAt` requirement. It should not decide alive, dead, or finished itself; `MonitorAsync` already does that from the persisted cursor, with its `DeadProcessGrace` (`:56`).
+  - `StartMonitoring` (`:136`) calls `_monitors.TryAdd(runId, Task.Run(...))` at `:141`, which starts the monitor even when `TryAdd` returns false. Reserve the slot first and start the task only on a successful reservation; `ReservePreflightSpawn` (`:185`) and the pre-flight spawn at `:221` show the reservation shape already in this file. Callers off the dispatch loop's own thread: `TokenBudgetRetryEngine.cs:200`, and the launch-hold resume at `RunSupervisor.cs:675`, which `ResumeLaunchHeldRunAsync` reaches from `LaunchHoldMonitor.cs:112`, `:168` and `ClaudeAccountMonitor.cs:109`. `RunLauncher.cs:1091` and `:1380` run inline in the dispatch loop for ordinary claims (`DispatchLoop.cs:179`), but auto-pr-review launches reach them from `AutoPrReviewMonitor` through `AutoPrReviewEngine.cs:1549` and `:2914`, off the loop. Every one of these saves the event that makes the run Running before it calls `StartMonitoring`, so the sweep can see the run unmonitored in between.
+  - The discovery asked whether the sweep could watch a resumed run's old process id before the new one lands. It cannot: a run only enters Running through `RunProcessStarted` or `RunResumed`, and both set `ProcessId` and `ProcessStartedAt` in the same apply (`src/Hall9k.Domain/Features/Run/Projections/RunDetails.cs:1277-1285` and `:1311-1338`). `InteractiveSessionStarted` (`:2526`) also sets Running but records no `ProcessId`, so the recorded-process filter already excludes it.
+  - The crash count follows `_launchHeldSpawnFailures` and `MaxLaunchHeldSpawnFailures` (`:81`, `:89`, which is 5): an in-memory `ConcurrentDictionary`, reset on restart by construction. The crash catch at `:1511` records, per run, a crash count and the last exception's message. A monitor that ends any other way marks that its latest end was not a crash, and the limit acts only on a run whose latest monitor end was a crash.
+  - `FailRunAsync` (`:3476`) records the failure but never ends a process. At the limit the session may still be alive (repeated timeouts during a live session), so end its tree with `processManager.TerminateTree` before failing it; otherwise a retry would start a second agent in a worktree the first is still writing to.
+
+  ## Decided, not to reopen
+
+  - Re-attach from a per-cycle sweep rather than retrying transient database errors inside `MonitorAsync`; the sweep covers every crash cause.
+  - No separate "after database reconnect" trigger: the dispatch loop survives an outage (`DispatchLoop.cs:187-190`), and its first good cycle afterwards is that trigger.
+  - `h9k run kill` keeps refusing an already-ended session (`src/Hall9k.Cli/Commands/RunKillCommand.cs:136-146`), and `h9k task retry` keeps requiring Failed. A finished run should be reconciled, not killed or retried.
+  - The re-attach limit is unconditional, per the owner's ruling on 2026-12-02.
+
+  ## Notes for the orchestrator
+
+  This answers idea 4c75e040 (discovery report `discovery-7cdc8124.md` in the workspace below). Idea 609299c5 (autostart exits when Postgres is not reachable yet) is related but neither blocks nor is answered by this.
+
+  Discovery workspace: /Users/brianhallmanac/.hall9k/projects/hall9k/ideas/4c75e040-runs-whose-agent-session-has-ended-are-sometimes-never-recon/workspace
