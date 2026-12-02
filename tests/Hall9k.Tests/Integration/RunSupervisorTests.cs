@@ -1757,7 +1757,7 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
             }
 
             // What a budget retry or a launch-hold resume does: start the run's monitor again. This
-            // one does not crash, which breaks the streak the limit counts.
+            // one ends without crashing, which is what the limit reads, not the count.
             using (CancellationTokenSource resumed = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
             {
                 supervisor.StartMonitoring(
@@ -1782,7 +1782,7 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
     }
 
     [Fact]
-    public async Task A_run_whose_monitor_completes_a_poll_between_crashes_is_reattached_past_the_limit()
+    public async Task A_run_whose_monitor_completes_polls_between_crashes_is_still_failed_at_the_limit()
     {
         using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
         DocumentStore store = postgres.Store;
@@ -1793,14 +1793,14 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
         FakeProcessManager processes = new();
         processes.MarkAlive(processId);
         CrashingProcessManager crashing = new(
-            processes, processId, RunSupervisor.MaxMonitorCrashes + 1, healthyPollBetweenCrashes: true);
+            processes, processId, RunSupervisor.MaxMonitorCrashes, healthyPollBetweenCrashes: true);
         using CancellationTokenSource monitors = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
         RunSupervisor supervisor = NewSupervisor(store, node, crashing);
         try
         {
             supervisor.StartMonitoring(runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, monitors.Token);
             await WaitForCrashedMonitorAsync(supervisor, crashing, runId, 1, cts.Token);
-            for (int crash = 2; crash <= RunSupervisor.MaxMonitorCrashes + 1; crash++)
+            for (int crash = 2; crash <= RunSupervisor.MaxMonitorCrashes; crash++)
             {
                 await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
                 await WaitForCrashedMonitorAsync(supervisor, crashing, runId, crash, cts.Token);
@@ -1808,16 +1808,16 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
 
             await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
 
-            supervisor.IsMonitoring(runId).Should().BeTrue(
-                "every re-attached monitor completed a poll before it crashed, so no streak reached the limit");
-            processes.TreeTerminations.Should().NotContain(termination => termination.ProcessId == processId);
-            await using IQuerySession query = store.QuerySession();
-            (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Running);
+            supervisor.IsMonitoring(runId).Should().BeFalse(
+                "every crash counts toward the limit, even one from a monitor that completed a poll first");
+            processes.TreeTerminations.Should().ContainSingle(termination => termination.ProcessId == processId);
+            RunDetails details = await WaitForStateAsync(store, runId, "Failed", cts.Token);
+            details.FailureReason.Should().Contain("monitor kept crashing")
+                .And.Contain(CrashingProcessManager.MessageFor(RunSupervisor.MaxMonitorCrashes));
         }
         finally
         {
             monitors.Cancel();
-            await RetireLeftoverRunAsync(store, runId, cts.Token);
         }
     }
 
@@ -1850,9 +1850,9 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
 
         await using IDocumentSession session = store.LightweightSession();
         TaskAggregate task = (await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cancellationToken))!;
-        var requeued = TaskDecider.Requeue(task, RequeueReason.LeaseExpired, Now);
+        TaskRequeued requeued = TaskDecider.Requeue(task, RequeueReason.LeaseExpired, Now);
         task.Apply(requeued);
-        var reclaimed = TaskDecider.Claim(task, node.NodeId, node.OwnerId, DomainId.New(), Now);
+        TaskClaimed reclaimed = TaskDecider.Claim(task, node.NodeId, node.OwnerId, DomainId.New(), Now);
         session.Events.Append(taskId, requeued, reclaimed);
         await session.SaveChangesAsync(cancellationToken);
         return (node, staleRunId);
