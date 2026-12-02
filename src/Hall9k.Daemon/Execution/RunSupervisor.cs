@@ -114,6 +114,8 @@ public sealed class RunSupervisor(
 
     public int ActiveCount => _monitors.Count;
 
+    internal bool IsMonitoring(Guid runId) => _monitors.ContainsKey(runId);
+
     /// <summary>
     /// The chokepoint for this whole chain (backlog 51 cycle 6): <paramref name="runDirectory"/>
     /// is resolved exactly once, here, and the resolved value is what <see cref="MonitorAsync"/>,
@@ -133,19 +135,30 @@ public sealed class RunSupervisor(
     /// file) byte-for-byte unchanged: <see cref="MonitorAsync"/> only branches on it at the two
     /// points below where the two shapes actually diverge.
     /// </param>
-    public void StartMonitoring(
+    /// <returns>
+    /// Whether a monitor was started. False when the run already has one: the slot is reserved
+    /// before the monitor task starts, so a second request (the re-attach sweep racing a budget
+    /// retry, a launch-hold resume or an auto-pr-review launch) never puts two monitors on one process.
+    /// </returns>
+    public bool StartMonitoring(
         Guid runId, string runDirectory, Guid taskId, int processId, DateTimeOffset processStartedAt,
         CancellationToken cancellationToken, bool isDeliberateHeadlessStart = false)
     {
         string resolvedRunDirectory = RunPaths.ResolveCurrentDirectory(runDirectory);
-        _monitors.TryAdd(runId, Task.Run(
+        Task<Task> monitor = new(
             () => HoldOnAccountRefusalAsync(
                 runId,
                 () => MonitorAsync(
                     runId, resolvedRunDirectory, taskId, processId, processStartedAt, cancellationToken,
                     isDeliberateHeadlessStart),
-                cancellationToken),
-            cancellationToken));
+                cancellationToken));
+        if (!_monitors.TryAdd(runId, monitor.Unwrap()))
+        {
+            return false;
+        }
+
+        monitor.Start(TaskScheduler.Default);
+        return true;
     }
 
     /// <summary>
@@ -3324,7 +3337,9 @@ public sealed class RunSupervisor(
     /// </param>
     private void ResumePipeline(RunDetails run, CancellationToken cancellationToken, ActiveGate? recentlyEndedGate = null)
     {
-        _monitors.TryAdd(run.Id, Task.Run(async () =>
+        // Built unstarted and started only once the slot is reserved, as StartMonitoring does, so a
+        // run already being driven never gets a second pipeline whose finally frees the first one's slot.
+        Task<Task> pipeline = new(async () =>
         {
             try
             {
@@ -3388,7 +3403,11 @@ public sealed class RunSupervisor(
             {
                 _monitors.TryRemove(run.Id, out _);
             }
-        }, cancellationToken));
+        });
+        if (_monitors.TryAdd(run.Id, pipeline.Unwrap()))
+        {
+            pipeline.Start(TaskScheduler.Default);
+        }
     }
 
     /// <summary>
