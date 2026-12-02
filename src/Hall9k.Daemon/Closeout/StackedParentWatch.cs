@@ -1,4 +1,5 @@
 using Hall9k.Connectors.Processes;
+using Hall9k.Connectors.WorkItems;
 using Hall9k.Connectors.Worktrees;
 using Hall9k.Domain.Features.Project.Projections;
 using Hall9k.Domain.Features.Run;
@@ -89,10 +90,13 @@ public enum StackedParentVerdict
     /// itself the moment the parent delivers, and the checkpoint's own park says so rather than
     /// telling a human to unstack a branch whose parent is about to push (independent pre-PR
     /// review, cycle 1, adversarial lens). The other shape — a parent whose records carry no pull
-    /// request to fall back on — needs the human either way. Closeout treats this verdict as it
-    /// treats an unobservable sweep — the child's pull request is open and its own inspection still
-    /// owes its answers — while a checkpoint rebase, which has no later sweep to defer to before
-    /// the final pass runs, parks with the situation named.
+    /// request to fall back on — needs the human either way. "Its records" are its current run's
+    /// own number and, where that run recorded none, the parent task's own pull request link. A
+    /// parent that merged reaches here with <see cref="StackedParentObservation.ParentHasMerged"/>
+    /// set, so the park says it merged rather than that it may still push. Closeout treats this
+    /// verdict as it treats an unobservable sweep — the child's pull request is open and its own
+    /// inspection still owes its answers — while a checkpoint rebase, which has no later sweep to
+    /// defer to before the final pass runs, parks with the situation named.
     /// </summary>
     ParentUnresolvable,
 
@@ -262,7 +266,8 @@ public sealed class StackedParentWatch(
     IWorktreeManager worktrees,
     IRemoteParentReader remoteParents,
     ILogger<StackedParentWatch> logger,
-    ProcessRunner? gitProcessRunner = null)
+    ProcessRunner? gitProcessRunner = null,
+    ProcessRunner? gitHubProcessRunner = null)
 {
     /// <summary>
     /// Sized like the closeout engine's own git deadline rather than the default process deadline:
@@ -399,11 +404,15 @@ public sealed class StackedParentWatch(
         // platform's own merge bar never merges an un-retargeted stacked pull request, so nothing
         // automatic should answer THAT shape. Ordering across three or more levels is out of this
         // slice by design (docs/scope.md), and a park leaves the human a coherent stack.
+        int? parentPullRequestNumber = parentRun?.PullRequestNumber is { } runNumber and > 0
+            ? runNumber
+            : await TaskLinkPullRequestNumberAsync(project, parentTask, cancellationToken);
+
         if (parentMerged)
         {
             string recordedMergedInto = parentRun?.BaseBranchOr(project.BaseBranch) ?? project.BaseBranch;
             string actualMergedInto = await ResolveActualMergedIntoAsync(
-                project, childRun.TaskId, parentBranch, parentRun?.PullRequestNumber, recordedMergedInto,
+                project, childRun.TaskId, parentBranch, parentPullRequestNumber, recordedMergedInto,
                 parentRun?.OpenedAgainstBaseBranch, cancellationToken);
             if (actualMergedInto != project.BaseBranch)
             {
@@ -416,7 +425,40 @@ public sealed class StackedParentWatch(
         }
 
         return await ObserveAgainstRepositoryAsync(
-            project, parentBranch, parentMerged, parentRun?.PullRequestNumber, childRun, cancellationToken);
+            project, parentBranch, parentMerged, parentPullRequestNumber, childRun, cancellationToken);
+    }
+
+    /// <summary>
+    /// The parent's pull request number read off the parent task's own link, for a parent whose
+    /// current run recorded none: a follow-up run records a number only once it pushes, so a review
+    /// lap the merge ended first has none for life, while the task's link is the one the review
+    /// loop's own merge check watched. Trusted only where <see cref="PullRequestUrls.IsSafePullRequestUrl"/>
+    /// accepts it against the project's repository, resolved the way that merge check resolves it.
+    /// A watch built without a GitHub seam observes no host, so it never shells out to <c>gh</c>.
+    /// </summary>
+    private async Task<int?> TaskLinkPullRequestNumberAsync(
+        ProjectDetails project, TaskListItem parentTask, CancellationToken cancellationToken)
+    {
+        if (parentTask.PullRequestUrl.IsBlank())
+        {
+            return null;
+        }
+
+        Uri? repositoryUrl = project.RepositoryUrl
+            ?? (gitHubProcessRunner is null
+                ? null
+                : await new GitHubWorkItemProvider(gitHubProcessRunner).TryObserveRepositoryHostAsync(
+                    project.RepositoryPath, cancellationToken));
+        if (!PullRequestUrls.IsSafePullRequestUrl(parentTask.PullRequestUrl, repositoryUrl))
+        {
+            logger.LogInformation(
+                "Parent task {TaskId}: not reading its pull request link as the parent's head, since it is not "
+                + "a pull request in this project's repository",
+                parentTask.Id);
+            return null;
+        }
+
+        return PullRequestUrls.ParseNumber(parentTask.PullRequestUrl);
     }
 
     /// <summary>

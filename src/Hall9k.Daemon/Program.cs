@@ -274,12 +274,15 @@ builder.Services.AddSingleton<JiraRequester>(_ => JiraHttp.Requester);
 // testable against an observation rather than a real repository. A factory rather than plain
 // AddSingleton<StackedParentWatch>(), mirroring ReviewEngine's own gitProcessRunner registration
 // above: a plain constructor-injected ProcessRunner would resolve to the single short-deadline
-// instance registered below, not the ten-minute one this class's own fetches need.
+// instance registered below, not the ten-minute one this class's own fetches need. The project-scoped
+// runner goes in as its separate GitHub seam, which observes the repository host a parent task's own
+// pull request link is checked against.
 builder.Services.AddSingleton(services => new StackedParentWatch(
     services.GetRequiredService<IWorktreeManager>(),
     services.GetRequiredService<IRemoteParentReader>(),
     services.GetRequiredService<ILogger<StackedParentWatch>>(),
-    ExternalProcess.RunnerWithDeadline(StackedParentWatch.GitDeadline)));
+    ExternalProcess.RunnerWithDeadline(StackedParentWatch.GitDeadline),
+    services.GetRequiredService<ProcessRunner>()));
 // The single reader of a stacked child's REMOTE parent — the pull request another install owns
 // (task: a stacked child can stand on a pull request another install owns). Its own seam for the
 // same reason the watch has one, and one implementation behind it so nothing else in the daemon

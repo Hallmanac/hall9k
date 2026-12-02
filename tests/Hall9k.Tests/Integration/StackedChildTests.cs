@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using FluentAssertions;
+using Hall9k.Connectors.Processes;
 using Hall9k.Connectors.Worktrees;
 using Hall9k.Daemon;
 using Hall9k.Daemon.Closeout;
+using Hall9k.Daemon.Review;
 using Hall9k.Domain.Features.Connection;
 using Hall9k.Domain.Features.Project;
 using Hall9k.Domain.Features.Project.Projections;
@@ -255,6 +257,104 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
             (await query.Events.AggregateStreamAsync<TaskAggregate>(fixture.ChildTaskId, token: cts.Token))!;
         child.StackReplayUpstreamCommit.Should().Be(fixture.ParentHeadCommit,
             "the pull request's own head ref names the same boundary the deleted branch did");
+    }
+
+    /// <summary>
+    /// The shape a parent whose last review lap the merge ended before it pushed leaves behind: its
+    /// current run is a follow-up that recorded no pull request number, and the merge deleted its
+    /// branch. The parent task's own link is the pull request the review loop's merge check
+    /// watched, so its head is still readable through it, and the child is carried onto the base.
+    /// </summary>
+    [Fact]
+    public async Task A_merged_parent_whose_current_run_carries_no_number_is_observed_through_its_task_link()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        StackedFixture fixture = await SeedAsync(cts.Token, repositoryUrl: new Uri(ProjectRepository));
+        await MergeTheParentThroughANumberlessFollowUpAsync(fixture, ParentPullRequestInProjectRepository, cts.Token);
+        Git(fixture.OriginPath, $"update-ref refs/pull/{FakeStackedInspector.ParentNumber}/head {fixture.ParentHeadCommit}");
+        DeleteTheParentBranchOnOrigin(fixture);
+
+        StackedParentObservation observation = await ObserveDirectlyAsync(fixture, cts.Token);
+
+        observation.Verdict.Should().BeOneOf(
+            [StackedParentVerdict.ParentMerged, StackedParentVerdict.ParentMergedAligned],
+            "the parent task's own link names the pull request whose head GitHub keeps after the deletion");
+        observation.BoundaryCommit.Should().Be(fixture.ParentHeadCommit,
+            "that head is the boundary the deleted branch would have named");
+
+        StackedCheckpointVerdict decision = StackedCheckpointPolicy.Decide(
+            observation, StackedCheckpoint.BeforeFirstReviewCycle, rebasesSpent: 0, rebaseBudget: 12);
+        decision.Action.Should().BeOneOf(StackedCheckpointAction.Replay, StackedCheckpointAction.Proceed);
+    }
+
+    /// <summary>
+    /// The same merged parent with no head left to read anywhere: the verdict stays unresolvable,
+    /// but the observation says the parent merged, and the park does not send anyone to wait for a
+    /// push that is never coming.
+    /// </summary>
+    [Fact]
+    public async Task A_merged_parent_whose_head_cannot_be_read_anywhere_is_unresolvable_and_says_it_merged()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        StackedFixture fixture = await SeedAsync(cts.Token, repositoryUrl: new Uri(ProjectRepository));
+        await MergeTheParentThroughANumberlessFollowUpAsync(fixture, ParentPullRequestInProjectRepository, cts.Token);
+        DeleteTheParentBranchOnOrigin(fixture);
+
+        StackedParentObservation observation = await ObserveDirectlyAsync(fixture, cts.Token);
+
+        observation.Verdict.Should().Be(StackedParentVerdict.ParentUnresolvable);
+        observation.ParentHasMerged.Should().BeTrue();
+        observation.Detail.Should().Contain("the parent's pull request merged and its head could not be read");
+
+        StackedCheckpointVerdict decision = StackedCheckpointPolicy.Decide(
+            observation, StackedCheckpoint.BeforeFirstReviewCycle, rebasesSpent: 0, rebaseBudget: 12);
+        decision.Action.Should().Be(StackedCheckpointAction.Park);
+        decision.Reason.Should().ContainEquivalentOf("without that head there is no boundary to replay this branch from");
+        decision.Reason.Should().NotContain("has not pushed");
+        decision.Reason.Should().Contain("continues as a fresh task");
+    }
+
+    /// <summary>
+    /// A parent task link naming another repository is never read as the parent's head, so the
+    /// shape above with a foreign link answers exactly as it did before the link was consulted.
+    /// </summary>
+    [Fact]
+    public async Task A_parent_task_link_naming_another_repository_is_not_used()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        StackedFixture fixture = await SeedAsync(cts.Token, repositoryUrl: new Uri(ProjectRepository));
+        await MergeTheParentThroughANumberlessFollowUpAsync(
+            fixture, $"https://github.com/someone-else/elsewhere/pull/{FakeStackedInspector.ParentNumber}", cts.Token);
+        Git(fixture.OriginPath, $"update-ref refs/pull/{FakeStackedInspector.ParentNumber}/head {fixture.ParentHeadCommit}");
+        DeleteTheParentBranchOnOrigin(fixture);
+
+        StackedParentObservation observation = await ObserveDirectlyAsync(fixture, cts.Token);
+
+        observation.Verdict.Should().Be(StackedParentVerdict.ParentUnresolvable,
+            "a pull request in another repository says nothing about this project's parent branch");
+    }
+
+    /// <summary>
+    /// A project that recorded no repository URL has its host observed through the GitHub seam,
+    /// as the review loop's own merge check observes it, and the link is checked against that.
+    /// Here the observed host is another repository, so the link is refused.
+    /// </summary>
+    [Fact]
+    public async Task A_parent_task_link_is_checked_against_the_observed_host_when_no_repository_url_is_recorded()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        StackedFixture fixture = await SeedAsync(cts.Token);
+        await MergeTheParentThroughANumberlessFollowUpAsync(fixture, ParentPullRequestInProjectRepository, cts.Token);
+        Git(fixture.OriginPath, $"update-ref refs/pull/{FakeStackedInspector.ParentNumber}/head {fixture.ParentHeadCommit}");
+        DeleteTheParentBranchOnOrigin(fixture);
+        RecordingProcessRunner gitHub =
+            RecordingProcessRunner.Succeeding("{\"url\":\"https://github.com/someone-else/elsewhere\"}");
+
+        StackedParentObservation observation = await ObserveDirectlyAsync(fixture, cts.Token, gitHub.Runner);
+
+        gitHub.Calls.Should().ContainSingle().Which.Arguments.Should().Equal(["repo", "view", "--json", "url"]);
+        observation.Verdict.Should().Be(StackedParentVerdict.ParentUnresolvable,
+            "the link names x/y while the observed host is another repository");
     }
 
     /// <summary>
@@ -1395,6 +1495,72 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
         await session.SaveChangesAsync(cancellationToken);
     }
 
+    private const string ProjectRepository = "https://github.com/x/y";
+
+    private const string ParentPullRequestInProjectRepository = "https://github.com/x/y/pull/7";
+
+    /// <summary>
+    /// The parent's merge as a review lap the merge ended before it pushed leaves it: the merge
+    /// lands on the base as <see cref="MergeTheParentAsync"/> lands it, but the parent's current run
+    /// is a follow-up with no pull request event of its own, and the parent task's link is
+    /// <paramref name="parentTaskLink"/>.
+    /// </summary>
+    private async Task MergeTheParentThroughANumberlessFollowUpAsync(
+        StackedFixture fixture, string parentTaskLink, CancellationToken cancellationToken)
+    {
+        Git(fixture.RepoPath, "checkout -q main");
+        Git(fixture.RepoPath, $"-c user.name=Test -c user.email=t@t cherry-pick -x {fixture.ParentHeadCommit}");
+        Git(fixture.RepoPath, "push -q origin main");
+
+        await using IDocumentSession session = fixture.Store.LightweightSession();
+        TaskAggregate parent =
+            (await session.Events.AggregateStreamAsync<TaskAggregate>(fixture.ParentTaskId, token: cancellationToken))!;
+        TaskReopened reopened = TaskDecider.Reopen(
+            parent, fixture.ParentRunId, fixture.ParentBranch, "review feedback", FollowUpKind.ReviewFeedback,
+            automatic: true, Now, fixture.Node.OwnerId);
+        parent.Apply(reopened);
+        TaskClaimed claimed = TaskDecider.Claim(parent, fixture.Node.NodeId, fixture.Node.OwnerId, DomainId.New(), Now);
+        parent.Apply(claimed);
+        Guid followUpRunId = parent.CurrentRunId!.Value;
+        TaskCompleted completed = TaskDecider.Complete(parent, followUpRunId, parentTaskLink, Now);
+        session.Events.Append(fixture.ParentTaskId, reopened, claimed, completed);
+
+        session.Events.Append(fixture.ParentRunId, new RunSuperseded(fixture.ParentRunId, 2, Now));
+        session.Events.StartStream<RunAggregate>(followUpRunId,
+            new RunDispatched(followUpRunId, fixture.ParentTaskId, fixture.Node.NodeId, fixture.Node.OwnerId,
+                parent.LeaseGeneration, DomainId.New(), Path.GetTempPath(), fixture.ParentBranch,
+                ExecutorMode.Subscription, Now, BaseBranch: string.Empty, BaseCommit: fixture.BaseCommit),
+            new AgentSessionCompleted(followUpRunId, Now),
+            new VerificationPassed(followUpRunId, Now),
+            new PullRequestMerged(followUpRunId, Now, Now),
+            new RunCompleted(followUpRunId, Now));
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    private static void DeleteTheParentBranchOnOrigin(StackedFixture fixture)
+    {
+        Git(fixture.OriginPath, $"update-ref -d refs/heads/{fixture.ParentBranch}");
+        Git(fixture.RepoPath, "fetch --prune -q origin");
+    }
+
+    private static async Task<StackedParentObservation> ObserveDirectlyAsync(
+        StackedFixture fixture, CancellationToken cancellationToken, ProcessRunner? gitHubProcessRunner = null)
+    {
+        await using IQuerySession query = fixture.Store.QuerySession();
+        ProjectDetails project = (await query.LoadAsync<ProjectDetails>(fixture.ProjectId, cancellationToken))!;
+        TaskAggregate child =
+            (await query.Events.AggregateStreamAsync<TaskAggregate>(fixture.ChildTaskId, token: cancellationToken))!;
+        RunDetails run = (await query.LoadAsync<RunDetails>(fixture.ChildRunId, cancellationToken))!;
+        TaskListItem parentTask = (await query.LoadAsync<TaskListItem>(fixture.ParentTaskId, cancellationToken))!;
+        RunDetails parentRun = (await query.LoadAsync<RunDetails>(parentTask.CurrentRunId!.Value, cancellationToken))!;
+        parentRun.PullRequestNumber.Should().BeNull("the parent's current run carries no number of its own in this shape");
+
+        return await new StackedParentWatch(
+                fixture.Worktrees, new NoOpRemoteParentReader(), NullLogger<StackedParentWatch>.Instance,
+                gitHubProcessRunner: gitHubProcessRunner)
+            .ObserveAsync(query, project, StackedParentDeclaration.From(child), run, cancellationToken);
+    }
+
     /// <summary>
     /// The parent's merge as the semi-linear method lands it: a real merge commit on the base, so
     /// the parent's own commit keeps its SHA there. Returns the merge commit.
@@ -1486,7 +1652,7 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
     /// </summary>
     private async Task<StackedFixture> SeedAsync(
         CancellationToken cancellationToken, bool childPreApproved = false, int priorStackReplays = 0,
-        string parentBaseBranch = "", int parentCommits = 1)
+        string parentBaseBranch = "", int parentCommits = 1, Uri? repositoryUrl = null)
     {
         DocumentStore store = postgres.Store;
         NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cancellationToken);
@@ -1557,7 +1723,7 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
             priorStackReplays: priorStackReplays);
 
         var registered = Hall9k.Domain.Features.Project.Handlers.ProjectDecider.Register(
-            projectId, ownerId, DomainId.New(), $"stacked-{childTaskId:N}", repoPath, null, "main", Now);
+            projectId, ownerId, DomainId.New(), $"stacked-{childTaskId:N}", repoPath, repositoryUrl, "main", Now);
         session.Events.StartStream<ProjectAggregate>(registered.Id, registered);
 
         await session.SaveChangesAsync(cancellationToken);

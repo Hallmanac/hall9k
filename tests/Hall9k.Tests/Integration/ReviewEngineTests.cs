@@ -3039,13 +3039,14 @@ public sealed class ReviewEngineTests(PostgresFixture postgres, SeededGitOriginF
 
     /// <summary>
     /// Task: a stacked child absorbs its parent's post-delivery churn safely. The parent's branch
-    /// is gone from origin and its run recorded no pull request either, so there is no head for
-    /// this branch to be brought onto and nothing that changes that on its own. Closeout can shrug
-    /// at an unobservable sweep and ask again next time; a checkpoint is the last look before the
-    /// thing it precedes runs, so it parks instead.
+    /// is gone from origin and its run recorded no pull request, so the watch falls back to the
+    /// parent task's own link, and that pull request's head ref is missing too. There is no head
+    /// for this branch to be brought onto and nothing that changes that on its own. Closeout can
+    /// shrug at an unobservable sweep and ask again next time; a checkpoint is the last look before
+    /// the thing it precedes runs, so it parks instead.
     /// </summary>
     [Fact]
-    public async Task A_stacked_child_parks_when_its_parents_head_cannot_be_resolved_at_all()
+    public async Task A_stacked_child_parks_when_neither_its_parents_branch_nor_its_task_links_head_resolves()
     {
         using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
         DocumentStore store = postgres.Store;
@@ -3065,6 +3066,8 @@ public sealed class ReviewEngineTests(PostgresFixture postgres, SeededGitOriginF
         List<object> runEvents = [.. (await query.Events.FetchStreamAsync(fixture.RunId, token: cts.Token)).Select(e => e.Data)];
         ReviewParked parked = runEvents.OfType<ReviewParked>().Should().ContainSingle().Subject;
         parked.Reason.Should().Contain("no parent head for this branch to be brought onto");
+        parked.Reason.Should().Contain("does not exist either",
+            "the parent task's own link was read for a head once its run carried no number");
         parked.Reason.Should().Contain("h9k review resolve");
     }
 
