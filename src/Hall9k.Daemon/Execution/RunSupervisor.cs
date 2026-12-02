@@ -89,22 +89,23 @@ public sealed class RunSupervisor(
     private const int MaxLaunchHeldSpawnFailures = 5;
 
     /// <summary>
-    /// How many times in a row each run's monitor has crashed, with the last crash's exception
-    /// message. A run has an entry only while its streak is unbroken: a monitor that completes a
-    /// full poll, or ends without crashing, removes it, so transient crashes hours apart never add
-    /// up to the limit. <see cref="ReattachUnmonitoredRunsAsync"/> drops the entry of a run that is
-    /// no longer Running. In memory only, like <see cref="_launchHeldSpawnFailures"/>, so a restart
+    /// How many times each run's monitor has crashed in this daemon's lifetime, with the last
+    /// crash's exception message and whether the run's most recent monitor ended in that crash. A
+    /// monitor that completes polls before it crashes still counts: the count is never reset while
+    /// the run stays Running. <see cref="ReattachUnmonitoredRunsAsync"/> drops the entry of a run that
+    /// is no longer Running. In memory only, like <see cref="_launchHeldSpawnFailures"/>, so a restart
     /// starts every count over.
     /// </summary>
     private readonly ConcurrentDictionary<Guid, MonitorCrashes> _monitorCrashes = new();
 
     /// <summary>
-    /// The crashes in a row after which <see cref="ReattachUnmonitoredRunsAsync"/> fails a run
-    /// instead of re-attaching it, so a monitor that crashes on every attempt cannot loop forever.
+    /// The crashes after which <see cref="ReattachUnmonitoredRunsAsync"/> fails a run instead of
+    /// re-attaching it, provided its most recent monitor ended in a crash, so a monitor that keeps
+    /// crashing, on its first poll or any later one, cannot loop forever.
     /// </summary>
     internal const int MaxMonitorCrashes = 3;
 
-    private sealed record MonitorCrashes(int Count, string LastMessage);
+    private sealed record MonitorCrashes(int Count, string LastMessage, bool LatestEndWasCrash);
 
     /// <summary>
     /// Bounds the reread-and-redecide retry <see cref="CompletePreflightAsync"/> and
@@ -1204,9 +1205,8 @@ public sealed class RunSupervisor(
     /// sentinel pr-review runs it dispatched, each its task's current run, not under its task's open
     /// review lap, and with a recorded process. Alive, dead or finished is left to
     /// <see cref="MonitorAsync"/>, which already decides it from the persisted cursor. A run whose
-    /// monitor has crashed <see cref="MaxMonitorCrashes"/> times in a row, with no monitor between
-    /// those crashes completing a poll or ending normally, is failed instead so
-    /// <c>h9k task retry</c> can take it.
+    /// monitor has crashed <see cref="MaxMonitorCrashes"/> times in this daemon's lifetime, the latest
+    /// of them its most recent monitor's end, is failed instead so <c>h9k task retry</c> can take it.
     /// </summary>
     public async Task ReattachUnmonitoredRunsAsync(CancellationToken cancellationToken)
     {
@@ -1222,7 +1222,7 @@ public sealed class RunSupervisor(
         IReadOnlyList<RunDetails> candidates = [.. ownNode, .. sentinelPrReview];
 
         // A run that left Running by any other path (superseded, taken over, cancelled) is never
-        // re-attached again, so its crash streak is dropped here rather than kept for the daemon's life.
+        // re-attached again, so its crash count is dropped here rather than kept for the daemon's life.
         HashSet<Guid> runningIds = [.. candidates.Select(r => r.Id)];
         foreach (Guid crashedRunId in _monitorCrashes.Keys)
         {
@@ -1293,7 +1293,7 @@ public sealed class RunSupervisor(
         }
 
         if (_monitorCrashes.TryGetValue(runId, out MonitorCrashes? crashes)
-            && crashes.Count >= MaxMonitorCrashes)
+            && crashes.LatestEndWasCrash && crashes.Count >= MaxMonitorCrashes)
         {
             await FailRunWhoseMonitorKeepsCrashingAsync(current, processId, processStartedAt, crashes, cancellationToken);
             return false;
@@ -1325,7 +1325,7 @@ public sealed class RunSupervisor(
                 run.Id, string.Join(", ", endedPids));
         }
 
-        string reason = $"The run's monitor kept crashing ({crashes.Count} times in a row); the last crash was: {crashes.LastMessage}";
+        string reason = $"The run's monitor kept crashing ({crashes.Count} times); the last crash was: {crashes.LastMessage}";
         await FailRunAsync(run.Id, run.TaskId, reason, cancellationToken);
         _monitorCrashes.TryRemove(run.Id, out _);
     }
@@ -1512,7 +1512,6 @@ public sealed class RunSupervisor(
         CancellationToken cancellationToken, bool isDeliberateHeadlessStart = false)
     {
         bool crashed = false;
-        bool completedAPoll = false;
         try
         {
             string streamFile = RunPaths.StreamFile(runDirectory);
@@ -1683,14 +1682,6 @@ public sealed class RunSupervisor(
                     }
                 }
 
-                // A full poll without a crash ends the run's crash streak: the limit is for a
-                // monitor that crashes on every attempt, not for transient crashes hours apart.
-                if (!completedAPoll)
-                {
-                    completedAPoll = true;
-                    _monitorCrashes.TryRemove(runId, out _);
-                }
-
                 await Task.Delay(TailInterval, cancellationToken);
             }
         }
@@ -1703,19 +1694,19 @@ public sealed class RunSupervisor(
             crashed = true;
             MonitorCrashes crashes = _monitorCrashes.AddOrUpdate(
                 runId,
-                _ => new MonitorCrashes(1, exception.Message),
-                (_, previous) => new MonitorCrashes(previous.Count + 1, exception.Message));
+                _ => new MonitorCrashes(1, exception.Message, LatestEndWasCrash: true),
+                (_, previous) => new MonitorCrashes(previous.Count + 1, exception.Message, LatestEndWasCrash: true));
             logger.LogError(
-                exception, "Monitor for run {RunId} crashed ({Count}/{Max} in a row)",
+                exception, "Monitor for run {RunId} crashed ({Count}/{Max} this daemon lifetime)",
                 runId, crashes.Count, MaxMonitorCrashes);
         }
         finally
         {
-            // Ending without a crash breaks the streak too, and drops the entry so a finished run
-            // leaves nothing behind.
-            if (!crashed)
+            // A monitor that ends without crashing exempts the run from the limit until its next
+            // crash, but keeps the count: the next crash adds to it rather than starting over.
+            if (!crashed && _monitorCrashes.TryGetValue(runId, out MonitorCrashes? crashes) && crashes.LatestEndWasCrash)
             {
-                _monitorCrashes.TryRemove(runId, out _);
+                _monitorCrashes.TryUpdate(runId, crashes with { LatestEndWasCrash = false }, crashes);
             }
 
             _monitors.TryRemove(runId, out _);
