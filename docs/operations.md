@@ -1905,6 +1905,15 @@ outstanding ask is the merge itself stays under Delivered: its attention column 
 you, but moving every open pull request into needs-you would empty the group a reader scans for
 exactly that.
 
+A building row whose recorded process is gone does not need you while the daemon is running. A
+run's monitor can crash (a database timeout or outage, for example) and leave the run unwatched,
+but the running daemon re-attaches such a run on its own within one dispatch cycle: a session that
+wrote its result is completed from it and goes on to verification, and one that died without a
+result is failed with its stderr tail, so `h9k task retry` can take it. A run whose monitor keeps
+crashing is failed after a few crashes instead, with the last crash's message as its reason. So a
+row that stays "the recorded process is gone" means the daemon itself is not running: start it
+(`h9k daemon start`) and the row resolves.
+
 There is one more thing the pane can say, and it is not needs-you either: **waiting but handled**.
 A task whose blockers are all still alive, or a pull request the closeout monitor still owns the
 next move on, renders dim as its own level. It is there so you can consciously ignore it.
