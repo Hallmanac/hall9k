@@ -1532,6 +1532,380 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
     }
 
     [Fact]
+    public async Task An_unmonitored_running_run_whose_session_wrote_its_result_is_reattached_and_reaches_verification()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+
+        int processId = SpawnFakeAgent(runId, FakeAgentScript.New().Emit(AssistantLine).Emit(ResultLine).Exit(0));
+        await RecordProcessStartedAsync(store, runId, processId, cts.Token);
+        while (ProcessIsRunning(processId))
+        {
+            await Task.Delay(100, cts.Token);
+        }
+
+        ListLogger<RunSupervisor> logger = new();
+        RunSupervisor supervisor = NewSupervisor(store, node, logger: logger);
+        await supervisor.ReattachUnmonitoredRunsAsync(cts.Token);
+
+        RunDetails details = await WaitForStateAsync(store, runId, "Verifying", cts.Token);
+        details.InputTokens.Should().Be(1200, "the re-attached monitor completed the run from its result");
+        logger.Lines.Count(line => line.Contains(runId.ToString()) && line.Contains("re-attached"))
+            .Should().Be(1, "the daemon log names the run as re-attached once");
+    }
+
+    [Fact]
+    public async Task An_unmonitored_running_run_whose_session_died_without_a_result_is_failed_with_its_stderr_tail()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+
+        string runDirectory = RunPaths.GlobalDirectory(runId);
+        Directory.CreateDirectory(runDirectory);
+        await File.WriteAllTextAsync(RunPaths.StandardErrorFile(runDirectory), "fatal: the agent fell over", cts.Token);
+        int processId = 910_000 + Random.Shared.Next(10_000);
+        await AppendRunProcessStartedAsync(store, runId, processId, cts.Token);
+
+        RunSupervisor supervisor = NewSupervisor(store, node, new FakeProcessManager());
+        await supervisor.ReattachUnmonitoredRunsAsync(cts.Token);
+
+        RunDetails details = await WaitForStateAsync(store, runId, "Failed", cts.Token);
+        details.FailureReason.Should().Contain("without a result").And.Contain("fatal: the agent fell over");
+        TaskDetails task = await WaitForTaskStateAsync(store, taskId, TaskState.Failed, cts.Token);
+        task.State.Should().Be(TaskState.Failed, "h9k task retry takes a Failed task");
+    }
+
+    [Theory]
+    [InlineData("not-current")]
+    [InlineData("open-review-lap")]
+    [InlineData("no-process")]
+    [InlineData("deliberate-headless-start")]
+    public async Task The_reattach_sweep_leaves_runs_outside_its_scope_alone(string shape)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        int processId = 920_000 + Random.Shared.Next(10_000);
+        (NodeContext node, Guid runId) = shape switch
+        {
+            "not-current" => await SeedSupersededRunningRunAsync(store, processId, cts.Token),
+            "open-review-lap" => await SeedRunningReviewLapAsync(store, processId, cts.Token),
+            "no-process" => await SeedRunningRunWithoutProcessAsync(store, processId, cts.Token),
+            _ => await SeedRunningDeliberateHeadlessStartAsync(store, processId, cts.Token),
+        };
+
+        FakeProcessManager processes = new();
+        processes.MarkAlive(processId);
+        ListLogger<RunSupervisor> logger = new();
+        RunSupervisor supervisor = NewSupervisor(store, node, processes, logger);
+        try
+        {
+            await supervisor.ReattachUnmonitoredRunsAsync(cts.Token);
+
+            supervisor.IsMonitoring(runId).Should().BeFalse("the sweep must not monitor a {0} run", shape);
+            logger.Lines.Should().NotContain(line => line.Contains(runId.ToString()));
+            await Task.Delay(TimeSpan.FromSeconds(1.5), cts.Token);
+            processes.LivenessQueries.Should().NotContain(
+                query => query.ProcessId == processId, "nothing started watching the {0} run's process", shape);
+            await using IQuerySession query = store.QuerySession();
+            RunDetails run = (await query.LoadAsync<RunDetails>(runId, cts.Token))!;
+            run.State.Should().Be(RunState.Running);
+        }
+        finally
+        {
+            await RetireLeftoverRunAsync(store, runId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_second_monitor_request_for_a_monitored_run_starts_nothing()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        int processId = 930_000 + Random.Shared.Next(10_000);
+        int duplicateProcessId = processId + 1;
+        DateTimeOffset startedAt = await AppendRunProcessStartedAsync(store, runId, processId, cts.Token);
+
+        FakeProcessManager processes = new();
+        processes.MarkAlive(processId);
+        processes.MarkAlive(duplicateProcessId);
+        using CancellationTokenSource monitors = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        RunSupervisor supervisor = NewSupervisor(store, node, processes);
+        try
+        {
+            supervisor.StartMonitoring(runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, monitors.Token)
+                .Should().BeTrue();
+
+            // A second request names a different pid, so a duplicate monitor would be visible as a
+            // liveness check for it; the sweep is asked too, and must see the run as monitored.
+            supervisor.StartMonitoring(
+                    runId, RunPaths.GlobalDirectory(runId), taskId, duplicateProcessId, startedAt, monitors.Token)
+                .Should().BeFalse("the run already has a monitor");
+            await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+
+            await WaitUntilAsync(() => processes.LivenessQueries.Count(q => q.ProcessId == processId) >= 2, cts.Token);
+            processes.LivenessQueries.Should().NotContain(
+                query => query.ProcessId == duplicateProcessId, "no second monitor was started");
+        }
+        finally
+        {
+            monitors.Cancel();
+            await RetireLeftoverRunAsync(store, runId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_run_whose_monitor_crashed_fewer_times_than_the_limit_is_reattached()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        int processId = 940_000 + Random.Shared.Next(10_000);
+        DateTimeOffset startedAt = await AppendRunProcessStartedAsync(store, runId, processId, cts.Token);
+
+        FakeProcessManager processes = new();
+        processes.MarkAlive(processId);
+        CrashingProcessManager crashing = new(processes, processId, RunSupervisor.MaxMonitorCrashes - 1);
+        ListLogger<RunSupervisor> logger = new();
+        using CancellationTokenSource monitors = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        RunSupervisor supervisor = NewSupervisor(store, node, crashing, logger);
+        try
+        {
+            supervisor.StartMonitoring(runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, monitors.Token);
+            await WaitForCrashedMonitorAsync(supervisor, crashing, runId, 1, cts.Token);
+            for (int crash = 2; crash < RunSupervisor.MaxMonitorCrashes; crash++)
+            {
+                await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+                await WaitForCrashedMonitorAsync(supervisor, crashing, runId, crash, cts.Token);
+            }
+
+            await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+
+            supervisor.IsMonitoring(runId).Should().BeTrue(
+                $"{RunSupervisor.MaxMonitorCrashes - 1} crashes is under the limit, so the run is re-attached");
+            await using IQuerySession query = store.QuerySession();
+            (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Running);
+            logger.Lines.Count(line => line.Contains(runId.ToString()) && line.Contains("re-attached"))
+                .Should().Be(RunSupervisor.MaxMonitorCrashes - 1);
+            processes.TreeTerminations.Should().NotContain(termination => termination.ProcessId == processId);
+        }
+        finally
+        {
+            monitors.Cancel();
+            await RetireLeftoverRunAsync(store, runId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_run_whose_monitor_crashed_the_limit_number_of_times_is_failed_after_its_live_session_is_ended()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        int processId = 950_000 + Random.Shared.Next(10_000);
+        DateTimeOffset startedAt = await AppendRunProcessStartedAsync(store, runId, processId, cts.Token);
+
+        FakeProcessManager processes = new();
+        processes.MarkAlive(processId);
+        CrashingProcessManager crashing = new(processes, processId, RunSupervisor.MaxMonitorCrashes);
+        RunSupervisor supervisor = NewSupervisor(store, node, crashing);
+
+        supervisor.StartMonitoring(runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, cts.Token);
+        await WaitForCrashedMonitorAsync(supervisor, crashing, runId, 1, cts.Token);
+        for (int crash = 2; crash <= RunSupervisor.MaxMonitorCrashes; crash++)
+        {
+            await supervisor.ReattachUnmonitoredRunsAsync(cts.Token);
+            await WaitForCrashedMonitorAsync(supervisor, crashing, runId, crash, cts.Token);
+        }
+
+        await supervisor.ReattachUnmonitoredRunsAsync(cts.Token);
+
+        supervisor.IsMonitoring(runId).Should().BeFalse("a run at the limit is failed, not re-attached");
+        processes.TreeTerminations.Should().ContainSingle(termination => termination.ProcessId == processId)
+            .Which.Lingering.Should().Contain(processId, "the still-alive session is ended before the run is failed");
+        RunDetails details = await WaitForStateAsync(store, runId, "Failed", cts.Token);
+        details.FailureReason.Should().Contain("monitor kept crashing")
+            .And.Contain(CrashingProcessManager.MessageFor(RunSupervisor.MaxMonitorCrashes));
+        await WaitForTaskStateAsync(store, taskId, TaskState.Failed, cts.Token);
+    }
+
+    [Fact]
+    public async Task A_run_at_the_crash_limit_whose_latest_monitor_did_not_crash_is_reattached_rather_than_failed()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        DocumentStore store = postgres.Store;
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cts.Token);
+        int processId = 960_000 + Random.Shared.Next(10_000);
+        DateTimeOffset startedAt = await AppendRunProcessStartedAsync(store, runId, processId, cts.Token);
+
+        FakeProcessManager processes = new();
+        processes.MarkAlive(processId);
+        CrashingProcessManager crashing = new(processes, processId, RunSupervisor.MaxMonitorCrashes);
+        ListLogger<RunSupervisor> logger = new();
+        using CancellationTokenSource monitors = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        RunSupervisor supervisor = NewSupervisor(store, node, crashing, logger);
+        try
+        {
+            supervisor.StartMonitoring(runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, monitors.Token);
+            await WaitForCrashedMonitorAsync(supervisor, crashing, runId, 1, cts.Token);
+            for (int crash = 2; crash <= RunSupervisor.MaxMonitorCrashes; crash++)
+            {
+                await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+                await WaitForCrashedMonitorAsync(supervisor, crashing, runId, crash, cts.Token);
+            }
+
+            // What a budget retry or a launch-hold resume does: start the run's monitor again. This
+            // one ends without crashing, which is what the limit reads, not the count.
+            using (CancellationTokenSource resumed = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+            {
+                supervisor.StartMonitoring(
+                    runId, RunPaths.GlobalDirectory(runId), taskId, processId, startedAt, resumed.Token).Should().BeTrue();
+                await WaitUntilAsync(() => processes.LivenessQueries.Any(q => q.ProcessId == processId), cts.Token);
+                resumed.Cancel();
+                await WaitUntilAsync(() => !supervisor.IsMonitoring(runId), cts.Token);
+            }
+
+            await supervisor.ReattachUnmonitoredRunsAsync(monitors.Token);
+
+            supervisor.IsMonitoring(runId).Should().BeTrue("the latest monitor did not crash, so the run is re-attached");
+            processes.TreeTerminations.Should().NotContain(termination => termination.ProcessId == processId);
+            await using IQuerySession query = store.QuerySession();
+            (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Running);
+        }
+        finally
+        {
+            monitors.Cancel();
+            await RetireLeftoverRunAsync(store, runId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// Every test in this class shares one node, so a run a test leaves Running would be picked up by
+    /// a later test's sweep or adoption and skew what that test counts.
+    /// </summary>
+    private static async Task RetireLeftoverRunAsync(DocumentStore store, Guid runId, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.Append(runId, new RunFailed(runId, "test cleanup", DateTimeOffset.UtcNow));
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    private static async Task<DateTimeOffset> AppendRunProcessStartedAsync(
+        DocumentStore store, Guid runId, int processId, CancellationToken cancellationToken)
+    {
+        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.Append(runId, new RunProcessStarted(runId, processId, startedAt));
+        await session.SaveChangesAsync(cancellationToken);
+        return startedAt;
+    }
+
+    private async Task<(NodeContext Node, Guid RunId)> SeedSupersededRunningRunAsync(
+        DocumentStore store, int processId, CancellationToken cancellationToken)
+    {
+        (NodeContext node, Guid taskId, Guid staleRunId) = await SeedClaimedTaskAsync(store, cancellationToken);
+        await AppendRunProcessStartedAsync(store, staleRunId, processId, cancellationToken);
+
+        await using IDocumentSession session = store.LightweightSession();
+        TaskAggregate task = (await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cancellationToken))!;
+        var requeued = TaskDecider.Requeue(task, RequeueReason.LeaseExpired, Now);
+        task.Apply(requeued);
+        var reclaimed = TaskDecider.Claim(task, node.NodeId, node.OwnerId, DomainId.New(), Now);
+        session.Events.Append(taskId, requeued, reclaimed);
+        await session.SaveChangesAsync(cancellationToken);
+        return (node, staleRunId);
+    }
+
+    private async Task<(NodeContext Node, Guid RunId)> SeedRunningReviewLapAsync(
+        DocumentStore store, int processId, CancellationToken cancellationToken)
+    {
+        (NodeContext node, _, Guid runId) = await SeedOpenReviewLapAsync(store, cancellationToken);
+        await AppendRunProcessStartedAsync(store, runId, processId, cancellationToken);
+        return (node, runId);
+    }
+
+    private async Task<(NodeContext Node, Guid RunId)> SeedRunningRunWithoutProcessAsync(
+        DocumentStore store, int processId, CancellationToken cancellationToken)
+    {
+        (NodeContext node, Guid taskId, Guid runId) = await SeedClaimedTaskAsync(store, cancellationToken);
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.Append(runId, new InteractiveSessionStarted(
+            runId, DomainId.New(), DateTimeOffset.UtcNow, processId, Environment.MachineName,
+            SessionRoleName.For(DomainId.Short(taskId), SessionRoleName.Build)));
+        await session.SaveChangesAsync(cancellationToken);
+        return (node, runId);
+    }
+
+    private async Task<(NodeContext Node, Guid RunId)> SeedRunningDeliberateHeadlessStartAsync(
+        DocumentStore store, int processId, CancellationToken cancellationToken)
+    {
+        (NodeContext node, Guid taskId, Guid runId, _) =
+            await SeedDeliberateHeadlessStartTaskAsync(store, withTaskCommit: true, dirty: false, cancellationToken);
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.Append(runId, new InteractiveSessionStarted(
+            runId, DomainId.New(), DateTimeOffset.UtcNow, processId, Environment.MachineName,
+            SessionRoleName.For(DomainId.Short(taskId), SessionRoleName.Build)));
+        await session.SaveChangesAsync(cancellationToken);
+        return (node, runId);
+    }
+
+    private static async Task WaitForCrashedMonitorAsync(
+        RunSupervisor supervisor, CrashingProcessManager crashing, Guid runId, int crashes,
+        CancellationToken cancellationToken) =>
+        await WaitUntilAsync(() => crashing.Crashes >= crashes && !supervisor.IsMonitoring(runId), cancellationToken);
+
+    private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken cancellationToken)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(30);
+        while (!condition())
+        {
+            if (DateTimeOffset.UtcNow > deadline)
+            {
+                throw new TimeoutException("The awaited condition never held.");
+            }
+
+            await Task.Delay(50, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Throws from <see cref="IsAlive"/> for one pid a set number of times, standing in for the
+    /// database timeout that crashes a real monitor mid-tail; every other call goes to the inner fake.
+    /// </summary>
+    private sealed class CrashingProcessManager(FakeProcessManager inner, int crashingProcessId, int crashLimit)
+        : IProcessManager
+    {
+        private int _crashes;
+
+        public int Crashes => Volatile.Read(ref _crashes);
+
+        public static string MessageFor(int crash) => $"simulated monitor crash {crash}";
+
+        public SpawnedProcess Spawn(ProcessSpawnRequest request) => inner.Spawn(request);
+
+        public bool IsAlive(int processId, DateTimeOffset startedAt)
+        {
+            if (processId == crashingProcessId && Volatile.Read(ref _crashes) < crashLimit)
+            {
+                throw new InvalidOperationException(MessageFor(Interlocked.Increment(ref _crashes)));
+            }
+
+            return inner.IsAlive(processId, startedAt);
+        }
+
+        public void Terminate(int processId, DateTimeOffset startedAt) => inner.Terminate(processId, startedAt);
+
+        public IReadOnlyList<int> TerminateTree(int processId, DateTimeOffset startedAt) =>
+            inner.TerminateTree(processId, startedAt);
+
+        public IReadOnlyList<(int ProcessId, DateTimeOffset StartedAt)> SnapshotDescendants(
+            int processId, DateTimeOffset startedAt) =>
+            inner.SnapshotDescendants(processId, startedAt);
+    }
+
+    [Fact]
     public async Task Agent_dying_without_a_result_fails_run_and_task_and_releases_the_lease()
     {
         using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));

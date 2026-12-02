@@ -161,6 +161,9 @@ public sealed class DispatchLoop(
                 // (h9k review resolve) or a branch an operator just delivered interactively
                 // (h9k task deliver) re-enters the pipeline before anything else acts.
                 await supervisor.ResumeStrandedPipelinesAsync(stoppingToken);
+                // A Running run whose monitor crashed (a database timeout, say) is watched again
+                // without a restart; one whose monitor keeps crashing is failed for a retry.
+                await supervisor.ReattachUnmonitoredRunsAsync(stoppingToken);
                 // The pre-flight's own sibling to the pipeline resume above (idea 6be68ee2,
                 // finding 1, phase one): a daemon restart mid-pre-flight re-runs or adopts it,
                 // never skips it — see ResumeStrandedPreflightsAsync's own doc.
