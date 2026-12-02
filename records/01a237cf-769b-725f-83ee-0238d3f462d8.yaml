@@ -1,0 +1,53 @@
+hall9k-task-record: 1
+task-id: 01a237cf-769b-725f-83ee-0238d3f462d8
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#922
+objective: A stacked child whose local parent has merged, and whose parent's branch is gone from origin, is carried onto the project's base by the existing replay and retarget, because the watch finds the parent's head through the parent task's own pull request link when the parent's current run recorded no pull request number of its own.
+criteria:
+  - |-
+    When the parent's current run carries no pull request number (null or zero), StackedParentWatch.ObserveAsync takes the number from the parent task's own PullRequestUrl and uses that one number for both the merged-into read and the repository observation; a number the run does carry still wins. The link is used only when PullRequestUrls.IsSafePullRequestUrl accepts it against the project's repository, with the repository URL resolved the way the review loop's own merge check resolves it: the project's recorded RepositoryUrl, otherwise the host observed through the daemon's project-scoped GitHub runner. Every existing direct construction of StackedParentWatch compiles unchanged, and a watch constructed without a GitHub seam makes no gh call.
+  - An integration test seeds a project whose RepositoryUrl is recorded, and in it a Done parent whose current run is a Completed follow-up carrying PullRequestMerged and no pull request number, with the parent task's link set to a pull request in that repository, the parent branch deleted on origin, that pull request's head ref present, and a child branch holding the parent's head. ObserveAsync returns ParentMerged (or ParentMergedAligned when the child already holds the base tip). With the task-link fallback removed, the same test fails because the verdict is ParentUnresolvable.
+  - The observation from that seeded state, passed to StackedCheckpointPolicy.Decide with rebase budget left, yields Replay or Proceed, not Park.
+  - When the parent reads as merged (its task is Done and its current run is Completed) and no parent head can still be read (no usable link anywhere, or the pull request's head ref is missing too), the verdict stays ParentUnresolvable and the observation records that the parent merged. Its detail says that the parent's pull request merged and its head could not be read. The checkpoint's park text says the same, says that without that head there is no boundary to replay this branch from, does not say that the parent may still push its branch, and keeps the existing sentence that work belonging on another base continues as a fresh task. A test asserts this, and the existing not-yet-pushed wording (asserted by StackedCheckpointPolicyTests.A_parent_head_that_cannot_be_resolved_at_all_parks) still holds for a parent that has not merged.
+  - |-
+    A parent task link that names another repository is not used: the seeded state of the second criterion, with the task link naming a different repository from the recorded RepositoryUrl, yields the verdict ParentUnresolvable, as it does today.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/d3f462d8-a-stacked-child-whose-local-pa
+published: 2026-12-02 17:49:28Z
+context: |-
+  ## Why
+
+  A teammate on 0.20.1 reported a stacked child parking on "no parent head for this branch to be brought onto" after its parent merged and GitHub auto-deleted the parent's branch; `h9k review resolve --merge-ready` re-parks on the same text. The full investigation, with the evidence from the replicated records, is in the project home at `notes/stacked-parent-deleted-2026-11-25/report.md`. Fix 1 and Fix 2 there are this task; read its Options A to C as the out-of-scope list.
+
+  ## Cause (cited at 0bacd8771)
+
+  - `src/Hall9k.Daemon/Closeout/StackedParentWatch.cs:336` loads only the parent task's `CurrentRunId` as `RunDetails`, and `:395` and `:408` pass `parentRun?.PullRequestNumber` to `ResolveActualMergedIntoAsync` and `ObserveAgainstRepositoryAsync`.
+  - A follow-up run records a pull request number only on `PullRequestOpened`, `PullRequestUpdated`, or `PullRequestRecordedOnFailedRun` (see `RunDetails`), so a review lap that the merge ended before it pushed has none for life.
+  - With the branch gone, the pull-request-head fallback at `:698` needs a number, so it is skipped, and the return at `:745-748` gives ParentUnresolvable before either merged verdict is considered. `src/Hall9k.Daemon/Review/StackedCheckpointPolicy.cs:110` then parks with text that suggests waiting for a push or abandoning the task.
+  - The existing test `StackedChildTests.A_merged_parent_whose_branch_is_already_gone_is_still_observed_through_its_pull_request_head` covers the same shape when the parent run does carry a number; it is the fixture to extend. Its `SeedAsync` registers the project with a null `RepositoryUrl` (`StackedChildTests.cs:1560`), so the new test records one (criterion 2) to stay hermetic.
+
+  ## Why the task-level link is safe to use
+
+  - The review loop's merge check on a follow-up reads `context.Task.PullRequestUrl` (`ReviewEngine.TryShortCircuitOnMergedPullRequestAsync`), and closeout's missing-run sweep reads `task.PullRequestUrl` too, so a merged parent whose run has no number had its merge observed against that same link.
+  - At 0bacd8771 nothing rewrites a Done task's link: `TaskListItem` sets `PullRequestUrl` only on `TaskCompleted` (which `TaskDecider.Complete` admits from Claimed, Blocked, or a pr-review follow-through, never Done) and on `TaskResolved` (Failed only). Confirm this still holds when building.
+  - `IsSafePullRequestUrl` is the same check closeout and the review loop make before trusting a task's link. It passes any well-formed link when the repository URL is null, which is why criterion 1 names how the repository URL is resolved.
+
+  ## Constraints
+
+  - Never retarget on "the branch is gone" alone: a gone branch can also mean an abandoned parent or one merged elsewhere. The number feeds the existing live merged-into read, so a parent that merged into a branch other than the project's base still parks as merged elsewhere.
+  - The fallback is not gated on the parent having merged. That matches what a run-level number already does today, and it also covers the window Decisions Log #186 names, where GitHub deletes the branch at the merge before any sweep records it. The origin branch, when present, is still read first.
+  - `StackedCheckpointPolicy.Decide` is a pure function of the observation, so the merged-parent wording needs the observation to carry that the parent merged. A further optional parameter on the positional `StackedParentObservation` (defaulting to false, after `MergedIntoBranch`) keeps the factories and the direct constructions in `StackedCheckpointPolicyTests` compiling. The policy must not branch on `Detail` text.
+  - The merged-parent park keeps the `TheBaseThisRunWatchesIsFrozen` sentence. In that residual state no resolve and no hand rebase changes what the watch reads (it returns before looking at the child's branch), so a fresh task is the one remaining path, and a park always names the lever out. What it drops is the not-yet-pushed paragraph.
+  - The watch's only `ProcessRunner` today is its git seam, which is not project-scoped. Observing the host must go through the daemon's project-scoped GitHub runner (`Program.cs:250-262`), as `ReviewEngine` and `CloseoutEngine` already do, either by adding the read to `IRemoteParentReader` (already built over that runner in `Program.cs:287-288`) or by an optional runner parameter placed after `gitProcessRunner` and bound in the existing factory (`Program.cs:278-282`). A watch built without it observes no host, so the existing test constructions never shell out to a real `gh`.
+  - `ReviewEngineTests.A_stacked_child_parks_when_its_parents_head_cannot_be_resolved_at_all` seeds a parent task that carries a link (`https://github.com/acme/widgets/pull/41`) while its run carries no number, so after this change it reaches the missing-head wording rather than the no-link wording and still passes on the shared suffix it asserts. Clear that seed's task link, or retitle the test to the shape it now covers.
+  - Closeout reads the same watch (`CloseoutEngine` calls `ObserveAsync`), so the retarget closeout records for a child is fixed by the same change; no closeout edit is expected.
+  - The remote-parent arm (`ObserveRemoteParentAsync`) is unchanged apart from sharing the merged-parent wording if it reaches the same ParentUnresolvable return.
+
+  ## Shape
+
+  One task, not stacked, based on main. Out of scope: letting a merged parent reach ParentMergedAligned without its head, a durable aligned stack assessment, and a sweep of other `CurrentRunId` readers of the pull request number (report Options A to C).
