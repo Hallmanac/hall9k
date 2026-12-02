@@ -99,6 +99,15 @@ public static class StackedCheckpointPolicy
         // staleness has a second reader. Parking here instead would park a run for a transient.
         StackedParentVerdict.Unobservable => Proceed(observation.Detail),
 
+        // A parent that merged is not about to push anything, so waiting is no path. With its head
+        // unreadable there is no boundary to drop its commits at, and the watch returns before it
+        // ever reads this branch, so no resolve or hand rebase changes what the next look sees.
+        StackedParentVerdict.ParentUnresolvable when observation.ParentHasMerged => Park(
+            $"This branch is stacked on {observation.ParentBranch} and {observation.Detail}. Without that head "
+            + $"there is no boundary to replay this branch from, so the rebase owed before {checkpoint.Describe()} "
+            + "cannot run, and with the parent already merged, waiting will not supply one."
+            + TheBaseThisRunWatchesIsFrozen),
+
         // No parent head exists to be brought onto, and no later sweep finds one this look missed.
         // Parked rather than proceeded precisely because it is stable: the child is building on a
         // branch nobody can point at, and the honest thing is to say so before its reviewers or the

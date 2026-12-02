@@ -79,6 +79,30 @@ public sealed class StackedCheckpointPolicyTests
             + "named as a path rather than only unstacking a branch whose parent is about to deliver");
     }
 
+    /// <summary>
+    /// A merged parent whose head can no longer be read is not a parent about to push, so the park
+    /// must not send the human to wait for one. It names why nothing can be replayed and keeps the
+    /// fresh-task path, which is the one lever left once no resolve changes what the watch reads.
+    /// </summary>
+    [Fact]
+    public void A_merged_parent_whose_head_cannot_be_read_parks_without_suggesting_a_push_is_coming()
+    {
+        StackedCheckpointVerdict verdict = Decide(StackedParentObservation.ParentUnresolvable(
+            ParentBranch,
+            "the parent's pull request merged and its head could not be read: origin has no branch "
+            + "task/parent-slice and the parent's records carry no pull request whose head could be fetched instead",
+            parentHasMerged: true));
+
+        verdict.Action.Should().Be(StackedCheckpointAction.Park);
+        verdict.Reason.Should().Contain("the parent's pull request merged and its head could not be read");
+        verdict.Reason.Should().ContainEquivalentOf("without that head there is no boundary to replay this branch from");
+        verdict.Reason.Should().NotContain("has not pushed",
+            "a merged parent's branch is gone for good, so waiting for its push is not a path");
+        verdict.Reason.Should().NotContain("wait for that push");
+        verdict.Reason.Should().Contain("Work that belongs on another base continues as a fresh task",
+            "a park always names the lever out, and here a fresh task is the one left");
+    }
+
     [Fact]
     public void A_parent_that_can_no_longer_deliver_parks_instead_of_being_followed()
     {
