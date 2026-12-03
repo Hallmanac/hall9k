@@ -965,7 +965,10 @@ public sealed class StackedChildTests(PostgresFixture postgres) : IClassFixture<
         run.State.Should().Be(RunState.CloseoutParked);
         run.ParkedReason.Should().Contain("can no longer reach even Delivered")
             .And.Contain("never delivered a pull request that can merge")
-            .And.Contain("h9k pr resolve");
+            .And.Contain("and then hand this one back with h9k pr resolve.");
+        run.ParkedReason.Should().NotContain("h9k pr resolve for one whose own pull request closed unmerged",
+            "a bare follow-up only pushes to the pull request that closed, so reopening it comes first");
+        run.ParkedReason.Should().Contain("reopen that pull request first");
         run.ParkedReason.Should().Contain("does not move it onto another base",
             "a follow-up carries the base its previous run recorded, so handing this back after a hand "
             + "retarget brings this same park straight back — the park says so rather than naming a lever "

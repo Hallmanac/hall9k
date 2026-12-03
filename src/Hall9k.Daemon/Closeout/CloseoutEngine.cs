@@ -4429,9 +4429,10 @@ public sealed class CloseoutEngine(
             await ParkAsync(
                 session, run,
                 $"This is a stacked pull request and {observation.Detail}. If that parent should live after "
-                + "all, put it back on its feet first — h9k task retry for one that ended Failed, h9k pr resolve "
-                + "for one whose own pull request closed unmerged, nothing for an abandoned one — and then hand "
-                + "this one back with h9k pr resolve. Otherwise this pull request is yours to land or close: "
+                + "all, put it back on its feet first (h9k task retry for one that ended Failed; for one whose own "
+                + "pull request closed unmerged, reopen that pull request first and, when the parent is a task of "
+                + "this install's, then run h9k pr resolve on it; nothing for an abandoned one), and then hand this "
+                + "one back with h9k pr resolve. Otherwise this pull request is yours to land or close: "
                 + "handing it back does not move it onto another base, because a run carries the base it was "
                 + "dispatched against and a claimed task's stacked edge cannot be revised, so work that belongs "
                 + "on the project's base continues as a fresh, unstacked task.",

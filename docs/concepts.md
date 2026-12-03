@@ -688,11 +688,15 @@ What the edge changes, and nothing else does:
   checkpoint rebase and a child with a pull request open parks instead of being retargeted. Either
   way the park names which door the parent took and leaves the branch exactly as it was, because
   what happens next is a decision: put the parent back on its feet (`h9k task retry` for one that
-  ended `Failed`, `h9k pr resolve` for one whose pull request closed unmerged) and hand the child
-  back, or abandon the child with its parent. What no resolve does is move a run onto a different
-  base — the base a run watches is frozen when it is dispatched and a claimed task's stacked edge
-  cannot be revised, so work that belongs on the project's base continues as a fresh, unstacked
-  task rather than in this run. It is the same "is this blocker dead" rule the board already uses
+  ended `Failed`; for one whose pull request closed unmerged, reopen that pull request first and, when
+  the parent is a task of this install's, then run `h9k pr resolve` on it) and hand the child back, or
+  abandon the child with its parent. A bare `h9k pr resolve` on a parent whose pull request is still
+  closed only pushes to that closed pull request, which is why the parent's own row names
+  `h9k task abandon` instead (the closed-unmerged row in
+  [what "needs you" means](operations.md#what-needs-you-means)). What no resolve does is move a run
+  onto a different base — the base a run watches is frozen when it is dispatched and a claimed
+  task's stacked edge cannot be revised, so work that belongs on the project's base continues as a
+  fresh, unstacked task rather than in this run. It is the same "is this blocker dead" rule the board already uses
   to hold a dependent visibly rather than unblock it silently, asked one bar lower for a stacked
   edge.
 - **A parent that merged somewhere other than the base branch parks the child**, base untouched.
