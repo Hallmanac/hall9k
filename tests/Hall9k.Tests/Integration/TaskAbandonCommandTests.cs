@@ -7,13 +7,17 @@ using Hall9k.Domain.Features.Owner;
 using Hall9k.Domain.Features.Project;
 using Hall9k.Domain.Features.Project.Projections;
 using Hall9k.Domain.Features.Replication;
+using Hall9k.Domain.Features.Run;
+using Hall9k.Domain.Features.Run.Projections;
 using Hall9k.Domain.Features.Tasks;
 using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Features.Tasks.Handlers;
+using Hall9k.Domain.Features.Tasks.Projections;
 using Hall9k.Domain.Infrastructure.Bootstrap;
 using Hall9k.Domain.Infrastructure.Ids;
 using Hall9k.Domain.Shared.Exceptions;
 using Hall9k.Domain.Shared.ValueObjects;
+using Hall9k.Tests.Cli;
 using Hall9k.Tests.Fakes;
 using Hall9k.Tests.TestSupport;
 using Marten;
@@ -194,6 +198,157 @@ public sealed class TaskAbandonCommandTests : IClassFixture<PostgresFixture>, IA
             session, new TaskAbandonCommand.Settings { Id = taskId.ToString(), Reason = "tidying" }, new FakeLedgerChainReader(TrustChain.Empty));
 
         await act.Should().ThrowAsync<DomainBusinessRuleException>().WithMessage("*owner is unknown*assignee*");
+    }
+
+    [Fact]
+    public async Task A_done_task_whose_pull_request_closed_without_merging_is_abandoned_and_leaves_the_needs_you_rows()
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        (string myRoot, BootstrapContext context) = await EstablishOwnRootAsync(session);
+        Guid taskId = await SeedDoneTaskAsync(context, myRoot, RunDetails.PullRequestClosedWithoutMerge);
+
+        int exitCode = await RunAsync(
+            session,
+            new TaskAbandonCommand.Settings { Id = taskId.ToString(), Reason = "The change is not wanted." },
+            new FakeLedgerChainReader(TrustChain.Empty));
+
+        exitCode.Should().Be(ExitCodes.Ok);
+        IReadOnlyList<object> events = [.. (await session.Events.FetchStreamAsync(taskId, token: CancellationToken.None))
+            .Select(e => e.Data)];
+        events.OfType<TaskAbandoned>().Single().Reason.Should().Be("The change is not wanted.");
+        events.OfType<TaskHolderReleased>().Should().ContainSingle(
+            "closeout's closed-pull-request path never released the holder, so walking away does");
+
+        await using IDocumentSession reader = _postgres.Store.LightweightSession();
+        TaskListItem item = (await reader.LoadAsync<TaskListItem>(taskId, CancellationToken.None))!;
+        RunDetails? run = await reader.LoadAsync<RunDetails>(item.CurrentRunId ?? Guid.Empty, CancellationToken.None);
+        item.State.Should().Be(TaskState.Abandoned);
+        StatusFixtures.Compose(item, run).Attention.NeedsYou.Should().BeFalse(
+            "an abandoned task is archived, not a needs-you row");
+    }
+
+    [Fact]
+    public async Task A_done_task_whose_pull_request_closed_without_merging_abandons_without_a_reason()
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        (string myRoot, BootstrapContext context) = await EstablishOwnRootAsync(session);
+        Guid taskId = await SeedDoneTaskAsync(context, myRoot, RunDetails.PullRequestClosedWithoutMerge);
+
+        int exitCode = await RunAsync(
+            session, new TaskAbandonCommand.Settings { Id = taskId.ToString() }, new FakeLedgerChainReader(TrustChain.Empty));
+
+        exitCode.Should().Be(ExitCodes.Ok);
+        (await session.Events.FetchStreamAsync(taskId, token: CancellationToken.None))
+            .Select(e => e.Data).OfType<TaskAbandoned>().Single().Reason.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("merged")]
+    [InlineData("ended without a merge, not recorded closed")]
+    [InlineData("no pull request")]
+    public async Task Every_other_done_task_is_still_refused_as_already_done(string shape)
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        (string myRoot, BootstrapContext context) = await EstablishOwnRootAsync(session);
+        Guid taskId = shape switch
+        {
+            "merged" => await SeedDoneTaskAsync(context, myRoot, failureReason: null, runState: RunState.Completed),
+            "no pull request" => await SeedDoneTaskAsync(context, myRoot, failureReason: null, pullRequestUrl: null),
+            _ => await SeedDoneTaskAsync(context, myRoot, failureReason: "The agent session crashed."),
+        };
+
+        Func<Task> act = () => RunAsync(
+            session, new TaskAbandonCommand.Settings { Id = taskId.ToString(), Reason = "tidying" }, new FakeLedgerChainReader(TrustChain.Empty));
+
+        await act.Should().ThrowAsync<DomainConflictException>().WithMessage("*already Done*");
+        (await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: CancellationToken.None))!
+            .State.Should().Be(TaskState.Done);
+    }
+
+    [Fact]
+    public async Task An_abandoned_task_whose_pull_request_closed_without_merging_is_refused_a_second_abandon()
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        (string myRoot, BootstrapContext context) = await EstablishOwnRootAsync(session);
+        Guid taskId = await SeedDoneTaskAsync(context, myRoot, RunDetails.PullRequestClosedWithoutMerge);
+        FakeLedgerChainReader chainReader = new(TrustChain.Empty);
+        await RunAsync(session, new TaskAbandonCommand.Settings { Id = taskId.ToString(), Reason = "walked away" }, chainReader);
+
+        await using IDocumentSession again = _postgres.Store.LightweightSession();
+        Func<Task> act = () => RunAsync(again, new TaskAbandonCommand.Settings { Id = taskId.ToString(), Reason = "again" }, chainReader);
+
+        await act.Should().ThrowAsync<DomainConflictException>().WithMessage("*already Abandoned*");
+    }
+
+    [Fact]
+    public async Task Another_owners_closed_unmerged_done_task_is_refused_without_the_override_and_abandoned_with_it()
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        FakeLedgerChainReader chainReader = await OwnerRoleChainAsync(session, MembershipRole.Owner);
+        BootstrapContext context = await NodeBootstrap.EnsureAsync(session, CancellationToken.None);
+        Guid taskId = await SeedDoneTaskAsync(
+            context, OtherRoot, RunDetails.PullRequestClosedWithoutMerge, holderNodeId: DomainId.New());
+
+        Func<Task> plain = () => RunAsync(
+            session, new TaskAbandonCommand.Settings { Id = taskId.ToString(), Reason = "tidying" }, chainReader);
+        await plain.Should().ThrowAsync<DomainBusinessRuleException>().WithMessage("*only that owner's nodes may act on it*");
+        (await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: CancellationToken.None))!
+            .State.Should().Be(TaskState.Done);
+
+        await using IDocumentSession overriding = _postgres.Store.LightweightSession();
+        int exitCode = await RunAsync(
+            overriding,
+            new TaskAbandonCommand.Settings { Id = taskId.ToString(), Holder = OtherRoot[..8], Reason = "Their pull request was closed." },
+            chainReader);
+
+        exitCode.Should().Be(ExitCodes.Ok);
+        TaskAbandoned abandoned = (await overriding.Events.FetchStreamAsync(taskId, token: CancellationToken.None))
+            .Select(e => e.Data).OfType<TaskAbandoned>().Single();
+        abandoned.OnBehalfOfOwnerRootFingerprint.Should().Be(OtherRoot);
+    }
+
+    /// <summary>
+    /// A Done task claimed by <paramref name="holderNodeId"/> (this node by default) whose current
+    /// run ended in <paramref name="runState"/> with <paramref name="failureReason"/> recorded, the
+    /// shape closeout leaves behind once it has observed (or failed to observe) the pull request.
+    /// </summary>
+    private async Task<Guid> SeedDoneTaskAsync(
+        BootstrapContext context,
+        string ownerRoot,
+        string? failureReason,
+        RunState? runState = null,
+        string? pullRequestUrl = "https://github.com/acme/widgets/pull/24",
+        Guid? holderNodeId = null)
+    {
+        Guid projectId = await SeedProjectAsync();
+        Guid taskId = DomainId.New();
+        Guid runId = DomainId.New();
+        Guid ownerId = ownerRoot == OtherRoot ? DomainId.New() : context.OwnerId;
+        TaskAdded added = TaskDecider.Add(
+            taskId, projectId, "Close me out", ["done"], TaskType.Chore, null, null, null, Now, ownerId);
+        TaskAggregate task = new();
+        task.Apply(added);
+        TaskPublished published = TaskDecider.Publish(task, TaskDependencyGraph.Empty, Now, ownerId);
+        task.Apply(published);
+        TaskAssigned assigned = TaskDecider.Assign(task, ownerId, [], Now, ownerId, assignedOwnerRootFingerprint: ownerRoot);
+        task.Apply(assigned);
+        TaskClaimed claimed = TaskDecider.Claim(
+            task, holderNodeId ?? context.NodeId, ownerId, runId, Now, ownerRootFingerprint: ownerRoot);
+        task.Apply(claimed);
+        TaskCompleted completed = TaskDecider.Complete(task, runId, pullRequestUrl, Now);
+
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        session.Events.StartStream<TaskAggregate>(taskId, added, published, assigned, claimed, completed);
+        session.Store(new RunDetails
+        {
+            Id = runId,
+            TaskId = taskId,
+            State = runState ?? RunState.Failed,
+            FailureReason = failureReason,
+            PullRequestUrl = pullRequestUrl,
+        });
+        await session.SaveChangesAsync(CancellationToken.None);
+        return taskId;
     }
 
     private async Task AssertAbandonsAsOwnActAsync(IDocumentSession session, Guid taskId)

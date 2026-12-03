@@ -3253,10 +3253,27 @@ public static class TaskDecider
     /// The walk-away ending, from any non-terminal state — including Failed, where it is
     /// one of the three exits (retry, resolve, abandon; Decisions Log #27): "ended in
     /// failure" is only true when a human walks away, and that is what Abandoned means.
+    /// <para>
+    /// One terminal shape is accepted too: a Done task whose pull request was closed without
+    /// merging. Its run recorded the closure, the status composer deliberately does not read it
+    /// as finished, and no other lever moves it (retry and resolve take only Failed, a reopen
+    /// would push to a pull request nobody can merge), so walking away is the honest ending.
+    /// </para>
     /// </summary>
-    public static TaskAbandoned Abandon(TaskAggregate task, string? reason, DateTimeOffset abandonedAt, Guid abandonedByOwnerId)
+    /// <param name="pullRequestClosedUnmerged">
+    /// Whether the task's current run recorded its pull request closed without merging
+    /// (<c>RunDetails.FailureReason</c> is <c>RunDetails.PullRequestClosedWithoutMerge</c>). The
+    /// aggregate never records closeout, so the caller reads it from the run, the same way
+    /// <see cref="SetPreApproved"/> is handed its closeout fact. Read only for a Done task.
+    /// </param>
+    public static TaskAbandoned Abandon(
+        TaskAggregate task,
+        string? reason,
+        DateTimeOffset abandonedAt,
+        Guid abandonedByOwnerId,
+        bool pullRequestClosedUnmerged = false)
     {
-        if (task.State.IsTerminal)
+        if (task.State.IsTerminal && !(task.State == TaskState.Done && pullRequestClosedUnmerged))
         {
             throw new DomainConflictException($"Task {task.Id} is already {task.State.Value}.");
         }
