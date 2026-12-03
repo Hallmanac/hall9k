@@ -1297,16 +1297,36 @@ public sealed class AttentionSurfaceTests
         closed.FailureReason = RunDetails.PullRequestClosedWithoutMerge;
         closed.PullRequestUrl = "https://github.com/x/y/pull/24";
 
-        TaskStatusRow row = StatusFixtures.Compose(
-            StatusFixtures.Task(TaskState.Done, runId, "https://github.com/x/y/pull/24"), closed);
+        TaskListItem task = StatusFixtures.Task(TaskState.Done, runId, "https://github.com/x/y/pull/24");
+
+        TaskStatusRow row = StatusFixtures.Compose(task, closed);
 
         row.State.Should().Be(LifecycleState.Delivered, "closeout ended, but not the way Done claims");
         row.Attention.NeedsYou.Should().BeTrue();
         row.Attention.Cause.Should().Contain("without a merge being observed").And.Contain(closed.FailureReason,
             "the closure is quoted from the record that observed it, not inferred from the run state");
-        row.Attention.Lever.Should().Be(closed.PullRequestUrl,
-            "a follow-up run onto a closed pull request's branch rejoins no watch, so the pull "
-            + "request itself is the next act");
+        row.Attention.Lever.Should().Be($"h9k task abandon {TaskListCommand.ShortId(task.Id)} --reason \"…\"",
+            "a follow-up run onto a closed pull request's branch rejoins no watch, and the closed pull "
+            + "request moves nothing, so walking away is what clears the row");
+    }
+
+    /// <summary>
+    /// The closed-unmerged lever is the one TaskDecider.Abandon accepts for a Done task, and a
+    /// pr-review task reaches it the same way, so its type does not send it back to the URL.
+    /// </summary>
+    [Fact]
+    public void A_pr_review_task_whose_pull_request_closed_without_merging_is_also_walked_away_from()
+    {
+        Guid runId = DomainId.New();
+        RunDetails closed = StatusFixtures.Run(runId, RunState.Failed, sessionProcessId: null, pullRequestNumber: 24);
+        closed.FailureReason = RunDetails.PullRequestClosedWithoutMerge;
+        closed.PullRequestUrl = "https://github.com/x/y/pull/24";
+        TaskListItem task = StatusFixtures.Task(
+            TaskState.Done, runId, "https://github.com/x/y/pull/24", type: TaskType.PrReview);
+
+        TaskStatusRow row = StatusFixtures.Compose(task, closed);
+
+        row.Attention.Lever.Should().Be($"h9k task abandon {TaskListCommand.ShortId(task.Id)} --reason \"…\"");
     }
 
     /// <summary>
@@ -1328,12 +1348,13 @@ public sealed class AttentionSurfaceTests
         closed.FailureReason = RunDetails.PullRequestClosedWithoutMerge;
         closed.PullRequestUrl = "https://github.com/x/y/pull/24";
 
-        TaskStatusRow row = StatusFixtures.Compose(
-            StatusFixtures.Task(TaskState.Done, runId, "https://github.com/x/y/pull/24"), closed);
+        TaskListItem task = StatusFixtures.Task(TaskState.Done, runId, "https://github.com/x/y/pull/24");
+
+        TaskStatusRow row = StatusFixtures.Compose(task, closed);
 
         row.Attention.Cause.Should().Contain("nothing is watching this pull request any more")
             .And.NotContain("still eligible for closeout's merge observation");
-        row.Attention.Lever.Should().Be(closed.PullRequestUrl);
+        row.Attention.Lever.Should().Be($"h9k task abandon {TaskListCommand.ShortId(task.Id)} --reason \"…\"");
     }
 
     /// <summary>
