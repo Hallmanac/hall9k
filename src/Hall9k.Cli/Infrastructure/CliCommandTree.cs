@@ -2068,7 +2068,10 @@ public static class CliCommandTree
                 .WithDescription(
                     "Abandon a task (terminal; releases any lease). Reaches every non-terminal state, drafts "
                     + "and published tasks included — walking away from an idea you have stopped believing in "
-                    + "is the same act as walking away from a run that failed. This is the task-level "
+                    + "is the same act as walking away from a run that failed. One terminal state is reachable "
+                    + "too: a Done task whose pull request was closed without merging (its run recorded the "
+                    + "closure), which reads Delivered and needs-you until someone walks away from it; every "
+                    + "other Done task, and an Abandoned one, is refused. This is the task-level "
                     + "walk-away; it does not itself kill a live headless process — h9k run kill is the "
                     + "run-level stop, for ending a live session while keeping the task open. Another owner's "
                     + "task is theirs to end, so this refuses unless your node's owner may act on it; an "
@@ -2076,6 +2079,7 @@ public static class CliCommandTree
                     + "and saying why with --reason (both required together; the word unknown names a task "
                     + "whose owner this node cannot resolve), recorded on the event.")
                 .WithExample("task", "abandon", "28b19893", "--reason", "\"Superseded by the noun-first CLI work\"")
+                .WithExample("task", "abandon", "28b19893", "--reason", "\"The pull request was closed; the change is not wanted\"")
                 .WithExample("task", "abandon", "28b19893", "--holder", "Casey", "--reason", "\"Casey asked for this card to be closed\"");
             task.AddCommand<TaskRetryCommand>("retry")
                 .WithDescription(

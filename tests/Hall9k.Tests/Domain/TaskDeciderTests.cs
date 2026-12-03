@@ -1894,6 +1894,50 @@ public sealed class TaskDeciderTests
     }
 
     [Fact]
+    public void Abandon_accepts_a_done_task_whose_pull_request_closed_without_merging()
+    {
+        TaskAggregate task = DoneTask("https://github.com/x/y/pull/7");
+
+        TaskAbandoned abandoned = TaskDecider.Abandon(
+            task, "the change is not wanted", Now, Owner, pullRequestClosedUnmerged: true);
+        task.Apply(abandoned);
+
+        abandoned.Reason.Should().Be("the change is not wanted");
+        task.State.Should().Be(TaskState.Abandoned);
+    }
+
+    [Fact]
+    public void Abandon_of_a_closed_unmerged_done_task_leaves_the_reason_optional()
+    {
+        TaskAggregate task = DoneTask("https://github.com/x/y/pull/7");
+
+        TaskAbandoned abandoned = TaskDecider.Abandon(task, null, Now, Owner, pullRequestClosedUnmerged: true);
+
+        abandoned.Reason.Should().BeNull();
+    }
+
+    [Fact]
+    public void Abandon_still_refuses_a_done_task_whose_pull_request_was_not_recorded_closed()
+    {
+        TaskAggregate task = DoneTask("https://github.com/x/y/pull/7");
+
+        Action act = () => TaskDecider.Abandon(task, "walked away", Now, Owner, pullRequestClosedUnmerged: false);
+
+        act.Should().Throw<DomainConflictException>().WithMessage("*already Done*");
+    }
+
+    [Fact]
+    public void Abandon_still_refuses_an_abandoned_task_even_with_a_closed_pull_request()
+    {
+        TaskAggregate task = DoneTask("https://github.com/x/y/pull/7");
+        task.Apply(TaskDecider.Abandon(task, "walked away", Now, Owner, pullRequestClosedUnmerged: true));
+
+        Action act = () => TaskDecider.Abandon(task, "again", Now, Owner, pullRequestClosedUnmerged: true);
+
+        act.Should().Throw<DomainConflictException>().WithMessage("*already Abandoned*");
+    }
+
+    [Fact]
     public void Reopen_of_done_task_queues_a_follow_up_on_the_pull_request_branch()
     {
         TaskAggregate task = DoneTask("https://github.com/x/y/pull/7");

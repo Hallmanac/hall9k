@@ -71,7 +71,14 @@ public sealed class TaskAbandonCommand : Hall9kAsyncCommand<TaskAbandonCommand.S
             session, task, context, "abandon", settings.Holder, settings.Reason, chainReader, keyStore, cancellationToken);
         DateTimeOffset abandonedAt = DateTimeOffset.UtcNow;
         bool releasesHolder = task.HolderNodeId == context.NodeId;
-        TaskAbandoned abandoned = TaskDecider.Abandon(task, settings.Reason, abandonedAt, context.OwnerId);
+        // The one Done task abandon accepts is one whose pull request closed without merging, and
+        // that closure is recorded on the run stream, never the task's, so it is read from there.
+        bool pullRequestClosedUnmerged = task.State == TaskState.Done
+            && task.CurrentRunId is { } doneRunId
+            && (await session.LoadAsync<RunDetails>(doneRunId, cancellationToken))?.FailureReason
+                == RunDetails.PullRequestClosedWithoutMerge;
+        TaskAbandoned abandoned = TaskDecider.Abandon(
+            task, settings.Reason, abandonedAt, context.OwnerId, pullRequestClosedUnmerged);
         if (ownerDecision.Outcome == TaskOwnerOverrideOutcome.Override)
         {
             abandoned = abandoned with
