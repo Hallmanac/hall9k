@@ -1,0 +1,44 @@
+hall9k-task-record: 1
+task-id: 01a23c87-480e-7297-ad76-ea2c4829ba13
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#925
+objective: A Done task whose pull request was closed without merging can be walked away from with h9k task abandon, and its attention row names that command as the way to clear it.
+criteria:
+  - |-
+    `h9k task abandon <id>` succeeds on a Done task whose current run recorded that its pull request closed without merging (the run's failure reason is `RunDetails.PullRequestClosedWithoutMerge`). The task ends Abandoned, the reason passed with `--reason` is recorded on the abandon event (`--reason` stays optional, as it is for every other abandon), and the task no longer appears as a needs-you row in `h9k status` on the node that ran the command.
+  - |-
+    `h9k task abandon` still refuses, with the existing "already Done" refusal, every other Done task: one whose pull request merged, one whose run ended without a merge observed but whose pull request was not recorded closed, and one with no pull request at all. It still refuses an Abandoned task.
+  - |-
+    The ownership check `h9k task abandon` applies today (`TaskOwnerGuard`, including the `--holder` override) applies unchanged to the newly accepted case: another owner's closed-unmerged Done task is refused without the override.
+  - The attention row for a Done task whose current run recorded its pull request closed without merging names `h9k task abandon <id> --reason "…"` as its lever (with the ellipsis character, as the composer's other levers write it), where `<id>` is the short id the row already prints for its other levers, instead of the closed pull request's URL. Rows for every other Done task without an observed merge keep the lever they show today.
+  - |-
+    `h9k task abandon --help` describes the new case and carries an example of it. In docs/operations.md, the `h9k task abandon` row no longer says the command reaches only non-terminal states, and the attention-cause row for "the run ended without a merge being observed" names the abandon command, not the pull request, as the lever when the pull request was closed unmerged.
+  - Tests cover the accepted case, each refused Done case named above, the ownership refusal in criterion 3 (another owner's closed-unmerged Done task refused without `--holder`), and the attention row's lever for a closed-without-merge run, including the two existing assertions in tests/Hall9k.Tests/Domain/AttentionSurfaceTests.cs that currently expect the pull request URL as the lever.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/4829ba13-a-done-task-whose-pull-request
+published: 2026-12-03 15:38:11Z
+context: |-
+  ## The gap
+
+  A Done task whose pull request was closed on purpose without merging cannot be cleared off the board. It reads Delivered with "needs you" indefinitely: `h9k task abandon` refuses because Done is terminal (`TaskDecider.Abandon`, src/Hall9k.Domain/Features/Tasks/Handlers/TaskDecider.cs, about line 3257), `h9k task retry` and `h9k task resolve` take only Failed tasks, and the attention row's lever for that run is the closed pull request's own URL (`AttentionComposer.UnwatchedRemedy`, src/Hall9k.Cli/Commands/AttentionComposer.cs, about line 1115), which moves nothing. Reported 2026-12-03 from a teammate's install on 0.22.3, where the row had been stuck since 2026-11-25.
+
+  ## Why abandon is the verb
+
+  Refinement weighed a narrower close verb and chose abandon. The recorded decision that Failed is a waypoint rather than an ending already defines Abandoned as the ending where a human walks away, and the status decision that renders this row says a pull request closed without merging is deliberately not Done (`TaskStatusComposer.State`, src/Hall9k.Cli/Commands/TaskStatusComposer.cs, about line 857). Abandoned already displays as Archived, already archives the task directory once its run is not live (`ProjectHomeRenderEngine`), already reads as a dead blocker to dependents (`TaskDependency`), and already releases an adopted issue for re-adoption. A new verb would need a new event and state for the same meaning.
+
+  ## Where the change goes
+
+  - `TaskDecider.Abandon` decides from the aggregate alone today, and closeout lives on the run, not the task. Follow the existing pattern in `TaskDecider.SetPreApproved` (same file, about line 726), where the caller passes a fact read from the task's current `RunDetails`. The daemon's own callers (`AutoPrReviewEngine`, `PullRequestReviewDuplicateConvergence`) must keep their current behaviour.
+  - `TaskAbandonCommand` (src/Hall9k.Cli/Commands/TaskAbandonCommand.cs) loads the current run and passes that fact. The rest of the command (holder release, ledger and tracker mirrors) already runs for any abandon. A Done task whose pull request closed unmerged may still hold its ledger holder, because closeout's closed-pull-request path does not release it, so releasing it here is correct.
+  - `AttentionComposer.UnwatchedRemedy` returns the abandon command for exactly the shape the decider now accepts, so the row never names a lever the platform refuses. `IsOrphanSweepCandidate` and the cause text are unchanged.
+  - Help text: `CliCommandTree.cs`, the `task.AddCommand<TaskAbandonCommand>("abandon")` registration (about line 2067). Docs: the `h9k task abandon` row in docs/operations.md (about line 2305).
+  - `TaskAbandoned` replicates through `EventReplicationInbox` judged by assignee and holder only, with no state precondition, so a teammate's node applies the event without further change.
+
+  Tests: decider cases in tests/Hall9k.Tests/Domain/TaskDeciderTests.cs, the command in tests/Hall9k.Tests/Integration/TaskAbandonCommandTests.cs, and the attention row in tests/Hall9k.Tests/Domain/AttentionSurfaceTests.cs (the two tests near line 1292 that assert the URL lever today).
+
+  Out of scope: any change to closeout's sweeps, to how a closed pull request is detected, or to the cause text on the row.
