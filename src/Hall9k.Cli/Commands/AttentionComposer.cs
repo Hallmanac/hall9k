@@ -1092,8 +1092,9 @@ internal static class AttentionComposer
     /// <summary>
     /// What actually moves a Done task whose run ended with no merge observed. <c>h9k pr resolve</c>
     /// dispatches a follow-up run onto the existing pull-request branch, and that run rejoins the
-    /// closeout monitor's watch set, so the merge is finally observed — the identical remedy a
-    /// dependent is given for the identical situation (<c>TaskDependency.DescribeDoneRemedy</c>).
+    /// closeout monitor's watch set, so the merge is finally observed, which is the remedy a
+    /// dependent is given for the same situation (<c>TaskDependency.DescribeDoneRemedy</c>) apart
+    /// from the closed-unmerged exception below.
     /// It is named only where the decider would accept it: <c>TaskDecider.Reopen</c> needs a run
     /// to follow up on (the caller already has one here) and the branch that run pushed, so a run
     /// document with no branch recorded gets the pull request instead of a command that refuses.
@@ -1102,7 +1103,11 @@ internal static class AttentionComposer
     /// what says so. Reopening would be accepted and would achieve nothing: the follow-up pushes
     /// to a branch whose pull request nobody can merge, so there is no watch worth rejoining.
     /// Walking away is what clears that row, and <c>TaskDecider.Abandon</c> accepts exactly this
-    /// Done shape, so the lever is <c>h9k task abandon</c>, whatever the task's type.
+    /// Done shape, so the lever is <c>h9k task abandon</c>, whatever the task's type. This is where
+    /// the two remedies differ: abandoning clears this row, but an Abandoned blocker still holds its
+    /// dependents, so a dependent of this task is told instead to reopen this pull request before
+    /// h9k pr resolve, or to revise its own dependencies
+    /// (<c>TaskDependency.DescribeClosedUnmergedRemedy</c>).
     /// </para>
     /// <para>
     /// A pr-review task is a second exception, refused for a different reason (adversarial

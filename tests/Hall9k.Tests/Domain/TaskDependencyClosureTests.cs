@@ -81,7 +81,10 @@ public sealed class TaskDependencyClosureTests
         dependency.DescribeDeath().Should().NotContain("h9k pr resolve",
             "the reopen refuses a task with no pull request to follow up on - advice must be "
             + "self-correcting, not self-defeating");
-        dependency.DescribeDeath().Should().Contain("revise this task's dependencies");
+        dependency.DescribeDeath().Should().Be(
+            $"Dependency {dependency.Describe()} reads Done, but its run ended Failed rather than Completed, so the "
+            + "merge observation true closeout waits on will never arrive. It has no pull request to put back under "
+            + "watch, so the only lever is on this side: revise this task's dependencies");
     }
 
     [Fact]
@@ -90,9 +93,12 @@ public sealed class TaskDependencyClosureTests
         TaskDependency dependency = Dependency(TaskState.Done, currentRunState: null, closedOut: false);
 
         dependency.IsDead.Should().BeTrue();
-        dependency.DescribeDeath().Should().Contain("no run left");
         dependency.DescribeDeath().Should().NotContain("h9k pr resolve",
             "the reopen refuses a task with no recorded run to follow up on");
+        dependency.DescribeDeath().Should().Be(
+            $"Dependency {dependency.Describe()} reads Done, but it has no run left to carry a pull request, so the "
+            + "merge observation true closeout waits on will never arrive. Nothing is left to put back under watch, so "
+            + "the only lever is on this side: revise this task's dependencies");
     }
 
     [Theory]
@@ -111,7 +117,9 @@ public sealed class TaskDependencyClosureTests
     {
         TaskDependency dependency = Dependency("Failed", RunState.Failed, closedOut: false);
 
-        dependency.DescribeDeath().Should().Contain("Retry or resolve it",
+        dependency.DescribeDeath().Should().Be(
+            $"Dependency {dependency.Describe()} ended there and will never close out on its own. Retry or resolve "
+            + "it, or revise this task's dependencies",
             "Failed still has exits, and the message may advertise them");
     }
 
@@ -123,8 +131,9 @@ public sealed class TaskDependencyClosureTests
         string death = dependency.DescribeDeath();
         death.Should().NotContain("Retry or resolve",
             "the decider refuses both levers on Abandoned - advice must be self-correcting, not self-defeating");
-        death.Should().Contain("dead end by design");
-        death.Should().Contain("revise this task's dependencies",
+        death.Should().Be(
+            $"Dependency {dependency.Describe()} was abandoned and will never close out on its own; abandoned is a "
+            + "dead end by design, so revise this task's dependencies",
             "the dependent's own edges are the only honest remedy");
     }
 
@@ -154,7 +163,11 @@ public sealed class TaskDependencyClosureTests
             "TaskDecider.Reopen refuses a pr-review task outright - its PullRequestUrl names the "
             + "pull request it reviewed, not one of its own to reopen, so advice must be "
             + "self-correcting, not self-defeating");
-        death.Should().Contain("revise this task's dependencies");
+        death.Should().Be(
+            $"Dependency {dependency.Describe()} reads Done, but its run ended Failed rather than Completed, so the "
+            + "merge observation true closeout waits on will never arrive. It is a pull-request review with no pull "
+            + "request of its own to put back under watch, so the only lever is on this side: revise this task's "
+            + "dependencies");
     }
 
     /// <summary>

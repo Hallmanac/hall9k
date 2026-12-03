@@ -230,29 +230,71 @@ public sealed record TaskDependency(
     /// <summary>
     /// Why this blocker will never close out and what moves it, as the first half of the
     /// sentence a human reads on the parked dependent. Only meaningful when
-    /// <see cref="IsDead"/> — the caller has already decided that.
+    /// <see cref="IsDead"/>, which the caller has already decided.
     /// </summary>
-    public string DescribeDeath() => DescribeDeath(Describe());
+    public string DescribeDeath() => DescribeDeath(Describe(), adviseOnClosure: true);
 
     /// <summary>
     /// <see cref="DescribeDeath()"/> for the sentence recorded on a task in <paramref name="dependentProjectId"/>, which
     /// names a blocker in another project by short id and state only.
     /// </summary>
-    public string DescribeDeath(Guid dependentProjectId) => DescribeDeath(DescribeFor(dependentProjectId));
+    public string DescribeDeath(Guid dependentProjectId) =>
+        DescribeDeath(DescribeFor(dependentProjectId), adviseOnClosure: true);
 
-    private string DescribeDeath(string described) =>
+    /// <summary>
+    /// What <see cref="DescribeDeath()"/> read for a Done blocker whose pull request was observed closed without
+    /// merging before that shape had advice of its own, when it fell through to the h9k pr resolve remedy; null for
+    /// every other death, whose wording never changed. A node still on the earlier version records this form.
+    /// </summary>
+    /// <param name="dependentProjectId">
+    /// The dependent's project, to name the blocker as <see cref="DescribeDeath(Guid)"/> does; null for the older form
+    /// that always quotes the objective.
+    /// </param>
+    public string? DescribeClosedUnmergedDeathAsBefore(Guid? dependentProjectId) =>
+        State == TaskState.Done && PullRequestClosedUnmerged
+            ? DescribeDeath(
+                dependentProjectId is { } projectId
+                    ? DescribeFor(projectId)
+                    : Describe(),
+                adviseOnClosure: false)
+            : null;
+
+    private string DescribeDeath(string described, bool adviseOnClosure) => State switch
+    {
         // Failed still has exits (retry, resolve); Abandoned is a dead end by design, so
-        // its only honest remedy is on the dependent's side — never advise a lever the
-        // decider will refuse (review finding, 2026-08-20). Each branch carries its own
+        // its only honest remedy is on the dependent's side: never advise a lever the
+        // decider will refuse (review finding, 2026-08-20). Each arm carries its own
         // remediation so the caller's trailing mechanics compose grammatically.
-        State == TaskState.Failed
-            ? $"Dependency {described} ended there and will never close out on its own. "
-              + "Retry or resolve it, or revise this task's dependencies"
-            : State == TaskState.Abandoned
-                ? $"Dependency {described} was abandoned and will never close out on its own; "
-                  + "abandoned is a dead end by design, so revise this task's dependencies"
-                : $"Dependency {described} reads Done, but {DescribeAbsentMerge()}, so the merge observation "
-                  + $"true closeout waits on will never arrive. {DescribeDoneRemedy()}";
+        var state when state == TaskState.Failed =>
+            $"Dependency {described} ended there and will never close out on its own. "
+            + "Retry or resolve it, or revise this task's dependencies",
+        var state when state == TaskState.Abandoned =>
+            $"Dependency {described} was abandoned and will never close out on its own; "
+            + "abandoned is a dead end by design, so revise this task's dependencies",
+        _ when adviseOnClosure && PullRequestClosedUnmerged =>
+            $"Dependency {described} reads Done, but its pull request closed without merging, so the merge "
+            + $"observation true closeout waits on will never arrive. {DescribeClosedUnmergedRemedy()}",
+        _ => $"Dependency {described} reads Done, but {DescribeAbsentMerge()}, so the merge observation "
+             + $"true closeout waits on will never arrive. {DescribeDoneRemedy()}",
+    };
+
+    /// <summary>
+    /// What moves a dependent held by a blocker whose pull request closed without merging. A bare h9k pr resolve only
+    /// pushes to that closed pull request, but reopening the pull request first and then running h9k pr resolve revives
+    /// the blocker: <c>TaskDecider.Reopen</c> accepts this Done shape, the reopen takes the blocker out of Done so the
+    /// dependency sweep records it recovered, and the follow-up's merge is observed. That is the same revival the
+    /// stacked-child parks name for a parent in this shape, so the two never disagree. A pr-review blocker has no pull
+    /// request of its own to reopen and the decider refuses its reopen outright, so it is offered only this side's
+    /// lever. Either way h9k task abandon is what clears the blocker's own row, but an Abandoned blocker is still dead
+    /// to its dependents (<see cref="IsDead"/>), so it is named as that and never as a release.
+    /// </summary>
+    private string DescribeClosedUnmergedRemedy() => Type == TaskType.PrReview
+        ? $"h9k task abandon {ShortId} clears its own row but does not release this task, because an abandoned "
+          + "blocker still holds its dependents, so the only lever is on this side: revise this task's dependencies"
+        : $"If it should still land, reopen that pull request first and then run h9k pr resolve {ShortId}: the "
+          + "follow-up run rejoins the closeout monitor's watch set, and its merge is observed. h9k task abandon "
+          + $"{ShortId} clears its own row but does not release this task, because an abandoned blocker still holds "
+          + "its dependents. Otherwise revise this task's dependencies";
 
     private string DescribeAbsentMerge() =>
         CurrentRunState is null
@@ -270,6 +312,14 @@ public sealed record TaskDependency(
     /// on and a pull request to follow up about (review finding, 2026-08-21), and never for a
     /// pr-review task, whose PullRequestUrl names the pull request it reviewed rather than one
     /// of its own to reopen — TaskDecider.Reopen refuses it outright (adversarial review, cycle 7).
+    /// <para>
+    /// A pull request the monitor observed closed without merging never reaches this remedy, whatever the blocker's
+    /// type: a follow-up would only push to that closed pull request, so <see cref="DescribeClosedUnmergedRemedy"/>
+    /// answers it instead. That is the case <c>AttentionComposer.UnwatchedRemedy</c> answers for the blocker's own
+    /// row, and the two remedies differ there: the blocker's row names h9k task abandon, while the dependent is told
+    /// to reopen the blocker's pull request before h9k pr resolve or to revise its dependencies, because abandoning
+    /// the blocker does not release it.
+    /// </para>
     /// </summary>
     private string DescribeDoneRemedy() => (CurrentRunState, PullRequestUrl.IsBlank(), Type == TaskType.PrReview) switch
     {

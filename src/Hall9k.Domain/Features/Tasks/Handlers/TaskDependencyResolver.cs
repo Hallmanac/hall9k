@@ -367,13 +367,32 @@ public static class TaskDependencyResolver
 
     /// <summary>
     /// Whether <paramref name="recordedFailure"/>, what the task already records about this blocker, is the death the
-    /// sweep would record now: the current wording, or the older one that quoted the objective (see
-    /// <see cref="LegacyDeathReason"/>).
+    /// sweep would record now: the current wording, the older one that quoted the objective (see
+    /// <see cref="LegacyDeathReason"/>), or, for a blocker whose pull request closed without merging, the wording that
+    /// shape had before it got advice of its own, in either naming form (see <see cref="ClosedUnmergedDeathReasonsAsBefore"/>).
     /// </summary>
     public static bool RecordsDeath(string? recordedFailure, TaskAggregate task, TaskDependency dependency) =>
         recordedFailure is not null
         && (recordedFailure == DeathReason(task, dependency)
-            || recordedFailure == LegacyDeathReason(task, dependency));
+            || recordedFailure == LegacyDeathReason(task, dependency)
+            || ClosedUnmergedDeathReasonsAsBefore(task, dependency).Contains(recordedFailure));
+
+    /// <summary>
+    /// The sentences <see cref="DeathReason"/> and <see cref="LegacyDeathReason"/> read for a blocker whose pull request
+    /// closed without merging before that shape stopped advising h9k pr resolve; empty for any other blocker. A node
+    /// still on the earlier version records one of these and the ledger replicates it, so accepting them keeps the two
+    /// versions from overwriting each other's record on every pass. The cost is that a dependent parked before the
+    /// upgrade keeps the older advice until its blocker changes state.
+    /// </summary>
+    private static IEnumerable<string> ClosedUnmergedDeathReasonsAsBefore(TaskAggregate task, TaskDependency dependency)
+    {
+        string?[] described =
+        [
+            dependency.DescribeClosedUnmergedDeathAsBefore(task.ProjectId),
+            dependency.DescribeClosedUnmergedDeathAsBefore(dependentProjectId: null),
+        ];
+        return described.OfType<string>().Select(death => $"{death} {DeathRemedy(task)}");
+    }
 
     /// <summary>
     /// The sentence <see cref="DeathReason"/> read before a blocker in another project was named without its
