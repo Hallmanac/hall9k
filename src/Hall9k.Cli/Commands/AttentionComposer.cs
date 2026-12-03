@@ -1101,7 +1101,8 @@ internal static class AttentionComposer
     /// A pull request the monitor observed closed is the exception, and the recorded reason is
     /// what says so. Reopening would be accepted and would achieve nothing: the follow-up pushes
     /// to a branch whose pull request nobody can merge, so there is no watch worth rejoining.
-    /// That row's next act is on the pull request itself, which is what the URL is for.
+    /// Walking away is what clears that row, and <c>TaskDecider.Abandon</c> accepts exactly this
+    /// Done shape, so the lever is <c>h9k task abandon</c>, whatever the task's type.
     /// </para>
     /// <para>
     /// A pr-review task is a second exception, refused for a different reason (adversarial
@@ -1113,10 +1114,12 @@ internal static class AttentionComposer
     /// </para>
     /// </summary>
     private static string UnwatchedRemedy(TaskListItem task, RunDetails run, string id) =>
-        task.Type != TaskType.PrReview
-        && run.FailureReason != RunDetails.PullRequestClosedWithoutMerge && run.Branch.IsNotBlank()
-            ? $"h9k pr resolve {id}"
-            : run.PullRequestUrl ?? task.PullRequestUrl ?? string.Empty;
+        run switch
+        {
+            { FailureReason: RunDetails.PullRequestClosedWithoutMerge } => $"h9k task abandon {id} --reason \"…\"",
+            _ when task.Type != TaskType.PrReview && run.Branch.IsNotBlank() => $"h9k pr resolve {id}",
+            _ => run.PullRequestUrl ?? task.PullRequestUrl ?? string.Empty,
+        };
 
     /// <summary>
     /// Why a Failed row failed, composed from what is actually recorded rather than shown as the
