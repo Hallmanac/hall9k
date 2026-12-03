@@ -129,9 +129,10 @@ public static class StackedCheckpointPolicy
         StackedParentVerdict.ParentDead => Park(
             $"This branch is stacked on {observation.ParentBranch} and {observation.Detail}. Rather than take "
             + $"the rebase owed before {checkpoint.Describe()} onto a base with no future, this run parks. If "
-            + "that parent should live after all, put it back on its feet first — h9k task retry for one that "
-            + "ended Failed, h9k pr resolve for one whose pull request closed unmerged, nothing for an abandoned "
-            + "one — and then resolve this run with h9k review resolve: a parent that reaches Delivered again is "
+            + "that parent should live after all, put it back on its feet first (h9k task retry for one that "
+            + "ended Failed; for one whose pull request closed unmerged, reopen that pull request first and, when "
+            + "the parent is a task of this install's, then run h9k pr resolve on it; nothing for an abandoned "
+            + "one), and then resolve this run with h9k review resolve: a parent that reaches Delivered again is "
             + "a base this checkpoint can follow. If it is truly finished, abandon this task with it."
             + TheBaseThisRunWatchesIsFrozen),
 

@@ -116,6 +116,26 @@ public sealed class StackedCheckpointPolicyTests
             + "what the park tells the human to see to first");
     }
 
+    /// <summary>
+    /// A bare h9k pr resolve on a parent whose pull request closed unmerged only pushes to that closed pull request, so
+    /// the park names reopening it first, and its wording holds for a parent owned by another install too.
+    /// </summary>
+    [Fact]
+    public void A_parent_whose_pull_request_closed_unmerged_is_not_paired_with_a_bare_pr_resolve()
+    {
+        StackedCheckpointVerdict verdict = Decide(StackedParentObservation.ParentDead(
+            ParentBranch, "pull request #7, the one this task is stacked on, closed without merging"));
+
+        verdict.Action.Should().Be(StackedCheckpointAction.Park);
+        verdict.Reason.Should().NotContain("h9k pr resolve for one whose pull request closed unmerged");
+        verdict.Reason.Should().Contain(
+            "for one whose pull request closed unmerged, reopen that pull request first and, when the parent is a "
+            + "task of this install's, then run h9k pr resolve on it");
+        verdict.Reason.Should().NotContain("never be revived");
+        verdict.Reason.Should().Contain("h9k task retry for one that ended Failed");
+        verdict.Reason.Should().Contain("abandon this task with it");
+    }
+
     [Fact]
     public void A_parent_that_merged_somewhere_other_than_the_base_parks()
     {
