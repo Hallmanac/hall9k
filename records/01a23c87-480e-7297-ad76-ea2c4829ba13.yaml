@@ -42,3 +42,7 @@ context: |-
   Tests: decider cases in tests/Hall9k.Tests/Domain/TaskDeciderTests.cs, the command in tests/Hall9k.Tests/Integration/TaskAbandonCommandTests.cs, and the attention row in tests/Hall9k.Tests/Domain/AttentionSurfaceTests.cs (the two tests near line 1292 that assert the URL lever today).
 
   Out of scope: any change to closeout's sweeps, to how a closed pull request is detected, or to the cause text on the row.
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-12-03 15:38:34Z
