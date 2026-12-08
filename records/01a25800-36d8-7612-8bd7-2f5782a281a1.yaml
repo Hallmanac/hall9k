@@ -1,0 +1,21 @@
+hall9k-task-record: 1
+task-id: 01a25800-36d8-7612-8bd7-2f5782a281a1
+project: hall9k
+type: feature
+pre-approved: on
+external-reference: github:Hallmanac/hall9k#928
+objective: A Linux ARM64 machine (for example an AWS Graviton dev box) installs hall9k from a published release and keeps it current with h9k update, instead of having to build from source
+criteria:
+  - release.yml's build matrix gains an ubuntu-latest entry for linux-arm64, so every tag publishes a self-contained hall9k-linux-arm64.tar.gz cross-published from the x64 runner, the way win-arm64 is cross-published from the Windows x64 runner; the archive is covered by the build-provenance attestation and listed in checksums.txt, and a local `dotnet publish -r linux-arm64 --self-contained true` of both src/Hall9k.Cli and src/Hall9k.Daemon succeeds before any tag
+  - scripts/install.sh maps Linux aarch64 (and arm64) to linux-arm64, and its refusal message for an unsupported platform names osx-arm64, linux-x64, and linux-arm64 and still points Windows at scripts/install.ps1
+  - ReleasePlatform carries (Arm64, Linux, "linux-arm64"), so h9k update on a Linux ARM64 machine selects hall9k-linux-arm64.tar.gz; ReleasePlatformTests maps (Arm64, Linux) to linux-arm64 in place of the existing case that asserts it has no RID, and its supported-RID test lists all five RIDs
+  - |-
+    Every place that lists the platforms a release ships names Linux ARM64: README's Install a release section, docs/INSTALL.md's prerequisites, docs/operations.md (the bare-machine section and the platform note's count), docs/scope.md's installation section, the install.sh header comment, the ReleasePlatform doc comment, the bug report template's operating-system options, and the release.yml comments, including the archive and file counts in the attestation comment
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/82a281a1-a-linux-arm64-machine-for-exam
+published: 2026-12-08 23:38:07Z
+context: |-
+  Brian set up an ARM64 Linux dev box on AWS on 2026-12-08 and install.sh refused it (scripts/install.sh:73-77 accepts only Darwin-arm64 and Linux-x86_64), so he had to build from source. The four RIDs live in src/Hall9k.Connectors/Releases/ReleasePlatform.cs and the release.yml matrix; a self-contained publish is purely managed, so no ARM runner is needed. A release will carry six assets (five archives plus checksums.txt) once this ships. Higher priority than the .NET 11 upgrade drafted beside it (10a50ab1, which waits on this one). Challenge report (publish as revised, all four shoulds applied): /Users/brianhallmanac/.hall9k/runs/01a25800-8704-7540-88c4-72cc779145ba/challenge-report.md
