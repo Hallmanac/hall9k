@@ -1363,7 +1363,7 @@ at set time unless acknowledged with `--accept-reduced-review`.
 ### Installation and release delivery
 
 A tagged commit on `main` becomes a GitHub release carrying self-contained `h9k` and `h9kd`
-binaries for macOS arm64, Windows x64, and Linux x64 (`.github/workflows/release.yml`), each
+binaries for macOS arm64, Windows x64, Windows ARM64, Linux x64, and Linux ARM64 (`.github/workflows/release.yml`), each
 bundled with the canonical skill set, the canonical prompt-template set, and a `checksums.txt`. A
 bare machine with no repo checkout and no .NET SDK bootstraps from that release directly
 (`scripts/install.sh` / `scripts/install.ps1`, or the agent-followable [`docs/INSTALL.md`](INSTALL.md)):
