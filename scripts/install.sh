@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hall9k bootstrap install (backlog 42): fetches the latest GitHub release for this
-# platform (macOS arm64 or Linux x64), verifies its checksum, asks consent, and hands off
+# platform (macOS arm64, Linux x64, or Linux ARM64), verifies its checksum, asks consent, and hands off
 # to the release's own `h9k install --from-release` for the actual placement — binaries
 # into ~/.hall9k/bin, h9k onto the PATH, the canonical skill set into ~/.hall9k/skills,
 # Hall9k's own Postgres definition written (never started). Finishes by running
@@ -73,8 +73,9 @@ command -v tar >/dev/null 2>&1 || fail "tar is required and was not found on PAT
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) RID="osx-arm64" ;;
   Linux-x86_64) RID="linux-x64" ;;
+  Linux-aarch64|Linux-arm64) RID="linux-arm64" ;;
   *)
-    fail "no release for $(uname -s) $(uname -m) — release.yml builds osx-arm64 and linux-x64 only (Windows: scripts/install.ps1)."
+    fail "no release for $(uname -s) $(uname -m) — release.yml builds osx-arm64, linux-x64, and linux-arm64 only (Windows: scripts/install.ps1)."
     ;;
 esac
 
