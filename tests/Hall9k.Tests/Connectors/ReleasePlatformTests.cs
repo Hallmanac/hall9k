@@ -16,6 +16,7 @@ public sealed class ReleasePlatformTests
     [Theory]
     [InlineData("osx-arm64", ".tar.gz")]
     [InlineData("linux-x64", ".tar.gz")]
+    [InlineData("linux-arm64", ".tar.gz")]
     [InlineData("win-x64", ".zip")]
     [InlineData("win-arm64", ".zip")]
     public void The_archive_extension_matches_the_platforms_own_unpacking_tools(string rid, string extension)
@@ -27,6 +28,7 @@ public sealed class ReleasePlatformTests
     [InlineData("osx-arm64", "hall9k-osx-arm64.tar.gz")]
     [InlineData("win-x64", "hall9k-win-x64.zip")]
     [InlineData("win-arm64", "hall9k-win-arm64.zip")]
+    [InlineData("linux-arm64", "hall9k-linux-arm64.tar.gz")]
     public void The_archive_file_name_is_what_release_yml_publishes(string rid, string fileName)
     {
         ReleasePlatform.ArchiveFileName(rid).Should().Be(fileName);
@@ -43,6 +45,7 @@ public sealed class ReleasePlatformTests
     [InlineData(Architecture.X64, "WINDOWS", "win-x64")]
     [InlineData(Architecture.Arm64, "WINDOWS", "win-arm64")]
     [InlineData(Architecture.X64, "LINUX", "linux-x64")]
+    [InlineData(Architecture.Arm64, "LINUX", "linux-arm64")]
     public void Each_supported_architecture_and_os_pair_maps_to_its_rid(Architecture architecture, string os, string rid)
     {
         ReleasePlatform.RidFor(architecture, OSPlatform.Create(os)).Should().Be(rid);
@@ -50,7 +53,6 @@ public sealed class ReleasePlatformTests
 
     [Theory]
     [InlineData(Architecture.X64, "OSX")]
-    [InlineData(Architecture.Arm64, "LINUX")]
     [InlineData(Architecture.X86, "WINDOWS")]
     [InlineData(Architecture.Arm, "LINUX")]
     public void An_unbuilt_architecture_and_os_pair_has_no_rid(Architecture architecture, string os)
@@ -59,9 +61,9 @@ public sealed class ReleasePlatformTests
     }
 
     [Fact]
-    public void The_supported_rid_list_is_the_four_platforms_release_yml_builds()
+    public void The_supported_rid_list_is_the_five_platforms_release_yml_builds()
     {
-        ReleasePlatform.SupportedRids.Should().BeEquivalentTo("osx-arm64", "win-x64", "win-arm64", "linux-x64");
+        ReleasePlatform.SupportedRids.Should().BeEquivalentTo("osx-arm64", "win-x64", "win-arm64", "linux-x64", "linux-arm64");
     }
 
     [Fact]

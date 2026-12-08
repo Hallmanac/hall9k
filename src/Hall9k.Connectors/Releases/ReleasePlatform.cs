@@ -4,10 +4,11 @@ namespace Hall9k.Connectors.Releases;
 
 /// <summary>
 /// The platform matrix backlog 42's release workflow builds and <c>h9k update</c> fetches
-/// from: macOS arm64, Windows x64, Windows arm64, and Linux x64 — the tower joins the
+/// from: macOS arm64, Windows x64, Windows arm64, Linux x64, and Linux arm64 — the tower joins the
 /// shared-database future, so Linux rides along rather than waiting for a release-engineering
-/// errand later. The RID naming (<c>osx-arm64</c>, <c>win-x64</c>, <c>win-arm64</c>,
-/// <c>linux-x64</c>) matches .NET's own runtime identifiers and, deliberately, the asset names
+/// errand later, and an ARM64 Linux box (a Graviton dev machine) installs a release instead of
+/// building from source. The RID naming (<c>osx-arm64</c>, <c>win-x64</c>, <c>win-arm64</c>,
+/// <c>linux-x64</c>, <c>linux-arm64</c>) matches .NET's own runtime identifiers and, deliberately, the asset names
 /// <c>release.yml</c> publishes (<c>hall9k-&lt;rid&gt;.tar.gz</c> / <c>.zip</c>), so this is the
 /// one place either side has to agree with the other.
 /// </summary>
@@ -26,6 +27,7 @@ public static class ReleasePlatform
         (Architecture.X64, OSPlatform.Windows, "win-x64"),
         (Architecture.Arm64, OSPlatform.Windows, "win-arm64"),
         (Architecture.X64, OSPlatform.Linux, "linux-x64"),
+        (Architecture.Arm64, OSPlatform.Linux, "linux-arm64"),
     ];
 
     /// <summary>Every RID release.yml builds, in table order.</summary>
