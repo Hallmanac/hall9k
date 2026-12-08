@@ -302,7 +302,8 @@ public sealed class LatestReleaseLookupTests
     {
         public static readonly IReadOnlyList<string> CompleteAssets =
         [
-            "hall9k-osx-arm64.tar.gz", "hall9k-linux-x64.tar.gz", "hall9k-win-x64.zip", "hall9k-win-arm64.zip", "checksums.txt",
+            "hall9k-osx-arm64.tar.gz", "hall9k-linux-x64.tar.gz", "hall9k-linux-arm64.tar.gz", "hall9k-win-x64.zip", "hall9k-win-arm64.zip",
+            "checksums.txt",
         ];
 
         public static FakeRelease Cleared(string tag) => new(tag, IsDraft: false, IsLatest: true, CompleteAssets);

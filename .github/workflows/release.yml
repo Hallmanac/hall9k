@@ -38,6 +38,10 @@ jobs:
             rid: win-arm64
           - os: ubuntu-latest
             rid: linux-x64
+          # Linux ARM64 (a Graviton dev box): cross-published from the x64 runner for the same
+          # reason as win-arm64 above. h9k update and install.sh pick this asset on an aarch64 machine.
+          - os: ubuntu-latest
+            rid: linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,12 +188,12 @@ jobs:
           cat hall9k-*.sha256 > checksums.txt
           rm hall9k-*.sha256
 
-      # Signs build provenance for the four platform archives (checksums.txt needs none — it
+      # Signs build provenance for the five platform archives (checksums.txt needs none — it
       # carries no code of its own, just hashes of the archives this already covers) so h9k
       # update can refuse to install anything that did not come out of this workflow for this
       # tag (security review idea 6be68ee2, finding 4). Runs before `gh release create` below:
       # an attestation is not a release asset, it is a separate signature GitHub associates
-      # with the archive's digest, so the five files that guard re-runs are unaffected either
+      # with the archive's digest, so the six files that guard re-runs are unaffected either
       # way — but a node checking `h9k update` against a release still mid-publish should
       # never see assets without the attestation that covers them.
       - name: Attest build provenance
