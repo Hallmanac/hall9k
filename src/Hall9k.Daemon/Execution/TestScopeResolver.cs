@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
+using Hall9k.Connectors.Processes;
 using Hall9k.Domain.Infrastructure.Processes;
 
 namespace Hall9k.Daemon.Execution;
@@ -328,11 +329,20 @@ public static partial class TestScopeResolver
             return null;
         }
 
-        Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        string output = await standardOutput;
-        await standardError;
-        return process.ExitCode == 0 ? output : null;
+        try
+        {
+            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken);
+            string output = await standardOutput;
+            await standardError;
+            return process.ExitCode == 0 ? output : null;
+        }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes).
+            RedirectedPipes.Close(process);
+        }
     }
 }

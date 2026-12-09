@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using Hall9k.Connectors.Processes;
 
 namespace Hall9k.Daemon.ProcessManagement;
 
@@ -298,17 +299,27 @@ public abstract class ProcessManagerBase : IProcessManager
     /// <paramref name="timeout"/> caps the whole call so a wedged helper (a slow WMI query, a hung
     /// shell) can never block the daemon's own monitor loop indefinitely.
     /// </summary>
-    protected static string ReadOutputWithBoundedWait(Process process, TimeSpan timeout)
+    protected internal static string ReadOutputWithBoundedWait(Process process, TimeSpan timeout)
     {
-        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
-        _ = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit((int)timeout.TotalMilliseconds))
+        try
         {
-            TryKillBestEffort(process);
-            return string.Empty;
-        }
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            _ = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit((int)timeout.TotalMilliseconds))
+            {
+                TryKillBestEffort(process);
+                return string.Empty;
+            }
 
-        return stdout.GetAwaiter().GetResult();
+            return stdout.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            // The caller's `using` disposes the Process, which leaves a pipe open once its
+            // property has been read, and on .NET 11 nothing else ever closes it (see
+            // RedirectedPipes). Closed on the timeout exit as well as the ordinary one.
+            RedirectedPipes.Close(process);
+        }
     }
 
     private static void TryKillBestEffort(Process process)

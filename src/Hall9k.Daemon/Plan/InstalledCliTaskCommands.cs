@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Hall9k.Connectors.Processes;
 using Hall9k.Domain.Features.Tasks.Events;
 using Hall9k.Domain.Infrastructure.Persistence;
 using Hall9k.Domain.Infrastructure.Storage;
@@ -134,29 +135,39 @@ public sealed class InstalledCliTaskCommands(
         }
 
         process.StandardInput.Close();
-        Task pumps = Task.WhenAll(PumpAsync(process.StandardOutput), PumpAsync(process.StandardError));
-
-        using CancellationTokenSource bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        bound.CancelAfter(options.Value.PlanCommandTimeout);
         try
         {
-            await process.WaitForExitAsync(bound.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            Kill(process);
-            await pumps;
-            await writer.WriteLineAsync($"killed: still running after {options.Value.PlanCommandTimeout}");
-            return new TaskCommandResult(-1, true, outputFile);
-        }
-        catch (OperationCanceledException)
-        {
-            Kill(process);
-            throw;
-        }
+            Task pumps = Task.WhenAll(PumpAsync(process.StandardOutput), PumpAsync(process.StandardError));
 
-        await pumps;
-        return new TaskCommandResult(process.ExitCode, false, outputFile);
+            using CancellationTokenSource bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bound.CancelAfter(options.Value.PlanCommandTimeout);
+            try
+            {
+                await process.WaitForExitAsync(bound.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                Kill(process);
+                await pumps;
+                await writer.WriteLineAsync($"killed: still running after {options.Value.PlanCommandTimeout}");
+                return new TaskCommandResult(-1, true, outputFile);
+            }
+            catch (OperationCanceledException)
+            {
+                Kill(process);
+                throw;
+            }
+
+            await pumps;
+            return new TaskCommandResult(process.ExitCode, false, outputFile);
+        }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes). The caller's own cancellation
+            // leaves through here with the pumps still reading, and closing the pipes ends them.
+            RedirectedPipes.Close(process);
+        }
     }
 
     private void Kill(Process process)
