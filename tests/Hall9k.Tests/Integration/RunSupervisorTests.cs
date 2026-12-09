@@ -5152,7 +5152,10 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
     {
         string runDirectory = RunPaths.GlobalDirectory(runId);
         Directory.CreateDirectory(runDirectory);
-        Process process = script.Start(
+        // Disposed, as UnixProcessManager.Spawn does: on .NET 11 a child whose undisposed
+        // Process is garbage-collected is never reaped, so a killed root lingers as a zombie
+        // that Process.HasExited still reports as running.
+        using Process process = script.Start(
             RunPaths.StreamFile(runDirectory), RunPaths.StandardErrorFile(runDirectory));
         return process.Id;
     }

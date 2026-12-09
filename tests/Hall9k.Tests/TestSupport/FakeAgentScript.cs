@@ -40,9 +40,10 @@ internal sealed class FakeAgentScript
 
     /// <summary>
     /// Starts the script as a child process writing to the two named files. The process is
-    /// deliberately neither disposed nor awaited: the caller wants only its pid, and a script
-    /// that outlives the test — one standing in for an agent still working — is exactly what
-    /// several of these tests need.
+    /// deliberately not awaited: a script that outlives the test (one standing in for an agent
+    /// still working) is exactly what several of these tests need. The caller disposes it once
+    /// it has the pid; disposing never ends the child, and on .NET 11 an undisposed one that the
+    /// GC collects is never reaped after it exits.
     /// </summary>
     public Process Start(string standardOutputFile, string standardErrorFile)
     {
