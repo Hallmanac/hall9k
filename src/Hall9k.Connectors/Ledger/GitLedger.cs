@@ -825,6 +825,13 @@ public sealed class GitLedger(ILogger<GitLedger> logger) : ILedger
             await TerminateAsync(process);
             throw;
         }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes). A pipe whose property was never
+            // read, as when the write to standard input above threw, is still closed by Dispose.
+            RedirectedPipes.Close(process);
+        }
     }
 
     private static async Task TerminateAsync(Process process)
