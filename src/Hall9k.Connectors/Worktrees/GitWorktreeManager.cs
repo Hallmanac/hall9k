@@ -1315,22 +1315,31 @@ public sealed class GitWorktreeManager(ILogger<GitWorktreeManager> logger) : IWo
         GitForWindowsLauncher.Shared.Apply(process.StartInfo);
         process.Start();
 
-        Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
         try
         {
-            await process.WaitForExitAsync(cancellationToken);
-        }
-        catch (OperationCanceledException) when (endGitOnCancel)
-        {
-            // Abandoning the wait does not end git: it keeps writing, and a caller cleaning up after
-            // the cancellation would race it. Ended, with its helpers (index-pack, upload-pack),
-            // and waited on, so the caller's cleanup runs against a directory nothing is writing.
-            await TerminateAsync(process);
-            throw;
-        }
+            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
+            try
+            {
+                await process.WaitForExitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (endGitOnCancel)
+            {
+                // Abandoning the wait does not end git: it keeps writing, and a caller cleaning up after
+                // the cancellation would race it. Ended, with its helpers (index-pack, upload-pack),
+                // and waited on, so the caller's cleanup runs against a directory nothing is writing.
+                await TerminateAsync(process);
+                throw;
+            }
 
-        return (process.ExitCode, await standardOutput, await standardError);
+            return (process.ExitCode, await standardOutput, await standardError);
+        }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes).
+            RedirectedPipes.Close(process);
+        }
     }
 
     private static async Task TerminateAsync(Process process)

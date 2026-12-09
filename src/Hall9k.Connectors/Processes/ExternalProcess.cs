@@ -275,6 +275,11 @@ public static class ExternalProcess
             // held by a process Hall9k has stopped waiting for. On the way out of the success
             // path both have already completed, so this is a no-op there.
             await reading.CancelAsync();
+
+            // Disposing the Process does not close a pipe whose property was read above, and on
+            // .NET 11 an unclosed one is never reclaimed; see RedirectedPipes. Last, so the
+            // cancelled reads above are already winding down when their stream goes away.
+            RedirectedPipes.Close(process);
         }
     }
 

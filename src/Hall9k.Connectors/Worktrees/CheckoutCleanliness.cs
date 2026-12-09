@@ -116,10 +116,19 @@ public static class CheckoutCleanliness
         // enough on stderr (a warning per file, say) can fill that redirected pipe and block
         // WaitForExitAsync forever if nothing is draining it (independent pre-PR review, cycle 2,
         // adversarial lens — Copilot).
-        Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        await standardError;
-        return (process.ExitCode, await standardOutput);
+        try
+        {
+            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken);
+            await standardError;
+            return (process.ExitCode, await standardOutput);
+        }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes).
+            RedirectedPipes.Close(process);
+        }
     }
 }
