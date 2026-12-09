@@ -19,7 +19,3 @@ origin-branch: task/82a281a1-a-linux-arm64-machine-for-exam
 published: 2026-12-08 23:38:07Z
 context: |-
   Brian set up an ARM64 Linux dev box on AWS on 2026-12-08 and install.sh refused it (scripts/install.sh:73-77 accepts only Darwin-arm64 and Linux-x86_64), so he had to build from source. The four RIDs live in src/Hall9k.Connectors/Releases/ReleasePlatform.cs and the release.yml matrix; a self-contained publish is purely managed, so no ARM runner is needed. A release will carry six assets (five archives plus checksums.txt) once this ships. Higher priority than the .NET 11 upgrade drafted beside it (10a50ab1, which waits on this one). Challenge report (publish as revised, all four shoulds applied): /Users/brianhallmanac/.hall9k/runs/01a25800-8704-7540-88c4-72cc779145ba/challenge-report.md
-holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
-holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
-holder-node-name: Hallmamac-Max36
-holder-since: 2026-12-08 23:38:17Z
