@@ -20,7 +20,7 @@ person's attention before anything acts on it.
 
 ## Building and testing
 
-You need the .NET 10 SDK. Docker is needed only for the integration tests, which run against
+You need the .NET 11 SDK. Docker is needed only for the integration tests, which run against
 PostgreSQL in a container.
 
 ```bash

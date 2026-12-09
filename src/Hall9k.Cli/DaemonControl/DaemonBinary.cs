@@ -27,7 +27,7 @@ public static class DaemonBinary
             return alongside;
         }
 
-        // Dev build: .../src/Hall9k.Cli/bin/<Config>/net10.0/ → the daemon project's
+        // Dev build: .../src/Hall9k.Cli/bin/<Config>/net11.0/ → the daemon project's
         // matching output. A path-segment swap keeps the configuration in sync.
         string sibling = Path.Combine(
             baseDirectory.Replace(

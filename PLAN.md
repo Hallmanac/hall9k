@@ -366,7 +366,7 @@ No platform login exists - you're on your own machine. Identity is simply the ma
 hall9k/                          (repo; lives in the dev/ worktree)
 ├── Hall9k.sln
 ├── docker-compose.yml           Postgres for installed mode (Decisions Log #10)
-├── Directory.Build.props        net10.0, nullable, implicit usings, seal-by-default
+├── Directory.Build.props        net11.0, nullable, implicit usings, seal-by-default
 ├── Directory.Packages.props     central package version pinning
 ├── .editorconfig
 ├── PLAN.md · TASK-MODEL.md · CLAUDE.md
