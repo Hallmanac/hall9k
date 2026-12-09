@@ -2,4 +2,4 @@ secret_hash: "c20efd09a058ead2403f00c236aadd03eb97038e7e7fd0db3377ff747954a161"
 claim: "node-of-owner"
 role: null
 expires_at: "2026-12-12T03:03:48.2307460+00:00"
-spent: "false"
+spent: "true"
