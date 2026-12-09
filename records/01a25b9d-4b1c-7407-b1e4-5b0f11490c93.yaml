@@ -1,0 +1,22 @@
+hall9k-task-record: 1
+task-id: 01a25b9d-4b1c-7407-b1e4-5b0f11490c93
+project: hall9k
+type: bugfix
+pre-approved: on
+external-reference: github:Hallmanac/hall9k#932
+objective: |-
+  h9kd built on .NET 11 (0.22.5, #931) no longer leaks handles and memory on Windows: it holds steady the way 0.22.3 did instead of reaching about 1.4 GB and 90k handles within 40 minutes (evidence notes/drafts/net11-handle-leak-observed.md)
+criteria:
+  - On Windows, h9kd built on .NET 11, running one hour of normal sweeps with at least one project active, holds its total handle count and its File handle count at the 60-minute mark within 10% of their counts at the 10-minute mark, and its private bytes stay below 400 MB throughout (0.22.3 ran at 150 to 300 MB)
+  - |-
+    The PR names the root cause: the code path that leaves a child process's redirected output pipe (an overlapped SafeFileHandle) open after the child exits on .NET 11, and why disposing the Process does not close it
+  - Every site in Hall9k.Daemon, Hall9k.Connectors and Hall9k.Domain that reads a child process's StandardOutput or StandardError closes both streams on every exit path, including the deadline, cancellation and drain-grace exits, and the PR lists the sites
+  - A Windows-only test runs a child process with redirected output 200 times through ExternalProcess.Runner and 200 times through ProcessManagerBase.ReadOutputWithBoundedWait, asserts that the test process's handle count grows by fewer than 50 handles across each loop, and fails on the code before the fix
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a04de3-7a23-75c0-8a06-9314ef6ab27d
+origin-node-name: HALL-AGELESSRX
+origin-branch: task/11490c93-h9kd-built-on-net-11-0-22-5-93
+published: 2026-12-09 19:21:32Z
+context: |-
+  On .NET 11, Windows creates the parent's read end of a redirected stdout or stderr pipe as an overlapped handle bound to the thread pool, and Process.Dispose closes a redirected stream only if the caller never read the StandardOutput or StandardError property. Every site that reads those properties and relies on disposing the Process therefore leaves both pipe handles open and rooted for the life of the daemon. Sites that use BeginOutputReadLine are closed by Process.Dispose. Daemon-side reading sites found by the challenge at 9cd15dd4f: Connectors/Ledger/GitLedger.cs:811, Connectors/Messaging/GitLedgerMessageTransport.cs:849, Connectors/Processes/ExternalProcess.cs:219, Connectors/Worktrees/CheckoutCleanliness.cs:119, Connectors/Worktrees/GitWorktreeManager.cs:1318, Daemon/Execution/PullRequestOpener.cs:1177, Daemon/Execution/SessionContainment.cs:129, Daemon/Execution/TestScopeResolver.cs:331, Daemon/Execution/VerificationRunner.cs:1922, Daemon/ProcessManagement/ProcessManagerBase.cs:303 (ReadOutputWithBoundedWait), Daemon/Review/ReviewEngine.cs:8491 and 8547. Dump and heap statistics: notes/diagnostics in the project home. Confirm the runtime behavior against the shipped 11.0 runtime, not only dotnet/runtime main. Ships as v0.22.6: Mac first, then Latest on Brian's go.
