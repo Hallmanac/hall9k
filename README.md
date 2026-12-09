@@ -396,7 +396,7 @@ dispatched session actually runs, so its absence surfaces there instead.
 
 | What | Why |
 |---|---|
-| .NET 10 SDK | Building the solution and publishing the release binaries |
+| .NET 11 SDK | Building the solution and publishing the release binaries |
 | Docker | Postgres runs in a container; the integration test tier uses Testcontainers |
 | `git` | Worktrees, branches, and every commit an agent makes |
 | `gh`, authenticated | Pull requests, issue adoption, review threads, and check results |
@@ -460,7 +460,7 @@ cd hall9k
 
 dotnet build                  # the whole solution
 
-./src/Hall9k.Cli/bin/Debug/net10.0/h9k install
+./src/Hall9k.Cli/bin/Debug/net11.0/h9k install
 ```
 
 `h9k install` publishes release binaries of `h9k` and `h9kd` into `~/.hall9k/bin`, links `h9k`
