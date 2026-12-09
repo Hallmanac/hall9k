@@ -8488,12 +8488,21 @@ public sealed class ReviewEngine(
             // Both streams started before the wait (GetWorktreeHeadShaAsync's own pattern):
             // stderr is never read below, but leaving it undrained lets git block on a full pipe
             // with WaitForExitAsync never returning.
-            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken);
-            await standardOutput;
-            await standardError;
-            return process.ExitCode == 0;
+            try
+            {
+                Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
+                Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
+                await process.WaitForExitAsync(cancellationToken);
+                await standardOutput;
+                await standardError;
+                return process.ExitCode == 0;
+            }
+            finally
+            {
+                // Process.Dispose leaves a pipe open once its property has been read, and on
+                // .NET 11 nothing else ever closes it (see RedirectedPipes).
+                RedirectedPipes.Close(process);
+            }
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -8544,14 +8553,23 @@ public sealed class ReviewEngine(
             // pattern): stderr is never read below, but leaving it undrained lets git block on a
             // full pipe (a dubious-ownership advice block, a noisy hook) with WaitForExitAsync
             // never returning.
-            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken);
-            // Both awaited deterministically before the exit code decides anything, so neither
-            // stream's task is ever left unobserved on the failure path.
-            string output = await standardOutput;
-            await standardError;
-            return process.ExitCode == 0 ? output.Trim() : null;
+            try
+            {
+                Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
+                Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
+                await process.WaitForExitAsync(cancellationToken);
+                // Both awaited deterministically before the exit code decides anything, so neither
+                // stream's task is ever left unobserved on the failure path.
+                string output = await standardOutput;
+                await standardError;
+                return process.ExitCode == 0 ? output.Trim() : null;
+            }
+            finally
+            {
+                // Process.Dispose leaves a pipe open once its property has been read, and on
+                // .NET 11 nothing else ever closes it (see RedirectedPipes).
+                RedirectedPipes.Close(process);
+            }
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

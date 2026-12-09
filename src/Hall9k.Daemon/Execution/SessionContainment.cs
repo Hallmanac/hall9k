@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using Hall9k.Connectors.Processes;
 
 namespace Hall9k.Daemon.Execution;
 
@@ -126,17 +127,26 @@ public sealed class SessionContainment(bool isMacOs, Func<string?> probe)
             probe.StartInfo.ArgumentList.Add(Profile);
             probe.StartInfo.ArgumentList.Add("/usr/bin/true");
             probe.Start();
-            Task<string> standardError = probe.StandardError.ReadToEndAsync();
-            _ = probe.StandardOutput.ReadToEndAsync();
-            if (!probe.WaitForExit((int)ProbeTimeout.TotalMilliseconds))
+            try
             {
-                probe.Kill();
-                return $"{SandboxExecPath} did not finish applying the profile within {ProbeTimeout.TotalSeconds:0} seconds.";
-            }
+                Task<string> standardError = probe.StandardError.ReadToEndAsync();
+                _ = probe.StandardOutput.ReadToEndAsync();
+                if (!probe.WaitForExit((int)ProbeTimeout.TotalMilliseconds))
+                {
+                    probe.Kill();
+                    return $"{SandboxExecPath} did not finish applying the profile within {ProbeTimeout.TotalSeconds:0} seconds.";
+                }
 
-            return probe.ExitCode == 0
-                ? null
-                : $"{SandboxExecPath} exited {probe.ExitCode} applying the profile: {standardError.GetAwaiter().GetResult().Trim()}";
+                return probe.ExitCode == 0
+                    ? null
+                    : $"{SandboxExecPath} exited {probe.ExitCode} applying the profile: {standardError.GetAwaiter().GetResult().Trim()}";
+            }
+            finally
+            {
+                // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+                // nothing else ever closes it (see RedirectedPipes).
+                RedirectedPipes.Close(probe);
+            }
         }
         catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
         {

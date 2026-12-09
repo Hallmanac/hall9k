@@ -1919,10 +1919,19 @@ public sealed partial class VerificationRunner(
             return (-1, string.Empty);
         }
 
-        string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-        await process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        return (process.ExitCode, output);
+        try
+        {
+            string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
+            await process.StandardError.ReadToEndAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken);
+            return (process.ExitCode, output);
+        }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes).
+            RedirectedPipes.Close(process);
+        }
     }
 
     /// <summary>

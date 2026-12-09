@@ -1174,11 +1174,20 @@ public sealed class PullRequestOpener(
 
         GitForWindowsLauncher.Shared.Apply(process.StartInfo);
         process.Start();
-        Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
+        try
+        {
+            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken);
 
-        return (process.ExitCode, (await standardOutput).Trim(), (await standardError).Trim());
+            return (process.ExitCode, (await standardOutput).Trim(), (await standardError).Trim());
+        }
+        finally
+        {
+            // Process.Dispose leaves a pipe open once its property has been read, and on .NET 11
+            // nothing else ever closes it (see RedirectedPipes).
+            RedirectedPipes.Close(process);
+        }
     }
 
     private async Task RecordFailureAsync(Guid runId, Guid taskId, string reason, CancellationToken cancellationToken)
