@@ -1,0 +1,24 @@
+hall9k-task-record: 1
+task-id: 01a25800-6a92-7332-9633-29b410a50ab1
+project: hall9k
+type: chore
+pre-approved: on
+external-reference: github:Hallmanac/hall9k#930
+objective: hall9k builds, tests, and ships on .NET 11 with C# 15, so the codebase moves off .NET 10 now that .NET 11 has released
+criteria:
+  - Directory.Build.props sets TargetFramework to net11.0, no project overrides it, and LangVersion stays latest, so every project in Hall9k.slnx builds for net11.0 with C# 15
+  - |-
+    `dotnet build --configuration Release` of the solution reports no warning code (compiler, analyzer, or NuGet) that the same command reported none of on .NET 10 at the base commit, and each new warning is cleared with the smallest change that clears it
+  - Every setup-dotnet step in ci.yml and release.yml installs 11.0.x, and if a global.json exists it pins an 11.0 SDK
+  - Microsoft.Extensions.Hosting and Microsoft.Extensions.Logging.Abstractions in Directory.Packages.props move from 10.0.11 to the latest 11.0.x release. Every other pin (the Aspire packages together with the Aspire.AppHost.Sdk element in src/Hall9k.AppHost/Hall9k.AppHost.csproj, which always share one version; Microsoft.Extensions.Http.Resilience; Microsoft.Extensions.ServiceDiscovery; and the test and third-party packages) moves only if its current version fails to restore, build, or pass the gates on net11.0, and the pull request names each one that moved and why
+  - |-
+    Every comment or doc that describes this repository's current build output or required SDK names net11.0 or .NET 11 in place of net10.0 or .NET 10: the comment in src/Hall9k.Cli/DaemonControl/DaemonBinary.cs above the dev-build path swap, README's SDK prerequisite and dev-build install path, CONTRIBUTING's SDK sentence, the CLI binary path in AGENTS.md's build section, and PLAN.md's repository layout. Comments that record a past incident's command, test fixtures that model tool output or a sample run-skill document, SLICE-1.md, and docs/spikes/ stay as they are
+  - Both verify gates (test and host) pass, and `dotnet publish -c Release --self-contained true` of src/Hall9k.Cli and src/Hall9k.Daemon succeeds for every RID in release.yml's build matrix
+dependencies: [01a25800-36d8-7612-8bd7-2f5782a281a1]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/10a50ab1-hall9k-builds-tests-and-ships
+published: 2026-12-09 00:32:35Z
+context: |-
+  Brian 2026-12-08: .NET 11 released in November 2026 and C# 15 is worth having. Scope is the upgrade itself; do not rewrite existing code into C# 15 idioms as part of this task, beyond what a new warning or a breaking change requires. ASP.NET Core comes in through a FrameworkReference and follows the target framework, EF Core is not used, and DaemonBinary.Locate already resolves the dev-build daemon path without naming a framework. Waits on 82a281a1 (Linux ARM64 release asset), which is higher priority and touches release.yml too. Challenge report (publish as revised, all changes applied): /Users/brianhallmanac/.hall9k/runs/01a25802-a597-7138-ae4e-146898d25616/challenge-report.md
