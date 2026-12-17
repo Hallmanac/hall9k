@@ -17,7 +17,8 @@ namespace Hall9k.Cli.Orchestrator;
 /// <para>
 /// Platform-owned and overwritten outright on every install, update, or project-home render, the
 /// same as <see cref="LaunchAnchorDocument"/> and for the same reason: every field here is either
-/// a fixed platform policy (<c>crossSessionInbound</c>, the bypass-confirmation suppression) or
+/// a fixed platform policy (<c>crossSessionInbound</c>, the bypass-confirmation suppression,
+/// Remote Control at startup) or
 /// resolved from settings the operator already sets elsewhere (the model chain); there is no
 /// field here an operator would hand-edit this file itself to change.
 /// </para>
@@ -49,6 +50,8 @@ public static class RecipeSettingsDocument
             // interactive confirmation that flag would otherwise prompt for, since a recipe
             // window is launched non-interactively from a pasted line.
             ["skipDangerousModePermissionPrompt"] = true,
+            // Recipe windows read only command-line and project scope, so a value in user scope is never read.
+            ["remoteControlAtStartup"] = true,
             ["model"] = model,
             ["tui"] = "fullscreen",
             ["inputNeededNotifEnabled"] = true,

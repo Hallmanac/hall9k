@@ -53,6 +53,22 @@ public sealed class RecipeSettingsDocumentTests
         document.RootElement.TryGetProperty("effortLevel", out _).Should().BeFalse();
     }
 
+    /// <summary>
+    /// A recipe window reads only command-line and project scope, so Remote Control set in the
+    /// operator's user settings is never read; the platform has to write it here, whatever the effort.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(EffortWithAndWithout))]
+    public void Remote_control_starts_on_whatever_the_effort(AgentEffort? effort)
+    {
+        string json = RecipeSettingsDocument.Render("claude-opus-5[1m]", effort);
+        using JsonDocument document = JsonDocument.Parse(json);
+
+        document.RootElement.GetProperty("remoteControlAtStartup").GetBoolean().Should().BeTrue();
+    }
+
+    public static TheoryData<AgentEffort?> EffortWithAndWithout => new() { null, AgentEffort.High };
+
     public static TheoryData<AgentEffort?> NoEffortConfigured => new() { null, AgentEffort.Unknown };
 
     [Fact]
