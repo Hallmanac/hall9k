@@ -12,9 +12,15 @@ namespace Hall9k.Connectors.Replication;
 /// <c>events-answer-complete</c> envelopes for one project. <paramref name="ReverseAsksQueued"/> and
 /// <paramref name="ReconcilesCompleted"/> are the fleet-reconcile halves (task 252bc5cf): a sibling's
 /// own project-history ask reciprocated, and a reconcile closed by the peer's own terminal
-/// envelope.</summary>
+/// envelope. <paramref name="AnswerInProgress"/> is true when a request's answer stopped at the
+/// responder's per-round page limit: the read ended at that request, and the next read takes it up
+/// again.</summary>
 public sealed record EventCatchUpInboxReadResult(
-    int RequestsAnswered, int DeclinesObserved, int ReverseAsksQueued = 0, int ReconcilesCompleted = 0);
+    int RequestsAnswered,
+    int DeclinesObserved,
+    int ReverseAsksQueued = 0,
+    int ReconcilesCompleted = 0,
+    bool AnswerInProgress = false);
 
 /// <summary>
 /// The receiving half of the catch-up protocol (idea 202383dc, M2b, task 9408d525): reads
@@ -81,6 +87,7 @@ public sealed class EventCatchUpInbox(
         int reverseAsks = 0;
         int reconcilesCompleted = 0;
         long highestSeqConsidered = sinceSeq;
+        bool answerInProgress = false;
         List<Guid> answeredRequestIds = [];
         foreach (TransportEnvelope raw in read.Envelopes.OrderBy(envelope => envelope.Seq))
         {
@@ -150,11 +157,22 @@ public sealed class EventCatchUpInbox(
                 EventCatchUpAnswerOutcome outcome = await responder.AnswerRequestAsync(
                     session, repositoryPath, myNodeId, myOwnerFingerprint, projectId, senderNodeId, request, now,
                     trustChain, cancellationToken);
-                answeredRequestIds.Add(request.RequestId);
                 if (!outcome.AlreadyFinished)
                 {
                     answered++;
                 }
+
+                if (outcome.InProgress)
+                {
+                    // The cursor stays below this request so the next read takes it up again from
+                    // its recorded progress; this sender's later catch-up envelopes wait until the
+                    // answer finishes.
+                    highestSeqConsidered = raw.Seq - 1;
+                    answerInProgress = true;
+                    break;
+                }
+
+                answeredRequestIds.Add(request.RequestId);
             }
             else if (envelope.Kind == MessageKind.EventsUnavailable)
             {
@@ -289,7 +307,11 @@ public sealed class EventCatchUpInbox(
             }
         }
 
-        highestSeqConsidered = Math.Max(highestSeqConsidered, read.HighestSeqInspected);
+        if (!answerInProgress)
+        {
+            highestSeqConsidered = Math.Max(highestSeqConsidered, read.HighestSeqInspected);
+        }
+
         if (highestSeqConsidered > sinceSeq)
         {
             session.Store(new EventCatchUpInboxCursor
@@ -311,7 +333,7 @@ public sealed class EventCatchUpInbox(
         }
 
         await session.SaveChangesAsync(cancellationToken);
-        return new EventCatchUpInboxReadResult(answered, declined, reverseAsks, reconcilesCompleted);
+        return new EventCatchUpInboxReadResult(answered, declined, reverseAsks, reconcilesCompleted, answerInProgress);
     }
 
     /// <summary>The fleet reconcile <paramref name="requestId"/> is the live ask of, with
