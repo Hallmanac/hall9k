@@ -1,0 +1,91 @@
+hall9k-task-record: 1
+task-id: 01a284eb-572f-74dc-8aca-9fc693fb84a2
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#937
+objective: Envelopes queued for a project while the message sweep visits it, catch-up answers included, are pushed before the sweep leaves that project instead of on the next round's visit, and every message the sweep pushes records as its sentAt the time of the flush that landed it rather than the round's start.
+criteria:
+  - |-
+    Within one sweep round, every envelope queued for a project while the sweep visits that project is pushed to that project's outbox before the sweep moves on to the next project, unless that push fails. This includes everything queued while reading that project's senders and advancing its catch-up requests: a catch-up answer's event batches, its completion or unavailable notice, and any events-request the visit sends. A test in which one call to the sweep reads a peer's events-request shows the answer's envelopes on the transport and marked sent when that same call returns, with no second call.
+  - A visit that queues nothing for the project once its first flush has run makes exactly one transport flush call for that project when mail was pending before that flush, and none when nothing was. When a push for a project fails, the sweep makes no further push attempt for that project in the same round. Tests count transport flush calls for all three cases.
+  - A message the sweep pushes records as its sentAt a clock reading taken when the sweep makes the flush call that lands it, not the time the round started. A test whose peer read is made to wait a known delay D before the answer is queued (for example, through a transport whose read waits D) shows the answer's sentAt at least D later than a time the test captured before calling the sweep, and no earlier than the answer's queuedAt.
+dependencies: [01a2422d-8a30-74cd-a46b-a53d07d8f6bf]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/93fb84a2-envelopes-queued-for-a-project
+published: 2026-12-21 18:05:42Z
+context: |-
+  ## What this task is
+
+  This is the first of three increments of one feature. It changes only when the message sweep
+  pushes what a project visit queues, and which clock reading the sweep stamps as a pushed message's
+  sentAt. Two later increments, each its own task, carry the rest: answering full-history and
+  bootstrap requests in bounded pages whose progress commits with each batch (bounded memory, resume
+  after restart), and keeping a large answer from holding the sweep for other senders and later
+  projects. Do not take on either here.
+
+  ## Where the behaviour lives (commit 61a54134d)
+
+  - `src/Hall9k.Daemon/Messaging/MessageSweepEngine.cs`, `SweepOnceAsync`: `now` is read once at
+    line 69 and passed to everything the round does. Per project, `FlushAsync` runs at line 204 and
+    `ProbeAndReadAsync` at line 207, so anything the visit queues waits for the next round's flush of
+    that project. `SquashAsync` follows at line 208.
+  - `ProbeAndReadAsync` queues in two places during the visit: the per-sender read loop (lines
+    310-427, including the gap-fill request at 389-391 and the answer reached through
+    `EventCatchUpInbox.ReadFromAsync`), and `AdvanceCatchUpAsync` (called at lines 446-447, body
+    484-595), which queues bootstrap, fleet-reconcile, overdue-cascade and held-tail requests.
+    Criterion 1 covers both.
+  - `MessageSweepEngine.FlushAsync` (line 219 on) wraps `MessageOutbox.FlushAsync`, swallows a
+    failed push (it logs and returns false), and handles legacy adoption via
+    `flush.AdoptedLegacyBacklog` (lines 247-251). The comment at lines 103-132 guards against adopting
+    the legacy backlog into a different project; a second flush in the same visit is the same
+    project, so it passes the same `adoptUnassigned` value.
+  - `src/Hall9k.Connectors/Messaging/MessageOutbox.cs`: `FlushAsync` (line 116) returns early with
+    no transport call when nothing is pending (lines 128-137), and stamps its `now` parameter on
+    `FailSend`, `Resend` and `Send` (lines 161, 176, 180). A failed push leaves every envelope with
+    `SentAt` null (lines 149-165), and the pending query selects `SentAt == null`.
+  - The answer itself is queued from `src/Hall9k.Connectors/Replication/EventCatchUpResponder.cs`
+    (`MessageOutbox.QueueAsync` at lines 240, 292 and 366). Those are where the answer is queued, not
+    lines this task changes.
+  - `MessageSweepResult.JustPushed` drives an immediate re-sweep in `MessageSweepLoop.cs` line 36.
+  - Squash retention measures against `SentAt` (`MessageOutbox.SquashAsync`, line 245 on, cutoff at
+    264), so a truthful `SentAt` is the one retention should see.
+  - Test seams: `tests/Hall9k.Tests/Integration/MessageSweepEngineTests.cs` has a
+    `CountingMessageTransport` (line 1040); `MessageTransportTests.cs` and
+    `MessageProjectScopingTests.cs` have failing transports.
+
+  ## Implementation notes
+
+  - A second flush after the read must be skipped when the visit's first flush failed. A failed batch
+    stays pending, so a naive second flush pushes it again even when the visit queued nothing, which
+    doubles failing push attempts per round during an outage. The alternative is to move the single
+    flush after the read, at the cost of mail queued before the visit (CLI sends, replicated events)
+    waiting for the whole read; until the third increment lands that read can be long. Either meets
+    the criteria; the choice is the implementer's.
+  - For sentAt, the sweep takes a fresh clock reading when it makes each flush call and passes it as
+    `MessageOutbox.FlushAsync`'s `now`. The outbox signature, and the squash and retention tests that
+    drive its time through that parameter (`MessageTransportTests.cs` lines 931-1073), stay as they
+    are. Push duration is seconds against a 48-hour retention (`DaemonOptions.cs` line 279), so the
+    flush-call reading is honest enough.
+
+  ## Already investigated, for the pull request to state
+
+  The per-message reads of the message details documents while answering are bounded already:
+  `MessageOutbox.NextSeqAsync` (around line 383) runs one adoption lookup and one highest-seq query
+  per queued envelope, and an answer queues one envelope per batch of events, so the cost scales with
+  batches, not events. Nothing here needs removing; the later paging increment may revisit it if its
+  page size changes the envelope count.
+
+  ## Out of scope
+
+  - A message's queuedAt and its envelope's own timestamp keep the round's clock reading in this
+    change. For the kinds the sweep queues nothing reads them: `QueuedAt` is read only by
+    `PendingOwnAskLookup` and `OwnerActAskLookup`, for messages the CLI and the owner-act watch queue,
+    and an envelope's `At` is only copied into `MessageReceived`. Making them truthful would need a
+    clock threaded into the responder, the catch-up coordinator and the replication outbox, which
+    other increments rewrite.
+  - Other timestamps the round's `now` feeds (request timeouts, answered-at marks, trust and
+    membership reconciliation) stay as they are. Messages queued outside the sweep (CLI commands)
+    already take their own clock reading.
