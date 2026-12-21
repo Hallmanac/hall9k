@@ -1,0 +1,43 @@
+hall9k-task-record: 1
+task-id: 01a299ab-7656-7582-8d89-d129cbf7d741
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#941
+objective: Auto-pr-review's recall check reads review-request timelines with one batched GitHub GraphQL call per project per sweep, instead of one call per pr-review task.
+criteria:
+  - In one auto-pr-review sweep, the recall check's review-request timeline reads for a project are made as one batched GitHub GraphQL call. The check splits them into further calls only when the number of pull requests to read exceeds a fixed per-call cap, which is a named constant in the code that the tests can read. A test that sweeps one project with at least ten pr-review tasks whose pull requests have left the review-requested search records exactly one timeline call for that project's repository. A test with N pull requests, where N is greater than the cap, reads the cap from that constant rather than repeating a literal, and records N divided by the cap, rounded up, calls.
+  - |-
+    The batch holds exactly the pull requests that the branch this change is stacked on would read one at a time: a pull request that branch remembers as merged or closed is not in the batch, and neither is the pull request of a task that branch's placement rule leaves to another node. For each pull request in the batch, the recall check sees the same facts the single read gives it on that branch: whether a removal of this login's review request was found, that removal's actor and time, the pull request's author, and the pull request's state. Recalls are recorded, and merged or closed pull requests are remembered, exactly as they are on that branch. The existing recall tests still pass, changed only in how their fake GitHub answers are scripted and in how they count reads (a pull request counts as read when it appears in a batched call).
+  - |-
+    A batched call whose standard output parses to a GraphQL `data` object is read entry by entry, whatever gh's exit code, and each pull request it resolves is used as the second criterion describes. A pull request the response does not resolve (a null entry, a missing field, or an error naming that entry), and every pull request in a call whose output holds no usable `data` object (a thrown runner, empty output, or output that does not parse), is read as not observed for that sweep: no recall is recorded, the pull request is not remembered as merged or closed, and the next sweep reads it again. One test scripts a partially resolved response with a non-zero exit code and an error naming one entry, and shows that the other entries' recalls are still recorded and the unresolved one is read again on the next sweep. Another test covers a call that fails with no output.
+  - The pull request description states how many GitHub calls one sweep makes for the recall check over ten such tasks in one project, before and after the change, as the test in the first criterion counts them.
+dependencies: [01a28a15-f235-74cf-abb9-ee63eff89e4a]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/cbf7d741-auto-pr-review-s-recall-check
+published: 2026-12-21 18:11:52Z
+context: |-
+  ## Where the cost comes from
+
+  Pointers are against commit 61a54134d. The branch this is stacked on (task eff89e4a) changes the same code, so read that branch first; it does not exist yet at that commit, which the dependency on it handles.
+
+  - `AutoPrReviewEngine.ConcludeWithdrawnAsync` (src/Hall9k.Daemon/AutoPrReview/AutoPrReviewEngine.cs) selects this owner's open, auto-minted pr-review tasks for the project being swept and calls `ConcludeOneAsync` for each one whose pull request is missing from `ListReviewRequestedAsync`. Each call runs `GitHubReviewAssignments.FindMostRecentRequestActorAsync` (src/Hall9k.Connectors/WorkItems/GitHubReviewAssignments.cs) with `ReviewTimelineEventKind.Removed`: one `gh api graphql` call with `TimelineQuery` per task per sweep. A submitted review clears the request, so most tasks with a posted review on a still-open pull request land in this loop on every sweep. The stacked branch already stops reading merged and closed pull requests and adds a placement rule for dispatched tasks; this change batches what is left.
+  - The recall check runs once per project inside `SweepProjectAsync`, and two projects on one install can point at one repository. Batching is per project; nothing here needs reads merged across projects.
+
+  ## How gh answers a partial response
+
+  gh exits non-zero whenever a GraphQL response carries any error, including a single `NOT_FOUND` entry among otherwise resolved aliases, and it still writes the full response body, partial `data` included, to standard output. Observed with gh 2.108.0: a query with one resolvable and one unresolvable aliased `pullRequest` exited 1, standard output held `{"data":{"repository":{"a":{...},"b":null}},"errors":[{"type":"NOT_FOUND","path":["repository","b"],...}]}`, and standard error named the missing number. The single read today treats any non-zero exit as not observed; copying that rule into the batch would let one unresolvable number (a stale number, or a reference naming another repository, since only the number is taken from it) block every recall in the project on every sweep. Script the partial-response test the way gh actually behaves.
+
+  ## Approach, as a starting point
+
+  - Build one query per project's repository from aliased `pullRequest(number: N)` selections carrying today's `TimelineQuery` fields plus the state field the stacked branch adds. `ParseMostRecentRequestActor` walks from the document root (`data.repository.pullRequest`); lift its per-pull-request body so each alias is parsed by the same rules. Pick a per-call cap well inside GitHub's GraphQL node and complexity limits and name it as an `internal` constant (both `Hall9k.Connectors` and `Hall9k.Daemon` grant `InternalsVisibleTo` to `Hall9k.Tests`).
+  - Fetch once per project before the recall loop, then hand each task its pull request's result. Keep the stacked branch's rules intact: a pull request remembered as merged or closed, or a task its placement rule leaves to another node, is not in the batch, and a recall read but not recorded still leaves the task to be read again.
+  - `GitHubReviewAssignmentsTests` (tests/Hall9k.Tests/Connectors) covers query building and parsing; `PrReviewTaskEngineTests` (tests/Hall9k.Tests/Integration) covers the recall path through the fake process runner, whose unmatched `graphql` calls currently all get one single-pull-request timeline shape. No live GitHub calls in tests. Those integration tests share one database and `PollOnceAsync` sweeps every unarchived project in it, so give each counting test its own repository name and pull request numbers.
+
+  ## Out of scope
+
+  - The mint path's own timeline read in `DecideAsync` (one per review request no live task covers) and the mention reads (`FindMentionCommentsAsync`) stay single reads. Their count follows uncovered requests and mentions, not open tasks. The mint read may share the batched helper, but that is not required.
+  - Rate-limit handling. A timeline read refused for a spent rate limit still reads as not observed, as today, and the auto-pr-review poll's back-off is unchanged. Once the GraphQL budget is spent, the next sweep's `ListReviewRequestedAsync` (itself a GraphQL search through gh) fails every project on that account, and the existing back-off widens then.
+  - Note for the orchestrator: the idea this came from (1683d2d5) asks for two things, batching and a back-off that sees the counter that actually runs out. This change answers only the batching half once it merges; the back-off half was cut from this draft as a separate, smaller-value increment and is still open on the idea, to be cut as its own task if it is still wanted.
