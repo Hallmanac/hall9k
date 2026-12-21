@@ -1,0 +1,99 @@
+hall9k-task-record: 1
+task-id: 01a299ae-261b-7500-abe8-0787206bb020
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#939
+objective: A large catch-up answer is spread over several message sweep rounds, each doing a bounded slice of it, so while a full-history answer is still being sent, other senders' messages in the same project are read and later projects are flushed in the same round rather than after the whole answer.
+criteria:
+  - For any one events-request, one sweep round reads at most a fixed number of pages of candidate events from the event store and then stops, leaving the answer in progress for a later round. The number is a named value, separate from the page size, that a test can lower. A round stops at that limit whether or not the pages it read matched anything, so a long stretch of history that matches nothing is also spread over rounds rather than scanned whole in one round.
+  - |-
+    A test runs one call of MessageSweepEngine.SweepOnceAsync over two eligible projects, with the page size and the per-round page limit lowered so a full-history request (SinceGlobalSequence 0) needs several rounds to answer. In the lower-id project, a requester's outbox holds that request, and a second sender holds a message addressed to this node; the test fixes the order in which the round reads the two outboxes so the second sender's is read after the requester's, rather than relying on the transport's own order. The higher-id project has a message of this node's queued and not yet sent. When that one call returns, the second sender's message has been received here, the higher-id project's message is on the transport and marked sent, and the answer is not finished: no events-answer-complete envelope has been queued for it.
+  - The same test, or a sibling, keeps calling SweepOnceAsync with the requester pushing nothing further, so its outbox tip never moves. The answer continues on each later round from where the previous round stopped, and finishes. Across all rounds every matching event is queued exactly once, in global sequence order, within EventReplicationOutbox.MaxEventsPerEnvelope and MaxBytesPerEnvelope; the events-answer-complete envelope is queued exactly once, after the last batch, carrying the total number of batches queued across every round. Once it has been queued, a further round answers that request no more.
+  - A history whose first matching event lies further in than the per-round page limit reaches (so at least one round reads only pages that match nothing) is answered with its events and an events-answer-complete envelope, never with events-unavailable. A history that matches nothing in any page, spanning more pages than the per-round page limit, gets exactly one events-unavailable notice, queued on the round that finishes the scan and on no earlier round. A test covers both with the per-round page limit lowered.
+  - |-
+    A round that reads at least one page of an answer still in progress returns a MessageSweepResult with which MessageSweepLoop starts the next round without waiting the active or idle poll interval, whether or not those pages matched anything, so neither a large answer nor a long stretch of history that matches nothing is slowed to one slice per poll interval. A round in which the push for that answer's project failed does not start the next round early on account of the answer. A test asserts the result in three cases: a round that pushed part of an answer, a round whose pages matched nothing and so pushed nothing, and a round whose push failed.
+  - The existing suites MessageSweepEngineTests (both the Daemon and the Integration classes of that name), MessageSweepLoopTests, EventCatchUpTests, EventCatchUpResponderStreamsTests, ProjectTeamHistoryCatchUpTests and FleetReconcileTests pass unchanged, and so do the tests added by the two changes this one builds on (pushing what a project visit queues before leaving it, and answering in bounded, resumable pages).
+dependencies: [01a299ae-261b-74ff-88b2-9cd6d4d16d59]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/206bb020-a-large-catch-up-answer-is-spr
+published: 2026-12-21 18:05:52Z
+context: |-
+  ## What this task is
+
+  This is the third of three increments of one feature. The first makes the sweep push what a
+  project's read queues before it leaves that project, with honest queuedAt and sentAt times. The
+  second, the branch this one stacks on, answers an events-request in bounded pages and records the
+  answer's progress per requester and request, committed with each queued batch, so a restart resumes
+  instead of starting over. This task uses that durable progress to stop an answer partway through a
+  round on purpose and continue it next round, so one large answer no longer holds every later
+  sender's read and every later project's flush until it finishes. It changes when an answer yields,
+  not what an answer contains.
+
+  ## Where the behaviour lives (commit 61a54134d; the two increments below this one move some of it)
+
+  - `src/Hall9k.Daemon/Messaging/MessageSweepEngine.cs`, `SweepOnceAsync`: projects run one after
+    another in id order. Per project, the flush is at line 204 and `ProbeAndReadAsync` at line 207.
+    Inside `ProbeAndReadAsync` (line 262 on), senders are read one after another (loop from line 310),
+    and for each sender the catch-up read (line 411) runs after that sender's notes and events reads.
+    So an answer built inside the catch-up read holds every later sender in the project and every
+    later project.
+  - The tip cache at line 425 records a sender's tip once its three reads complete, and
+    `SendersToRead` (line 1075) skips a sender whose tip has not moved. A sender whose request is
+    still being answered must not be recorded as fully read, or the answer never continues until the
+    requester happens to push again. The cache is per process, so a restart re-reads every sender.
+  - `src/Hall9k.Connectors/Replication/EventCatchUpInbox.cs`, `ReadFromAsync`: envelopes are read in
+    seq order (line 84), the request is answered at line 149, and the cursor is stored once at the
+    end (line 290). For an answer left in progress, the cursor must stay below that request's
+    envelope so the next round reads the request again and resumes from its recorded progress. The
+    later catch-up envelopes from the same sender then wait until the answer finishes; that sender's
+    notes and replicated events keep flowing, because `MessageInbox` and `EventReplicationInbox` keep
+    cursors of their own. The reverse ask queued before the answer (lines 140-147) is guarded by its
+    reconcile record, so reading the request again does not repeat it.
+  - `MessageSweepResult` (line 26) and `MessageSweepLoop.cs` line 36: `JustPushed` already makes the
+    loop skip its wait.
+
+  ## Things to keep
+
+  - The progress record the previous increment adds is what carries an answer from one round to the
+    next. When a round stops after reading pages that queued nothing (or with a partial batch
+    pending), the position must still be recorded, or the next round reads the same pages again and
+    the answer never advances. Flushing a partial batch as its own envelope when the round stops is
+    allowed; batch boundaries are not pinned.
+  - The terminal envelope's count is compared by `FleetReconcileRules.NoteComplete` with the
+    requester's own count of envelopes read, so it is the total across every round.
+  - On the requesting side, `AnsweredAt` is set when content from the asked candidate applies
+    (`EventReplicationInbox.cs` line 546), and an outstanding gap-fill or bootstrap cascades to its
+    next candidate once `DaemonOptions.EventCatchUpRequestTimeout` (five minutes by default) has
+    passed since it was sent with no answer (`EventCatchUpCoordinator.AdvanceOverdueRequestsAsync`,
+    line 1041). A request whose early pages match is not delayed, because its first slice is pushed
+    in the round that reads it. Two cases can be later than today. The first is a request whose
+    leading pages match nothing, such as a bootstrap on a node whose event log begins with other
+    projects' history; criterion 5 keeps those rounds back to back, so it takes about as long as
+    today's single scan plus each round's fixed cost (next bullet). The second is a later request
+    from the same sender, which is not read until the earlier answer finishes. Either can time out on
+    the requester, which then asks its next candidate too. That costs a duplicate answer, which the
+    requester applies idempotently, and loses nothing; a request with no other candidate is marked
+    exhausted.
+  - Every round pays a fixed cost again: the sweep recomputes each eligible project's trust chain
+    (`MessageSweepEngine.cs` line 142) and probes its message refs over the network
+    (`GitLedgerMessageTransport.cs` line 150), and a sender whose tip is not recorded is fetched again
+    by all three of its reads. Back-to-back rounds multiply that cost for every round an answer spans,
+    while a large per-round limit lengthens each round. State the per-round page limit's default in
+    the pull request with this trade-off, including how many rounds a log of a few hundred thousand
+    events would take.
+
+  ## Approach, and what was rejected
+
+  The smallest change is a per-round limit inside the existing sweep. Moving answers to a worker of
+  their own was considered and not proposed: it would run outbox sequence allocation
+  (`MessageOutbox.NextSeqAsync`, which reads the highest seq and adds one) concurrently with the
+  sweep's own queueing for the same project, which the sweep never does today, and it needs a second
+  loop to own the cursor and the tip cache.
+
+  ## Out of scope
+
+  The page size, what an answer contains, the requester's side, and any change to the order in which
+  projects or senders are read.
