@@ -1,0 +1,97 @@
+hall9k-task-record: 1
+task-id: 01a299ae-261b-74ff-88b2-9cd6d4d16d59
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#938
+objective: A full-history or bootstrap events-request is answered while holding at most one bounded page of events in memory rather than the whole history answered, and a daemon restart partway through the answer resumes after the last batch already queued instead of re-sending the answer from the start.
+criteria:
+  - |-
+    While answering any events-request, EventCatchUpResponder reads candidate events from the event store in pages. Each page is read in ascending global sequence order, starts after the highest global sequence of the previous page rather than at an offset, and is limited to the page size. The page size defaults to a named constant no larger than 2,000 events and can be lowered for one responder instance, for example through an optional constructor parameter; it is not a mutable static. The answer never holds a list of every candidate event or every matching record: apart from the current page it holds at most one envelope's pending batch. This is checked by reading AnswerAsync. Reads that do not fetch candidate events (the switch-on lookup, ownership lookups, and the run-stream lookup for a named stream) are outside this criterion.
+  - An uninterrupted answer queues the same envelopes, with the same bodies in the same order, whatever the page size. Batches carry over page boundaries and are split by the same EventReplicationOutbox.MaxEventsPerEnvelope and MaxBytesPerEnvelope rule as at commit 61a54134d, so paging adds no envelopes. A test seeds a store holding at least five pages of events at a lowered page size, including pages in which no event matches and events removed by the private, fleet-scope, project-identity, and never-echo-the-requester exclusions. It answers a full-history request (SinceGlobalSequence 0) and a bootstrap request, each once with the lowered page size and once with a page size larger than the store, under separate request ids, and asserts that the two answers to each shape queue identical batch bodies in the same order and events-answer-complete envelopes carrying the same count.
+  - The answer's progress (the position after which it resumes, the number of batches queued so far, and whether its terminal envelope has been queued) is recorded per requester and request. It is written in the same SaveChangesAsync as every envelope the answer queues, whether an events batch, the events-answer-complete envelope, or the events-unavailable notice, so no committed envelope of an answer exists without the progress that accounts for it.
+  - A test interrupts an answer after some but not all of its batches have been queued (for example by cancelling after a chosen number of commits), then answers the same request again in a fresh session. It shows that every matching event was queued exactly once across the two attempts, in ascending global sequence order, and that the events-answer-complete envelope is queued once, carrying the total number of batches queued across both attempts.
+  - |-
+    A request whose answer has queued its terminal envelope (events-answer-complete, or events-unavailable when nothing matched) is not answered again when the same request envelope is read again, for example after a restart that came before the catch-up inbox cursor was saved. A test covers this with a sender's read that holds two requests: the first request's answer finishes and the second's is interrupted, and reading both again resumes the second from its progress and does not answer the first again.
+  - The events-unavailable notice ("nothing held here matches this request") is queued only when the whole history scanned, across every page and every resumed attempt, matched nothing, and never alongside an events batch for the same request. A test covers a request with no matches spanning several pages.
+  - A request's progress is removed in the same commit that moves the catch-up inbox cursor past that request's envelope, and in no earlier commit. A test shows that no progress record is left for a request after its sender's read completes.
+  - The existing catch-up suites (EventCatchUpTests, EventCatchUpResponderStreamsTests, ProjectTeamHistoryCatchUpTests, FleetReconcileTests) pass unchanged.
+dependencies: [01a284eb-572f-74dc-8aca-9fc693fb84a2, 01a2422d-8a30-74cd-a46b-a53d07d8f6bf]
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/d4d16d59-a-full-history-or-bootstrap-ev
+published: 2026-12-21 18:05:47Z
+context: |-
+  ## What this task is
+
+  This is the second of three increments of one feature. It changes only how the catch-up responder
+  reads and queues an answer: in bounded pages, with durable per-request progress so a restart
+  resumes. The first increment (the branch this one stacks on) pushes what a read queues within the
+  same project visit and stamps honest queuedAt and sentAt times. The third makes a large answer stop
+  holding the message sweep for other senders and later projects; it builds on the durable progress
+  this task adds, so keep the progress record usable across sweep rounds, but do not change the
+  sweep's scheduling here.
+
+  ## Where the behaviour lives (commit 61a54134d)
+
+  - `src/Hall9k.Connectors/Replication/EventCatchUpResponder.cs`, `AnswerAsync` (line 59 on): the
+    whole candidate history is read into one list at line 102, every match is serialized into a
+    second list (142-236), and only then are batches queued (249-276), followed by the terminal
+    `events-answer-complete` envelope (292-298) or, when nothing matched, `events-unavailable`
+    (238-247). Peak memory is therefore proportional to the history answered.
+  - A full-history ask is the `SinceGlobalSequence = 0` shape (`EventCatchUpCoordinator.cs` around
+    line 959, the fleet reconcile's ask); a bootstrap names nothing
+    (`EventReplicationCodec.EventsRequestRecord.IsBootstrap`, `src/Hall9k.Domain/Features/Replication/EventReplicationCodec.cs` line 160).
+  - Each queued envelope already commits on its own: `MessageOutbox.QueueAsync` calls
+    `SaveChangesAsync` (`src/Hall9k.Connectors/Messaging/MessageOutbox.cs` line 84). Storing the
+    progress document on the session before that call puts both in one transaction.
+  - `src/Hall9k.Connectors/Replication/EventCatchUpInbox.cs`: the answer runs inline (line 149) and
+    `EventCatchUpInboxCursor` is stored once, after every envelope in the sender's read (287-299).
+    A restart mid-answer leaves the cursor unmoved, so the request envelope is read again; that
+    re-read is the natural resume point. The cursor counts envelopes in the sender's outbox, and one
+    request is one envelope, so committing the cursor more often cannot resume partway through one
+    answer. Because every `QueueAsync` commits the shared session, a progress delete staged after one
+    request's answer would be committed by the next request's first envelope, before the cursor
+    save; that is why criterion 7 ties removal to the cursor commit itself.
+  - The reverse ask queued before the answer (`EventCatchUpInbox.cs` lines 140-147) is already
+    guarded by its reconcile record, so a resumed answer does not repeat it.
+  - The responder is constructed directly in tests (for example `MessageSweepEngineTests.cs` line 128
+    and `ProjectTeamHistoryCatchUpTests.cs` line 414), and test classes run in parallel, which is why
+    criterion 1 asks for a per-instance page size rather than a static a test could lower.
+
+  ## Things the answer must keep
+
+  - Ascending global sequence order. The receiving `EventReplicationInbox` appends in the order it
+    reads and refuses out-of-order records per origin (see the comment at responder lines 94-101).
+    A resumed answer continues after the last event of the last committed batch.
+  - The terminal envelope's count is what `FleetReconcileRules.NoteComplete` records beside the
+    requester's own count of envelopes read; after a resume it must be the total across attempts,
+    or a completed reconcile reads as a partly lost answer.
+  - The switch-on exclusion (lines 138-140, 145-148) is untouched: it applies to the gap-fill shape
+    only.
+  - A gap-fill page applies the requester's origin-sequence bound in the database, alongside the
+    origin filter the gap-fill narrowing added, so that adding history at or below the bound adds no
+    page reads. Applied in memory, each extra page of below-bound history would cost a query, and the
+    gap-fill narrowing's request-count test in EventCatchUpTests would break.
+  - The paging belongs in the shared loop, so the stream and gap-fill shapes get it too; that is
+    intended and needs no criteria of its own beyond the existing suites.
+
+  ## Dependencies
+
+  Stacked on increment 1 because both edit the `MessageOutbox.QueueAsync` call sites in the
+  responder (lines 240, 259, 273, 292): increment 1 changes which clock reading those calls stamp.
+  Blocked by the gap-fill draft because that draft rewrites the same query and loop in
+  `AnswerAsync`; build on top of its narrowed gap-fill query rather than alongside it.
+
+  ## Already investigated
+
+  The per-envelope `MessageOutbox.NextSeqAsync` cost (one adoption lookup and one highest-seq query
+  per queued envelope, around line 383) scales with batches, not events. Batches carry over page
+  boundaries (criterion 2), so paging does not change the envelope count, and nothing about the
+  per-envelope cost needs changing here.
+
+  ## Out of scope
+
+  Per-stream ownership lookup, moving answers off the message sweep, and any change to the
+  requester's side.
