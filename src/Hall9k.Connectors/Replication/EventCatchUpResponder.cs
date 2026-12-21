@@ -62,10 +62,14 @@ namespace Hall9k.Connectors.Replication;
 /// queued is not answered again.
 /// </para>
 /// <para>
-/// <see cref="AnswerRequestAsync"/> reads at most <c>maxPagesPerRound</c> pages
-/// (<see cref="DefaultMaxPagesPerRound"/> unless a caller lowers it) and then stops, leaving the
-/// answer in progress for the next message sweep round, so one large answer does not hold every
-/// later sender's read and every later project's flush until it finishes.
+/// <see cref="AnswerRequestAsync"/> reads at most <c>maxPagesPerRound</c> pages and then stops,
+/// leaving the answer in progress for the next message sweep round, so one large answer does not
+/// hold every later sender's read and every later project's flush until it finishes. The default,
+/// <see cref="DefaultMaxPagesPerRound"/>, is unbounded, so an answer is read to the end in one round
+/// as it always was: spreading it over rounds lets a live event for a stream the answer has only
+/// half delivered land between two slices, which raises that stream's high-water mark on the asking
+/// node and makes it refuse the rest of the stream's answer. Slicing stays off until the asking side
+/// holds such events back while the answer is still arriving.
 /// </para>
 /// </summary>
 public sealed class EventCatchUpResponder(
@@ -79,8 +83,9 @@ public sealed class EventCatchUpResponder(
 
     /// <summary>How many pages one call of <see cref="AnswerRequestAsync"/>, which is one message
     /// sweep round, reads for one request before it stops and leaves the rest for the next round.
-    /// At the default page size that is 20,000 candidate events a round.</summary>
-    public const int DefaultMaxPagesPerRound = 20;
+    /// Unbounded, so slicing is off unless a caller sets a limit: see this class's own doc for why
+    /// it is not yet safe to turn on.</summary>
+    public const int DefaultMaxPagesPerRound = int.MaxValue;
 
     private readonly int _pageSize = pageSize > 0
         ? pageSize

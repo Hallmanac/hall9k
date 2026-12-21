@@ -5660,7 +5660,8 @@ public sealed class EventReplicationTests : IClassFixture<PostgresFixture>, IAsy
     /// genesis can end before the stream's middle arrives. A tail held here from before the answer
     /// must wait for the answer's completion: replaying it at the end of the first slice's read
     /// would put the stream's high-water mark past the middle, and the next slice's middle would be
-    /// refused as out of order and lost. The held-tail sweep must not replay it in between either.
+    /// refused as out of order and lost. The held-tail sweep must not replay it in between either,
+    /// even past its give-up timeout from the genesis, while later slices keep arriving.
     /// </summary>
     [Fact]
     public async Task A_held_tail_waits_for_a_catch_up_answer_spread_over_rounds_to_finish_before_it_replays()
@@ -5676,7 +5677,8 @@ public sealed class EventReplicationTests : IClassFixture<PostgresFixture>, IAsy
         FakeLedger ledger = new();
         await SeedNodeFileAsync(ledger, nodeA, cts.Token);
         InMemoryMessageTransport transport = new(ledger);
-        EventReplicationInbox replicationInbox = new(transport, new ListLogger<EventReplicationInbox>());
+        EventReplicationInbox replicationInbox = new(
+            transport, new ListLogger<EventReplicationInbox>(), holdTailUntilAnswerCompletes: true);
         MessageOutbox messageOutbox = new(transport);
         (LedgerCommitter committer, LedgerSigningKey signingKey) = Signing("node-a");
 
@@ -5730,24 +5732,34 @@ public sealed class EventReplicationTests : IClassFixture<PostgresFixture>, IAsy
             EventReplicationCodec.EncodeBatch([addedRecord]), Now.AddSeconds(5));
         (await ReadAsync(Now.AddSeconds(6))).Should().Be(1, "the genesis starts the stream and the tail keeps waiting");
 
-        await using (IDocumentSession session = storeB.LightweightSession())
+        async Task<HeldTailSweepResult> SweepAsync(DateTimeOffset at)
         {
-            HeldTailSweepResult sweep = await new EventCatchUpCoordinator().RequestHeldTailStreamsAsync(
+            await using IDocumentSession session = storeB.LightweightSession();
+            return await new EventCatchUpCoordinator().RequestHeldTailStreamsAsync(
                 session, projectId, nodeB, "owner-b-fingerprint", "1.0.0", settleWindow: TimeSpan.Zero,
-                reMintCooldown: TimeSpan.FromMinutes(10), maxAsksPerSweep: 10, Now.AddSeconds(7), cts.Token);
-            sweep.StreamsToReplay.Should().BeEmpty("the answer that started the stream is still arriving");
-            sweep.AsksMinted.Should().Be(0);
+                reMintCooldown: TimeSpan.FromMinutes(5), maxAsksPerSweep: 10, at, cts.Token);
         }
 
-        // The answer's second round carries the middle, then the answer's completion.
+        HeldTailSweepResult early = await SweepAsync(Now.AddSeconds(7));
+        early.StreamsToReplay.Should().BeEmpty("the answer that started the stream is still arriving");
+        early.AsksMinted.Should().Be(0);
+
+        // The answer's second round, four minutes on, carries the middle.
         await SendAsync(
             MessageAudience.Node(nodeB), requestId.ToString(), MessageKind.Events,
-            EventReplicationCodec.EncodeBatch([branchPushedRecord]), Now.AddSeconds(8));
+            EventReplicationCodec.EncodeBatch([branchPushedRecord]), Now.AddMinutes(4));
+        (await ReadAsync(Now.AddMinutes(4).AddSeconds(1))).Should().Be(1, "the middle applies behind the genesis");
+
+        // Six minutes after the genesis, but two after the latest slice: still waiting.
+        HeldTailSweepResult late = await SweepAsync(Now.AddMinutes(6));
+        late.StreamsToReplay.Should().BeEmpty("the latest slice restarted the wait, so the answer is still arriving");
+
+        // The answer's last round carries only its completion.
         await SendAsync(
             MessageAudience.Node(nodeB), requestId.ToString(), MessageKind.EventsAnswerComplete,
             EventReplicationCodec.EncodeAnswerComplete(new EventReplicationCodec.EventsAnswerCompleteRecord(requestId, 2)),
-            Now.AddSeconds(8));
-        (await ReadAsync(Now.AddSeconds(9))).Should().Be(2, "the middle applies, then the held tail replays behind it");
+            Now.AddMinutes(7));
+        (await ReadAsync(Now.AddMinutes(7).AddSeconds(1))).Should().Be(1, "the held tail replays behind the middle");
 
         await using (IQuerySession session = storeB.QuerySession())
         {
