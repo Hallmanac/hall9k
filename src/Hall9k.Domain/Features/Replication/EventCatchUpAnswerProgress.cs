@@ -16,8 +16,9 @@ public sealed class EventCatchUpAnswerProgress
 
     public Guid RequestId { get; set; }
 
-    /// <summary>This node's global sequence of the last event in the last batch queued; a resumed
-    /// answer reads only events after it.</summary>
+    /// <summary>This node's global sequence after which the answer resumes: the last event in the
+    /// last batch queued, or the end of the last page read when a round stopped at its page limit.
+    /// A resumed answer reads only events after it.</summary>
     public long ResumeAfterSequence { get; set; }
 
     /// <summary>Events batches queued so far across every attempt; the terminal

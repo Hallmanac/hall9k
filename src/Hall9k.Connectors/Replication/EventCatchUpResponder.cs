@@ -61,19 +61,38 @@ namespace Hall9k.Connectors.Replication;
 /// restart resumes after the last batch already queued, and a request whose terminal envelope is
 /// queued is not answered again.
 /// </para>
+/// <para>
+/// <see cref="AnswerRequestAsync"/> reads at most <c>maxPagesPerRound</c> pages
+/// (<see cref="DefaultMaxPagesPerRound"/> unless a caller lowers it) and then stops, leaving the
+/// answer in progress for the next message sweep round, so one large answer does not hold every
+/// later sender's read and every later project's flush until it finishes.
+/// </para>
 /// </summary>
 public sealed class EventCatchUpResponder(
-    ReplicationProjectResolver ownership, ILedger ledger, int pageSize = EventCatchUpResponder.DefaultPageSize)
+    ReplicationProjectResolver ownership,
+    ILedger ledger,
+    int pageSize = EventCatchUpResponder.DefaultPageSize,
+    int maxPagesPerRound = EventCatchUpResponder.DefaultMaxPagesPerRound)
 {
     /// <summary>How many candidate events one page reads from the event store.</summary>
     public const int DefaultPageSize = 1_000;
+
+    /// <summary>How many pages one call of <see cref="AnswerRequestAsync"/>, which is one message
+    /// sweep round, reads for one request before it stops and leaves the rest for the next round.
+    /// At the default page size that is 20,000 candidate events a round.</summary>
+    public const int DefaultMaxPagesPerRound = 20;
 
     private readonly int _pageSize = pageSize > 0
         ? pageSize
         : throw new ArgumentOutOfRangeException(nameof(pageSize), pageSize, "A page holds at least one event.");
 
-    /// <summary><see cref="AnswerRequestAsync"/>, reporting only how many events batches this call
-    /// queued.</summary>
+    private readonly int _maxPagesPerRound = maxPagesPerRound > 0
+        ? maxPagesPerRound
+        : throw new ArgumentOutOfRangeException(
+            nameof(maxPagesPerRound), maxPagesPerRound, "A round reads at least one page.");
+
+    /// <summary>Answers <paramref name="request"/> to the end in one call, with no per-round page
+    /// limit, reporting only how many events batches this call queued.</summary>
     public async Task<int> AnswerAsync(
         IDocumentSession session,
         string repositoryPath,
@@ -86,16 +105,17 @@ public sealed class EventCatchUpResponder(
         TrustChain? trustChain,
         CancellationToken cancellationToken)
     {
-        EventCatchUpAnswerOutcome outcome = await AnswerRequestAsync(
+        EventCatchUpAnswerOutcome outcome = await AnswerPagesAsync(
             session, repositoryPath, myNodeId, myOwnerFingerprint, projectId, requesterNodeId, request, now, trustChain,
-            cancellationToken);
+            maxPages: int.MaxValue, cancellationToken);
         return outcome.BatchesQueued;
     }
 
-    /// <summary>Answers <paramref name="request"/>, resuming from its recorded progress when an
-    /// earlier attempt was interrupted, and doing nothing when an earlier attempt already queued the
-    /// terminal envelope.</summary>
-    public async Task<EventCatchUpAnswerOutcome> AnswerRequestAsync(
+    /// <summary>One round's slice of the answer to <paramref name="request"/>: resumes from its
+    /// recorded progress, reads at most the per-round page limit, and returns an outcome whose
+    /// <see cref="EventCatchUpAnswerOutcome.InProgress"/> is true when it stopped before the end.
+    /// Does nothing when an earlier attempt already queued the terminal envelope.</summary>
+    public Task<EventCatchUpAnswerOutcome> AnswerRequestAsync(
         IDocumentSession session,
         string repositoryPath,
         Guid myNodeId,
@@ -105,6 +125,22 @@ public sealed class EventCatchUpResponder(
         EventReplicationCodec.EventsRequestRecord request,
         DateTimeOffset now,
         TrustChain? trustChain,
+        CancellationToken cancellationToken) =>
+        AnswerPagesAsync(
+            session, repositoryPath, myNodeId, myOwnerFingerprint, projectId, requesterNodeId, request, now, trustChain,
+            _maxPagesPerRound, cancellationToken);
+
+    private async Task<EventCatchUpAnswerOutcome> AnswerPagesAsync(
+        IDocumentSession session,
+        string repositoryPath,
+        Guid myNodeId,
+        string myOwnerFingerprint,
+        Guid projectId,
+        Guid requesterNodeId,
+        EventReplicationCodec.EventsRequestRecord request,
+        DateTimeOffset now,
+        TrustChain? trustChain,
+        int maxPages,
         CancellationToken cancellationToken)
     {
         Guid progressId = EventReplicationStreamId.ForCatchUpAnswerProgress(requesterNodeId, request.RequestId);
@@ -113,7 +149,7 @@ public sealed class EventCatchUpResponder(
             ?? new EventCatchUpAnswerProgress { Id = progressId, RequesterNodeId = requesterNodeId, RequestId = request.RequestId };
         if (progress.TerminalQueued)
         {
-            return new EventCatchUpAnswerOutcome(0, AlreadyFinished: true);
+            return new EventCatchUpAnswerOutcome(0, AlreadyFinished: true, InProgress: false);
         }
 
         // idea 8c5993c5: the requester's own owner root, resolved from the live trust chain — null
@@ -198,6 +234,7 @@ public sealed class EventCatchUpResponder(
         long batchLastSequence = 0;
         int queuedThisCall = 0;
         long pageAfter = progress.ResumeAfterSequence;
+        int pagesRead = 0;
         while (true)
         {
             long after = pageAfter;
@@ -206,6 +243,7 @@ public sealed class EventCatchUpResponder(
                 .OrderBy(e => e.Sequence)
                 .Take(_pageSize)
                 .ToListAsync(cancellationToken);
+            pagesRead++;
 
             foreach (IEvent candidate in page)
             {
@@ -240,6 +278,27 @@ public sealed class EventCatchUpResponder(
             }
 
             pageAfter = page[^1].Sequence;
+            if (pagesRead >= maxPages)
+            {
+                // The round's share is read. The position recorded is the end of the last page,
+                // whether or not anything matched, so the next round starts after it; a pending
+                // partial batch leaves now as its own envelope, which records the same position.
+                if (batch.Count > 0)
+                {
+                    await QueueBatchAsync(
+                        session, progress, pageAfter, myNodeId, projectId, myOwnerFingerprint, requesterNodeId,
+                        request.RequestId, batch, now, cancellationToken);
+                    queuedThisCall++;
+                }
+                else
+                {
+                    progress.ResumeAfterSequence = pageAfter;
+                    session.Store(progress);
+                    await session.SaveChangesAsync(cancellationToken);
+                }
+
+                return new EventCatchUpAnswerOutcome(queuedThisCall, AlreadyFinished: false, InProgress: true);
+            }
         }
 
         if (batch.Count > 0)
@@ -263,7 +322,7 @@ public sealed class EventCatchUpResponder(
                 EventReplicationCodec.EncodeUnavailable(new EventReplicationCodec.EventsUnavailableRecord(
                     request.RequestId, "nothing held here matches this request")),
                 now, cancellationToken);
-            return new EventCatchUpAnswerOutcome(0, AlreadyFinished: false);
+            return new EventCatchUpAnswerOutcome(0, AlreadyFinished: false, InProgress: false);
         }
 
         // The terminal envelope (task 252bc5cf), after the last batch and never instead of one: an
@@ -290,7 +349,7 @@ public sealed class EventCatchUpResponder(
                 request.RequestId, progress.BatchesQueued)),
             now, cancellationToken);
 
-        return new EventCatchUpAnswerOutcome(queuedThisCall, AlreadyFinished: false);
+        return new EventCatchUpAnswerOutcome(queuedThisCall, AlreadyFinished: false, InProgress: false);
     }
 
     /// <summary>
@@ -456,11 +515,11 @@ public sealed class EventCatchUpResponder(
     /// </para>
     /// </summary>
     private static Task QueueBatchAsync(
-        IDocumentSession session, EventCatchUpAnswerProgress progress, long batchLastSequence, Guid myNodeId,
+        IDocumentSession session, EventCatchUpAnswerProgress progress, long resumeAfterSequence, Guid myNodeId,
         Guid projectId, string myOwnerFingerprint, Guid requesterNodeId, Guid requestId,
         List<EventReplicationCodec.ReplicatedEventRecord> batch, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        progress.ResumeAfterSequence = batchLastSequence;
+        progress.ResumeAfterSequence = resumeAfterSequence;
         progress.BatchesQueued++;
         session.Store(progress);
         return MessageOutbox.QueueAsync(

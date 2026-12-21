@@ -1962,6 +1962,13 @@ public sealed class EventCatchUpTests : IClassFixture<PostgresFixture>, IAsyncLi
                 session, nodeA, projectIdA, "owner-a-fingerprint", MessageAudience.Node(nodeB),
                 about: requestId.ToString(), MessageKind.Events, EventReplicationCodec.EncodeBatch(answer), Now,
                 cts.Token);
+            // The answer's own last word, which the responder queues after its last batch: a held
+            // tail the answer's genesis started replays once the whole answer has arrived.
+            await MessageOutbox.QueueAsync(
+                session, nodeA, projectIdA, "owner-a-fingerprint", MessageAudience.Node(nodeB),
+                about: requestId.ToString(), MessageKind.EventsAnswerComplete,
+                EventReplicationCodec.EncodeAnswerComplete(new EventReplicationCodec.EventsAnswerCompleteRecord(requestId, 1)),
+                Now, cts.Token);
             await messageOutbox.FlushAsync(
                 session, RepositoryPath, nodeA, projectIdA, "shared-project-key", adoptUnassigned: false, committerA,
                 signingKeyA, Now.AddSeconds(3), cts.Token);
@@ -2052,6 +2059,13 @@ public sealed class EventCatchUpTests : IClassFixture<PostgresFixture>, IAsyncLi
                 session, nodeA, projectIdA, "owner-a-fingerprint", MessageAudience.Node(nodeB),
                 about: requestId.ToString(), MessageKind.Events, EventReplicationCodec.EncodeBatch(answer), Now,
                 cts.Token);
+            // The answer's own last word, which the responder queues after its last batch: a held
+            // tail the answer's genesis started replays once the whole answer has arrived.
+            await MessageOutbox.QueueAsync(
+                session, nodeA, projectIdA, "owner-a-fingerprint", MessageAudience.Node(nodeB),
+                about: requestId.ToString(), MessageKind.EventsAnswerComplete,
+                EventReplicationCodec.EncodeAnswerComplete(new EventReplicationCodec.EventsAnswerCompleteRecord(requestId, 1)),
+                Now, cts.Token);
             await messageOutbox.FlushAsync(
                 session, RepositoryPath, nodeA, projectIdA, "shared-project-key", adoptUnassigned: false, committerA,
                 signingKeyA, Now.AddSeconds(3), cts.Token);

@@ -111,4 +111,23 @@ public sealed class HeldReplicatedEventRecord
     /// as every pre-existing given-up row.
     /// </summary>
     public string? GivenUpOnBuildVersion { get; set; }
+
+    /// <summary>
+    /// The catch-up request whose answer started this record's stream, set while that answer is
+    /// still arriving: an answer is sent over several message sweep rounds, so the read that applies
+    /// the genesis can end before the stream's middle has arrived. Replaying the held tail then
+    /// would move the stream's per-origin high-water mark past that middle, and the inbox's ordering
+    /// guard would refuse every middle record when the next slice lands. The inbox replays the tail
+    /// once it reads this request's <c>events-answer-complete</c> envelope from
+    /// <see cref="AwaitingAnswerFromNodeId"/>, and the held-tail sweep leaves the stream alone until
+    /// <see cref="AwaitingAnswerSince"/> is older than the catch-up request timeout, which covers an
+    /// answering node that stops before it finishes. Null when no answer is pending.
+    /// </summary>
+    public Guid? AwaitingAnswerRequestId { get; set; }
+
+    /// <summary>The node sending the answer named by <see cref="AwaitingAnswerRequestId"/>.</summary>
+    public Guid? AwaitingAnswerFromNodeId { get; set; }
+
+    /// <summary>When the stream started waiting on that answer.</summary>
+    public DateTimeOffset? AwaitingAnswerSince { get; set; }
 }

@@ -5656,6 +5656,109 @@ public sealed class EventReplicationTests : IClassFixture<PostgresFixture>, IAsy
     }
 
     /// <summary>
+    /// A catch-up answer is sent over several sweep rounds, so the read that applies a stream's
+    /// genesis can end before the stream's middle arrives. A tail held here from before the answer
+    /// must wait for the answer's completion: replaying it at the end of the first slice's read
+    /// would put the stream's high-water mark past the middle, and the next slice's middle would be
+    /// refused as out of order and lost. The held-tail sweep must not replay it in between either.
+    /// </summary>
+    [Fact]
+    public async Task A_held_tail_waits_for_a_catch_up_answer_spread_over_rounds_to_finish_before_it_replays()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        Guid nodeA = DomainId.New();
+        Guid nodeB = DomainId.New();
+        Guid ownerId = DomainId.New();
+        Guid projectId = DomainId.New();
+        Guid runId = DomainId.New();
+        Guid requestId = DomainId.New();
+
+        FakeLedger ledger = new();
+        await SeedNodeFileAsync(ledger, nodeA, cts.Token);
+        InMemoryMessageTransport transport = new(ledger);
+        EventReplicationInbox replicationInbox = new(transport, new ListLogger<EventReplicationInbox>());
+        MessageOutbox messageOutbox = new(transport);
+        (LedgerCommitter committer, LedgerSigningKey signingKey) = Signing("node-a");
+
+        await using DocumentStore storeB = OpenStoreB();
+
+        Guid taskId = DomainId.New();
+        JsonSerializerOptions jsonOptions = new(JsonSerializerDefaults.Web);
+        EventReplicationCodec.ReplicatedEventRecord addedRecord = new(
+            taskId, typeof(TaskAdded).FullName!,
+            JsonSerializer.Serialize(
+                new TaskAdded(
+                    taskId, projectId, "Ship the tail-only task", ["it ships"], TaskType.Feature, null, null, null,
+                    Now, ownerId),
+                jsonOptions),
+            DomainId.New(), OriginSequence: 1, nodeA, "owner-a-fingerprint", Now, projectId);
+        EventReplicationCodec.ReplicatedEventRecord branchPushedRecord = new(
+            taskId, typeof(TaskBranchPushed).FullName!,
+            JsonSerializer.Serialize(new TaskBranchPushed(taskId, "task/tail-only", "abc1234", Now.AddSeconds(1)), jsonOptions),
+            DomainId.New(), OriginSequence: 2, nodeA, "owner-a-fingerprint", Now.AddSeconds(1), projectId);
+        EventReplicationCodec.ReplicatedEventRecord completedRecord = new(
+            taskId, typeof(TaskCompleted).FullName!,
+            JsonSerializer.Serialize(new TaskCompleted(taskId, runId, "https://github.com/x/y/pull/9", Now.AddSeconds(2)), jsonOptions),
+            DomainId.New(), OriginSequence: 3, nodeA, "owner-a-fingerprint", Now.AddSeconds(2), projectId);
+
+        async Task SendAsync(MessageAudience to, string? about, MessageKind kind, string body, DateTimeOffset at)
+        {
+            await using IDocumentSession session = _postgres.Store.LightweightSession();
+            await MessageOutbox.QueueAsync(session, nodeA, projectId, "owner-a-fingerprint", to, about, kind, body, at, cts.Token);
+            await messageOutbox.FlushAsync(
+                session, RepositoryPath, nodeA, projectId, "shared-project-key", adoptUnassigned: false, committer,
+                signingKey, at, cts.Token);
+        }
+
+        async Task<int> ReadAsync(DateTimeOffset at)
+        {
+            await using IDocumentSession session = storeB.LightweightSession();
+            return (await replicationInbox.ReadFromAsync(
+                session, RepositoryPath, nodeA, projectId, nodeB, "owner-b-fingerprint", at, TrustChain.Empty,
+                cts.Token)).EventsApplied;
+        }
+
+        // The tail arrives first and is held: node B has no genesis for the stream.
+        await SendAsync(
+            MessageAudience.Project, null, MessageKind.Events, EventReplicationCodec.EncodeBatch([completedRecord]),
+            Now.AddSeconds(3));
+        (await ReadAsync(Now.AddSeconds(4))).Should().Be(0);
+
+        // The answer's first round carries only the genesis.
+        await SendAsync(
+            MessageAudience.Node(nodeB), requestId.ToString(), MessageKind.Events,
+            EventReplicationCodec.EncodeBatch([addedRecord]), Now.AddSeconds(5));
+        (await ReadAsync(Now.AddSeconds(6))).Should().Be(1, "the genesis starts the stream and the tail keeps waiting");
+
+        await using (IDocumentSession session = storeB.LightweightSession())
+        {
+            HeldTailSweepResult sweep = await new EventCatchUpCoordinator().RequestHeldTailStreamsAsync(
+                session, projectId, nodeB, "owner-b-fingerprint", "1.0.0", settleWindow: TimeSpan.Zero,
+                reMintCooldown: TimeSpan.FromMinutes(10), maxAsksPerSweep: 10, Now.AddSeconds(7), cts.Token);
+            sweep.StreamsToReplay.Should().BeEmpty("the answer that started the stream is still arriving");
+            sweep.AsksMinted.Should().Be(0);
+        }
+
+        // The answer's second round carries the middle, then the answer's completion.
+        await SendAsync(
+            MessageAudience.Node(nodeB), requestId.ToString(), MessageKind.Events,
+            EventReplicationCodec.EncodeBatch([branchPushedRecord]), Now.AddSeconds(8));
+        await SendAsync(
+            MessageAudience.Node(nodeB), requestId.ToString(), MessageKind.EventsAnswerComplete,
+            EventReplicationCodec.EncodeAnswerComplete(new EventReplicationCodec.EventsAnswerCompleteRecord(requestId, 2)),
+            Now.AddSeconds(8));
+        (await ReadAsync(Now.AddSeconds(9))).Should().Be(2, "the middle applies, then the held tail replays behind it");
+
+        await using (IQuerySession session = storeB.QuerySession())
+        {
+            TaskDetails task = (await session.LoadAsync<TaskDetails>(taskId, cts.Token))!;
+            task.LastPushedBranchTip.Should().Be("abc1234", "the middle was applied rather than refused");
+            task.State.Should().Be(TaskState.Done, "the held tail replayed last");
+            (await session.Query<HeldReplicatedEventRecord>().ToListAsync(cts.Token)).Should().BeEmpty();
+        }
+    }
+
+    /// <summary>
     /// What the held-tail ask (task c3bdb62e) actually gets answered with, and the reason a held
     /// record's own ask bookkeeping has to survive it: a peer that holds the same tail and not the
     /// genesis answers by serving that tail again, so every held record arrives a second time. The

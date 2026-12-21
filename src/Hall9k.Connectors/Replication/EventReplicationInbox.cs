@@ -269,6 +269,13 @@ public sealed class EventReplicationInbox(
         // read's own save, the identical deferred-ask shape TaskDependencyCatchUp's own doc already
         // uses for a missing dependency stream.
         HashSet<Guid> taskActCatchUpAskTaskIdsThisRead = [];
+        // For each stream a genesis started this read, the catch-up request whose answer carried
+        // that genesis, or null when an ordinary flush carried it. An answer is sent over several
+        // sweep rounds, so a stream an answer started replays its held tail only once that answer's
+        // own events-answer-complete envelope has been read (answersCompletedThisRead), in this read
+        // or a later one; see the replay loops after this read's envelopes.
+        Dictionary<Guid, Guid?> answerThatStartedStreamThisRead = [];
+        HashSet<Guid> answersCompletedThisRead = [];
         foreach (TransportEnvelope raw in read.Envelopes.OrderBy(envelope => envelope.Seq))
         {
             highestSeqConsidered = raw.Seq;
@@ -326,6 +333,20 @@ public sealed class EventReplicationInbox(
             // answer off an uninvolved member's.
             if (!envelope.To.Matches(myNodeId, myOwnerFingerprint))
             {
+                continue;
+            }
+
+            if (envelope.Kind == MessageKind.EventsAnswerComplete)
+            {
+                // EventCatchUpInbox does everything else with this envelope; this reader needs only
+                // the fact that the answer it closes has fully arrived. The sender queues it after
+                // the answer's last batch, so every batch is already applied when it is read here.
+                if (envelope.To == MessageAudience.Node(myNodeId)
+                    && EventReplicationCodec.DecodeAnswerComplete(envelope.Body) is { } complete)
+                {
+                    answersCompletedThisRead.Add(complete.RequestId);
+                }
+
                 continue;
             }
 
@@ -436,6 +457,11 @@ public sealed class EventReplicationInbox(
                     cancellationToken);
             }
 
+            foreach (Guid startedStreamId in streamsAwaitingHeldTailReplayThisRead)
+            {
+                answerThatStartedStreamThisRead.TryAdd(startedStreamId, answeredRequestId);
+            }
+
             // task 252bc5cf: tallied per envelope, after its own batch has applied, and only for an
             // answer stamped with a request id — the held-tail replay below adds to `applied` too
             // and belongs to no single envelope, so attributing it to one would overcount.
@@ -453,13 +479,42 @@ public sealed class EventReplicationInbox(
         // entry to the set it is draining — a held-tail replay only ever appends to a stream
         // streamsStartedThisRead already names as existing, so ApplyAsync's own !streamExists branch
         // that populates this set never fires again for it.
+        //
+        // A stream a catch-up answer started waits for that answer to finish rather than for this
+        // read to end. The answer is sent over several sweep rounds, so this read may hold only its
+        // first slice: replaying the held tail now would put the stream's high-water mark past the
+        // middle the next slice carries, and the ordering guard in ApplyAsync would refuse all of it.
         foreach (Guid streamId in streamsAwaitingHeldTailReplayThisRead.ToArray())
         {
+            if (answerThatStartedStreamThisRead.GetValueOrDefault(streamId) is { } openRequestId
+                && !answersCompletedThisRead.Contains(openRequestId))
+            {
+                await MarkHeldTailAwaitingAnswerAsync(session, streamId, openRequestId, senderNodeId, now, cancellationToken);
+                continue;
+            }
+
             applied += await ApplyHeldTailAsync(
                 session, streamId, streamsStartedThisRead, streamsThatFailedToStartThisRead,
                 originEventIdsAppliedThisRead, originProgressThisRead, originHighWaterByStream,
                 streamsAwaitingHeldTailReplayThisRead, gatedDropOriginNodeIdsThisRead, gatedDropStreamIdsThisRead,
                 taskActCatchUpAskTaskIdsThisRead, trustChain, now, cancellationToken);
+        }
+
+        // And every stream an earlier read left waiting on an answer this read saw finish.
+        foreach (Guid completedRequestId in answersCompletedThisRead)
+        {
+            IReadOnlyList<HeldReplicatedEventRecord> waiting = await session.Query<HeldReplicatedEventRecord>()
+                .Where(held => held.ProjectId == projectId && held.AwaitingAnswerRequestId == completedRequestId
+                    && held.AwaitingAnswerFromNodeId == senderNodeId)
+                .ToListAsync(cancellationToken);
+            foreach (Guid streamId in waiting.Select(held => held.StreamId).Distinct())
+            {
+                applied += await ApplyHeldTailAsync(
+                    session, streamId, streamsStartedThisRead, streamsThatFailedToStartThisRead,
+                    originEventIdsAppliedThisRead, originProgressThisRead, originHighWaterByStream,
+                    streamsAwaitingHeldTailReplayThisRead, gatedDropOriginNodeIdsThisRead, gatedDropStreamIdsThisRead,
+                    taskActCatchUpAskTaskIdsThisRead, trustChain, now, cancellationToken);
+            }
         }
 
         highestSeqConsidered = Math.Max(highestSeqConsidered, read.HighestSeqInspected);
@@ -737,6 +792,35 @@ public sealed class EventReplicationInbox(
         foreach (FleetProjectReconcile record in tallied)
         {
             record.HeldTailOnlyStreams = heldTailOnlyStreams;
+            session.Store(record);
+        }
+
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Marks every record held for <paramref name="streamId"/> as waiting on the catch-up answer that
+    /// started the stream (<see cref="HeldReplicatedEventRecord.AwaitingAnswerRequestId"/>), so the
+    /// read that finally sees that answer's completion replays them, and the held-tail sweep leaves
+    /// them alone until then.
+    /// </summary>
+    private static async Task MarkHeldTailAwaitingAnswerAsync(
+        IDocumentSession session, Guid streamId, Guid requestId, Guid senderNodeId, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<HeldReplicatedEventRecord> held = await session.Query<HeldReplicatedEventRecord>()
+            .Where(candidate => candidate.StreamId == streamId)
+            .ToListAsync(cancellationToken);
+        if (held.Count == 0)
+        {
+            return;
+        }
+
+        foreach (HeldReplicatedEventRecord record in held)
+        {
+            record.AwaitingAnswerRequestId = requestId;
+            record.AwaitingAnswerFromNodeId = senderNodeId;
+            record.AwaitingAnswerSince = now;
             session.Store(record);
         }
 
@@ -1682,7 +1766,9 @@ public sealed class EventReplicationInbox(
         // (independent pre-PR review, cycle 1, both lenses, high). Recorded here instead, for
         // ReadFromAsync's own deferred replay once this whole read's batches have landed in their
         // own order — the held copies then dedupe as no-ops against whichever of them this same
-        // answer already redelivered.
+        // answer already redelivered. When a catch-up answer carried the genesis, that replay waits
+        // further, for the answer's own completion envelope, since the answer's middle may still be
+        // a sweep round or more away.
         if (!streamExists)
         {
             streamsAwaitingHeldTailReplayThisRead.Add(effectiveStreamId);

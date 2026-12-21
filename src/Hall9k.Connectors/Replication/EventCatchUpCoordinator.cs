@@ -574,9 +574,16 @@ public sealed class EventCatchUpCoordinator
         // reads nothing at all, and during a bootstrap it reads only the holds that already
         // outlived a sweep. Both conditions are restated in PlanHeldTailAsks, which is where they
         // are the rule rather than an optimization.
+        //
+        // A record waiting on a catch-up answer that is still arriving is left out as well: its
+        // stream exists, so it would otherwise be handed back for a replay that refuses the rest of
+        // that answer (HeldReplicatedEventRecord.AwaitingAnswerRequestId). Once the wait outlives
+        // the request timeout the answer is taken to have stopped, and the tail replays here.
         DateTimeOffset settledBy = now - settleWindow;
+        DateTimeOffset answerGivenUpBy = now - reMintCooldown;
         IReadOnlyList<HeldReplicatedEventRecord> held = await session.Query<HeldReplicatedEventRecord>()
-            .Where(record => record.ProjectId == projectId && !record.CatchUpGivenUp && record.HeldAt <= settledBy)
+            .Where(record => record.ProjectId == projectId && !record.CatchUpGivenUp && record.HeldAt <= settledBy
+                && (record.AwaitingAnswerSince == null || record.AwaitingAnswerSince <= answerGivenUpBy))
             .ToListAsync(cancellationToken);
         if (held.Count == 0)
         {
