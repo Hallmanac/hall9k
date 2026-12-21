@@ -577,8 +577,9 @@ public sealed class EventCatchUpCoordinator
         //
         // A record waiting on a catch-up answer that is still arriving is left out as well: its
         // stream exists, so it would otherwise be handed back for a replay that refuses the rest of
-        // that answer (HeldReplicatedEventRecord.AwaitingAnswerRequestId). Once the wait outlives
-        // the request timeout the answer is taken to have stopped, and the tail replays here.
+        // that answer (HeldReplicatedEventRecord.AwaitingAnswerRequestId). Each slice of the answer
+        // restarts that wait, so once it outlives the request timeout since the latest slice the
+        // answer is taken to have stopped, and the tail replays here.
         DateTimeOffset settledBy = now - settleWindow;
         DateTimeOffset answerGivenUpBy = now - reMintCooldown;
         IReadOnlyList<HeldReplicatedEventRecord> held = await session.Query<HeldReplicatedEventRecord>()

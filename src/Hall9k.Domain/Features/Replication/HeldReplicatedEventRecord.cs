@@ -114,7 +114,9 @@ public sealed class HeldReplicatedEventRecord
 
     /// <summary>
     /// The catch-up request whose answer started this record's stream, set while that answer is
-    /// still arriving: an answer is sent over several message sweep rounds, so the read that applies
+    /// still arriving, and only on a node whose inbox holds tails for it (the inbox's
+    /// <c>holdTailUntilAnswerCompletes</c>, off by default): an answer can then be sent over several
+    /// message sweep rounds, so the read that applies
     /// the genesis can end before the stream's middle has arrived. Replaying the held tail then
     /// would move the stream's per-origin high-water mark past that middle, and the inbox's ordering
     /// guard would refuse every middle record when the next slice lands. The inbox replays the tail
@@ -128,6 +130,7 @@ public sealed class HeldReplicatedEventRecord
     /// <summary>The node sending the answer named by <see cref="AwaitingAnswerRequestId"/>.</summary>
     public Guid? AwaitingAnswerFromNodeId { get; set; }
 
-    /// <summary>When the stream started waiting on that answer.</summary>
+    /// <summary>When the latest slice of that answer arrived; each slice restarts the wait, so the
+    /// held-tail sweep gives up only on an answer that has stopped arriving.</summary>
     public DateTimeOffset? AwaitingAnswerSince { get; set; }
 }

@@ -90,8 +90,20 @@ public sealed record EventReplicationReadResult(bool SenderIgnored, int EventsAp
 /// <see cref="EvaluateCrossProjectIdeaEvent"/>). Null refuses every such event, the same as any
 /// other cross-project append; the daemon always supplies one.
 /// </param>
+/// <param name="holdTailUntilAnswerCompletes">
+/// When true, a stream a catch-up answer started replays its held tail only once that answer's
+/// <c>events-answer-complete</c> envelope is read, rather than at the end of the read that carried
+/// the genesis (<see cref="HeldReplicatedEventRecord.AwaitingAnswerRequestId"/>). That is only needed
+/// when a peer spreads an answer over several sweep rounds, which no responder does by default
+/// (<see cref="EventCatchUpResponder.DefaultMaxPagesPerRound"/>), so it is off by default: an answer
+/// then arrives in one read and its held tails replay at the end of that read, as they always have,
+/// whether or not the peer sends a completion.
+/// </param>
 public sealed class EventReplicationInbox(
-    IMessageTransport transport, ILogger<EventReplicationInbox>? logger = null, ILedgerChainReader? chainReader = null)
+    IMessageTransport transport,
+    ILogger<EventReplicationInbox>? logger = null,
+    ILedgerChainReader? chainReader = null,
+    bool holdTailUntilAnswerCompletes = false)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -270,10 +282,11 @@ public sealed class EventReplicationInbox(
         // uses for a missing dependency stream.
         HashSet<Guid> taskActCatchUpAskTaskIdsThisRead = [];
         // For each stream a genesis started this read, the catch-up request whose answer carried
-        // that genesis, or null when an ordinary flush carried it. An answer is sent over several
-        // sweep rounds, so a stream an answer started replays its held tail only once that answer's
-        // own events-answer-complete envelope has been read (answersCompletedThisRead), in this read
-        // or a later one; see the replay loops after this read's envelopes.
+        // that genesis, or null when an ordinary flush carried it. With holdTailUntilAnswerCompletes
+        // on, an answer may be sent over several sweep rounds, so a stream an answer started replays
+        // its held tail only once that answer's own events-answer-complete envelope has been read
+        // (answersCompletedThisRead), in this read or a later one; see the replay loops after this
+        // read's envelopes.
         Dictionary<Guid, Guid?> answerThatStartedStreamThisRead = [];
         HashSet<Guid> answersCompletedThisRead = [];
         foreach (TransportEnvelope raw in read.Envelopes.OrderBy(envelope => envelope.Seq))
@@ -480,13 +493,28 @@ public sealed class EventReplicationInbox(
         // streamsStartedThisRead already names as existing, so ApplyAsync's own !streamExists branch
         // that populates this set never fires again for it.
         //
-        // A stream a catch-up answer started waits for that answer to finish rather than for this
-        // read to end. The answer is sent over several sweep rounds, so this read may hold only its
-        // first slice: replaying the held tail now would put the stream's high-water mark past the
-        // middle the next slice carries, and the ordering guard in ApplyAsync would refuse all of it.
+        // With holdTailUntilAnswerCompletes on, a stream a catch-up answer started waits for that
+        // answer to finish rather than for this read to end. The answer may then be sent over several
+        // sweep rounds, so this read may hold only its first slice: replaying the held tail now would
+        // put the stream's high-water mark past the middle the next slice carries, and the ordering
+        // guard in ApplyAsync would refuse all of it.
+        if (holdTailUntilAnswerCompletes)
+        {
+            // A later slice of an answer some stream is already waiting on restarts that wait's
+            // clock, so the held-tail sweep's give-up timeout counts from the answer's latest slice
+            // rather than from the one that carried the genesis, and a long answer that is still
+            // arriving is never taken for one that stopped.
+            foreach (Guid stillOpenRequestId in catchUpRequestIdsAnsweredThisRead.Except(answersCompletedThisRead))
+            {
+                await RefreshHeldTailAwaitingAnswerAsync(
+                    session, projectId, stillOpenRequestId, senderNodeId, now, cancellationToken);
+            }
+        }
+
         foreach (Guid streamId in streamsAwaitingHeldTailReplayThisRead.ToArray())
         {
-            if (answerThatStartedStreamThisRead.GetValueOrDefault(streamId) is { } openRequestId
+            if (holdTailUntilAnswerCompletes
+                && answerThatStartedStreamThisRead.GetValueOrDefault(streamId) is { } openRequestId
                 && !answersCompletedThisRead.Contains(openRequestId))
             {
                 await MarkHeldTailAwaitingAnswerAsync(session, streamId, openRequestId, senderNodeId, now, cancellationToken);
@@ -500,7 +528,8 @@ public sealed class EventReplicationInbox(
                 taskActCatchUpAskTaskIdsThisRead, trustChain, now, cancellationToken);
         }
 
-        // And every stream an earlier read left waiting on an answer this read saw finish.
+        // And every stream an earlier read left waiting on an answer this read saw finish. Not gated
+        // on holdTailUntilAnswerCompletes: a record an earlier build marked still needs its replay.
         foreach (Guid completedRequestId in answersCompletedThisRead)
         {
             IReadOnlyList<HeldReplicatedEventRecord> waiting = await session.Query<HeldReplicatedEventRecord>()
@@ -820,6 +849,33 @@ public sealed class EventReplicationInbox(
         {
             record.AwaitingAnswerRequestId = requestId;
             record.AwaitingAnswerFromNodeId = senderNodeId;
+            record.AwaitingAnswerSince = now;
+            session.Store(record);
+        }
+
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Restarts the wait of every record held waiting on <paramref name="requestId"/>'s answer from
+    /// <paramref name="senderNodeId"/>, because another slice of that answer just arrived
+    /// (<see cref="HeldReplicatedEventRecord.AwaitingAnswerSince"/>).
+    /// </summary>
+    private static async Task RefreshHeldTailAwaitingAnswerAsync(
+        IDocumentSession session, Guid projectId, Guid requestId, Guid senderNodeId, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<HeldReplicatedEventRecord> waiting = await session.Query<HeldReplicatedEventRecord>()
+            .Where(held => held.ProjectId == projectId && held.AwaitingAnswerRequestId == requestId
+                && held.AwaitingAnswerFromNodeId == senderNodeId)
+            .ToListAsync(cancellationToken);
+        if (waiting.Count == 0)
+        {
+            return;
+        }
+
+        foreach (HeldReplicatedEventRecord record in waiting)
+        {
             record.AwaitingAnswerSince = now;
             session.Store(record);
         }

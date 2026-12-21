@@ -91,6 +91,26 @@ public sealed class EventCatchUpAnswerRoundsTests : IClassFixture<PostgresFixtur
         answer.CompleteEnvelopes.Should().Be(0);
     }
 
+    /// <summary>Slicing is off unless a caller sets a per-round limit: until the asking side holds
+    /// back live events for a stream an answer has only half delivered, an answer spread over rounds
+    /// can lose that stream's middle, so the default answers in one round.</summary>
+    [Fact]
+    public async Task By_default_a_history_spanning_many_pages_is_answered_to_its_completion_in_one_round()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(4));
+        Seeded seeded = await SeedAsync(leadingUnmatchedTasks: 8, matchingTasks: 5, cts.Token);
+        EventReplicationCodec.EventsRequestRecord request = FullHistoryRequest();
+
+        EventCatchUpAnswerOutcome outcome = await AnswerOneRoundAsync(
+            new EventCatchUpResponder(new ReplicationProjectResolver(), new FakeLedger(), PageSize), seeded, request,
+            cts.Token);
+
+        outcome.InProgress.Should().BeFalse("no per-round page limit applies by default");
+        Answer answer = await ReadAnswerAsync(request.RequestId, cts.Token);
+        answer.CompleteEnvelopes.Should().Be(1, "the one round reaches the end of the history");
+        answer.Records.Should().HaveCount(seeded.MatchingStreamIds.Count * 3);
+    }
+
     private static EventReplicationCodec.EventsRequestRecord FullHistoryRequest() =>
         new(DomainId.New(), ForOriginNodeId: null, SinceOriginSequence: 0, ForStreamId: null, SinceGlobalSequence: 0);
 
