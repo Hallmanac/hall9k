@@ -7,7 +7,8 @@ namespace Hall9k.Daemon.Messaging;
 /// seconds with jitter while this node has something unflushed or unread, or held work; 30 to 45
 /// seconds with jitter when idle — dropping to the fast range the moment the next sweep finds
 /// something, and skipping the wait entirely the tick right after this node's own push, so a burst
-/// of sends does not sit behind a full idle interval waiting to be noticed. No doorbell: unlike
+/// of sends does not sit behind a full idle interval waiting to be noticed, and likewise while a
+/// peer's catch-up answer is being sent one bounded slice per round. No doorbell: unlike
 /// most of this daemon's other loops, nothing here needs one — <see cref="MessageSweepEngine"/>
 /// re-evaluates "is there anything to do" fresh at the top of every tick, so a CLI send queued
 /// between ticks is found on the very next one regardless of what woke this loop.
@@ -33,7 +34,7 @@ public sealed class MessageSweepLoop(
             try
             {
                 MessageSweepResult sweep = await engine.SweepOnceAsync(stoppingToken);
-                delay = sweep.JustPushed ? TimeSpan.Zero : JitteredInterval(sweep.ActiveCadence, options.Value, logger);
+                delay = DelayAfter(sweep, options.Value, logger);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -60,6 +61,14 @@ public sealed class MessageSweepLoop(
             }
         }
     }
+
+    /// <summary>How long to wait after <paramref name="sweep"/>: no wait after this node's own push or
+    /// while a peer's catch-up answer is still being sent, otherwise the jittered active or idle
+    /// interval.</summary>
+    internal static TimeSpan DelayAfter(MessageSweepResult sweep, DaemonOptions options, ILogger logger) =>
+        sweep.JustPushed || sweep.AnswerInProgress
+            ? TimeSpan.Zero
+            : JitteredInterval(sweep.ActiveCadence, options, logger);
 
     /// <summary>
     /// The widest interval this loop's own <see cref="Task.Delay(TimeSpan,CancellationToken)"/>

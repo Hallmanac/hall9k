@@ -22,8 +22,11 @@ namespace Hall9k.Daemon.Messaging;
 
 /// <summary>One sweep's own outcome, for the loop's own cadence decision: whether the fast
 /// interval applies for the NEXT tick, and whether this sweep itself pushed something — the
-/// signal for the loop's own "immediate probe on the tick after this node's own push".</summary>
-public sealed record MessageSweepResult(bool ActiveCadence, bool JustPushed);
+/// signal for the loop's own "immediate probe on the tick after this node's own push". And whether a
+/// peer's catch-up answer stopped at its per-round page limit in a project whose push did not fail,
+/// so the loop starts the next round at once rather than spreading the answer one slice per poll
+/// interval.</summary>
+public sealed record MessageSweepResult(bool ActiveCadence, bool JustPushed, bool AnswerInProgress = false);
 
 /// <summary>
 /// One tick of the message sweep (idea 202383dc, M1b; project-scoped M2): flush this node's own
@@ -135,6 +138,7 @@ public sealed class MessageSweepEngine(
         bool legacyAlreadyClaimedThisTick = false;
 
         bool anyJustPushed = false;
+        bool anyAnswerInProgress = false;
         foreach (ProjectDetails project in eligibleProjects)
         {
             TrustChain trustChain;
@@ -205,17 +209,19 @@ public sealed class MessageSweepEngine(
             FlushOutcome firstFlush = await FlushAsync(project, nodeId, identity, projectKey, adoptUnassigned, cancellationToken);
             anyJustPushed |= firstFlush == FlushOutcome.Pushed;
 
-            await ProbeAndReadAsync(project, nodeId, identity, trustChain, now, cancellationToken);
+            bool answerInProgress = await ProbeAndReadAsync(project, nodeId, identity, trustChain, now, cancellationToken);
 
             // Whatever the read queued (a catch-up answer, a gap-fill or bootstrap ask) leaves before
             // the sweep moves on rather than waiting a whole round. Skipped after a failed push: that
             // batch is still pending, so a second try would only double the failed pushes in an outage.
-            if (firstFlush != FlushOutcome.Failed)
-            {
-                FlushOutcome secondFlush = await FlushAsync(
-                    project, nodeId, identity, projectKey, adoptUnassigned, cancellationToken);
-                anyJustPushed |= secondFlush == FlushOutcome.Pushed;
-            }
+            FlushOutcome secondFlush = firstFlush == FlushOutcome.Failed
+                ? FlushOutcome.Failed
+                : await FlushAsync(project, nodeId, identity, projectKey, adoptUnassigned, cancellationToken);
+            anyJustPushed |= secondFlush == FlushOutcome.Pushed;
+
+            // An answer left in progress continues next round at once, unless this project's push
+            // failed: hurrying more slices into a push that is failing only grows the backlog.
+            anyAnswerInProgress |= answerInProgress && secondFlush != FlushOutcome.Failed;
 
             await SquashAsync(project, nodeId, identity, projectKey, now, cancellationToken);
         }
@@ -225,7 +231,7 @@ public sealed class MessageSweepEngine(
         bool hasUnflushedOrUnread = await HasUnflushedOrUnreadAsync(finalSession, nodeId, eligibleProjectIds, cancellationToken);
         bool hasActiveRun = await HasActiveRunAsync(finalSession, nodeId, cancellationToken);
         bool activeCadence = ComputeActiveCadence(hasUnflushedOrUnread, hasActiveRun);
-        return new MessageSweepResult(activeCadence, anyJustPushed);
+        return new MessageSweepResult(activeCadence, anyJustPushed, anyAnswerInProgress);
     }
 
     private enum FlushOutcome
@@ -283,7 +289,9 @@ public sealed class MessageSweepEngine(
         }
     }
 
-    private async Task ProbeAndReadAsync(
+    /// <summary>Probes and reads the project's moved senders, returning true when a peer's catch-up
+    /// answer stopped at its per-round page limit and continues next round.</summary>
+    private async Task<bool> ProbeAndReadAsync(
         ProjectDetails project, Guid nodeId, MessageNodeIdentity identity, TrustChain trustChain, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -295,7 +303,7 @@ public sealed class MessageSweepEngine(
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Message probe failed for project {ProjectId}; will retry next sweep", project.Id);
-            return;
+            return false;
         }
 
         // Snapshotted before this tick's own peer reads apply anything below: AdvanceCatchUpAsync's
@@ -327,10 +335,11 @@ public sealed class MessageSweepEngine(
             await AdvanceCatchUpAsync(
                 project, nodeId, identity, trustChain, tips, movedThisTick: [], hasAnyLocalHistoryBeforeThisTick, now,
                 cancellationToken);
-            return;
+            return false;
         }
 
         bool appliedReplicatedEvents = false;
+        bool anyAnswerInProgress = false;
         foreach (MessageOutboxTip tip in toRead)
         {
             // Never recorded below on either read coming back not-vouched, stalled, ignored, or
@@ -428,14 +437,18 @@ public sealed class MessageSweepEngine(
             // here would skip re-reading them until the sender pushes again — silently stranding an
             // outstanding events-request this node was addressed by (independent pre-PR review,
             // cycle 1, conformance lens, medium).
+            // A request whose answer stopped at its per-round page limit is not finished either: the
+            // tip stays unrecorded so the next round reads this sender again, even though it pushed
+            // nothing, and the answer continues from its recorded progress.
             bool catchUpReadComplete = false;
             try
             {
                 await using IDocumentSession catchUpSession = store.LightweightSession();
-                await eventCatchUpInbox.ReadFromAsync(
+                EventCatchUpInboxReadResult read = await eventCatchUpInbox.ReadFromAsync(
                     catchUpSession, project.RepositoryPath, tip.SenderNodeId, project.Id, nodeId,
                     identity.OwnerRootFingerprint, now, trustChain, cancellationToken);
-                catchUpReadComplete = true;
+                catchUpReadComplete = !read.AnswerInProgress;
+                anyAnswerInProgress |= read.AnswerInProgress;
             }
             catch (Exception exception)
             {
@@ -469,6 +482,7 @@ public sealed class MessageSweepEngine(
 
         await AdvanceCatchUpAsync(
             project, nodeId, identity, trustChain, tips, toRead, hasAnyLocalHistoryBeforeThisTick, now, cancellationToken);
+        return anyAnswerInProgress;
     }
 
     /// <summary>Whether this project shows any applied history at all — no replicated event ever
