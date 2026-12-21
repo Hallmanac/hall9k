@@ -27,7 +27,8 @@ public sealed record MessageSweepResult(bool ActiveCadence, bool JustPushed);
 
 /// <summary>
 /// One tick of the message sweep (idea 202383dc, M1b; project-scoped M2): flush this node's own
-/// queued envelopes, probe for moved outboxes and read the ones that moved, then squash this node's
+/// queued envelopes, probe for moved outboxes and read the ones that moved, flush again whatever that
+/// read queued (catch-up answers and asks included), then squash this node's
 /// own outbox by age — for EVERY eligible project this node is registered to (not archived, with a
 /// repository — <see cref="ProjectEligibilityExtensions.IsEligibleForMessaging"/>), each one through
 /// its own repository, never just the first one found. The message domain's own seq allocation, the
@@ -201,10 +202,21 @@ public sealed class MessageSweepEngine(
             // project has queued.
             await QueueReplicatedEventsAsync(project, nodeId, identity, now, cancellationToken);
 
-            bool justPushed = await FlushAsync(project, nodeId, identity, projectKey, adoptUnassigned, now, cancellationToken);
-            anyJustPushed |= justPushed;
+            FlushOutcome firstFlush = await FlushAsync(project, nodeId, identity, projectKey, adoptUnassigned, cancellationToken);
+            anyJustPushed |= firstFlush == FlushOutcome.Pushed;
 
             await ProbeAndReadAsync(project, nodeId, identity, trustChain, now, cancellationToken);
+
+            // Whatever the read queued (a catch-up answer, a gap-fill or bootstrap ask) leaves before
+            // the sweep moves on rather than waiting a whole round. Skipped after a failed push: that
+            // batch is still pending, so a second try would only double the failed pushes in an outage.
+            if (firstFlush != FlushOutcome.Failed)
+            {
+                FlushOutcome secondFlush = await FlushAsync(
+                    project, nodeId, identity, projectKey, adoptUnassigned, cancellationToken);
+                anyJustPushed |= secondFlush == FlushOutcome.Pushed;
+            }
+
             await SquashAsync(project, nodeId, identity, projectKey, now, cancellationToken);
         }
 
@@ -216,12 +228,22 @@ public sealed class MessageSweepEngine(
         return new MessageSweepResult(activeCadence, anyJustPushed);
     }
 
-    private async Task<bool> FlushAsync(
+    private enum FlushOutcome
+    {
+        NothingPending,
+        Pushed,
+        Failed,
+    }
+
+    /// <summary>Stamps the clock reading taken as it makes the flush call as each pushed message's
+    /// <c>SentAt</c>, not the round's start, so squash retention measures from when the push happened.</summary>
+    private async Task<FlushOutcome> FlushAsync(
         ProjectDetails project, Guid nodeId, MessageNodeIdentity identity, string projectKey, bool adoptUnassigned,
-        DateTimeOffset now, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         try
         {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             await using IDocumentSession session = store.LightweightSession();
             MessageFlushResult flush = await outbox.FlushAsync(
                 session, project.RepositoryPath, nodeId, project.Id, projectKey, adoptUnassigned, identity.Committer,
@@ -250,12 +272,14 @@ public sealed class MessageSweepEngine(
                 await session.SaveChangesAsync(cancellationToken);
             }
 
-            return flush.EnvelopesFlushed > 0;
+            return flush.EnvelopesFlushed > 0
+                ? FlushOutcome.Pushed
+                : FlushOutcome.NothingPending;
         }
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Message flush failed for project {ProjectId}; will retry next sweep", project.Id);
-            return false;
+            return FlushOutcome.Failed;
         }
     }
 

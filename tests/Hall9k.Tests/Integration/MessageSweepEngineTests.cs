@@ -994,6 +994,193 @@ public sealed class MessageSweepEngineTests : IClassFixture<PostgresFixture>, IA
                     : Task.FromResult(TrustChain.Empty);
     }
 
+    /// <summary>
+    /// A peer's events-request read during a project's visit is answered and pushed before that same
+    /// sweep call returns: the answer's batches and its completion notice sit on the transport,
+    /// marked sent, with no second sweep, and the visit pushes them in one flush call of its own.
+    /// </summary>
+    [Fact]
+    public async Task A_catch_up_answer_queued_while_reading_a_peer_is_pushed_before_the_same_sweep_returns()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        (MessageSweepEngine engine, CountingMessageTransport transport, NodeContext nodeB, Guid requestId) =
+            await SeedPeerAskingForHistoryAsync(slowPeerReads: null, cts.Token);
+
+        await engine.SweepOnceAsync(cts.Token);
+
+        IReadOnlyList<MessageDetails> answer = await AnswerToAsync(requestId, nodeB.NodeId, cts.Token);
+        answer.Should().Contain(message => message.Kind == MessageKind.Events.Value, "the seeded task's events answer");
+        answer.Should().Contain(message => message.Kind == MessageKind.EventsAnswerComplete.Value);
+        answer.Should().OnlyContain(message => message.SentAt != null, "every envelope of the answer was pushed in this call");
+
+        TransportReadResult onWire = await transport.ReadSinceAsync(RepositoryPath, nodeB.NodeId, sinceSeq: 0, cts.Token);
+        onWire.Envelopes.Select(envelope => envelope.Seq).Should().Contain(answer.Select(message => message.Seq));
+        transport.FlushCount.Should().Be(1, "nothing was pending before the read, so only the flush after it pushes");
+    }
+
+    /// <summary>
+    /// The sentAt of a pushed answer is read when the flush that lands it is made, not when the round
+    /// started: every read of the asking peer waits a known delay, so the answer is queued and pushed
+    /// at least that long after the time captured before the sweep began.
+    /// </summary>
+    [Fact]
+    public async Task A_pushed_answer_records_the_flush_calls_time_as_its_sent_at_rather_than_the_rounds_start()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        TimeSpan delay = TimeSpan.FromSeconds(1);
+        (MessageSweepEngine engine, _, NodeContext nodeB, Guid requestId) =
+            await SeedPeerAskingForHistoryAsync(slowPeerReads: delay, cts.Token);
+
+        DateTimeOffset beforeSweep = DateTimeOffset.UtcNow;
+        await engine.SweepOnceAsync(cts.Token);
+
+        IReadOnlyList<MessageDetails> answer = await AnswerToAsync(requestId, nodeB.NodeId, cts.Token);
+        answer.Should().NotBeEmpty();
+        foreach (MessageDetails message in answer)
+        {
+            message.SentAt.Should().NotBeNull();
+            message.SentAt!.Value.Should().BeOnOrAfter(beforeSweep + delay, "the peer read held the answer back by the delay");
+            message.SentAt.Value.Should().BeOnOrAfter(message.QueuedAt);
+        }
+    }
+
+    [Fact]
+    public async Task A_visit_that_queues_nothing_after_its_first_flush_pushes_pending_mail_in_exactly_one_flush_call()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        (NodeContext nodeB, Guid projectId) = await SeedOwnerAndProjectAsync(_postgres.Store, "quiet", cts.Token);
+        await QueueNoteAsync(nodeB.NodeId, projectId, cts.Token);
+        CountingMessageTransport transport = new(new InMemoryMessageTransport(new FakeLedger()));
+
+        await NewEngine(transport, nodeB, PeerlessChain()).SweepOnceAsync(cts.Token);
+
+        transport.FlushCount.Should().Be(1);
+        await AssertNothingPendingAsync(nodeB.NodeId, cts.Token);
+    }
+
+    [Fact]
+    public async Task A_visit_with_nothing_pending_and_nothing_queued_makes_no_flush_call()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        (NodeContext nodeB, _) = await SeedOwnerAndProjectAsync(_postgres.Store, "idle", cts.Token);
+        CountingMessageTransport transport = new(new InMemoryMessageTransport(new FakeLedger()));
+
+        await NewEngine(transport, nodeB, PeerlessChain()).SweepOnceAsync(cts.Token);
+
+        transport.FlushCount.Should().Be(0);
+        await AssertNothingPendingAsync(nodeB.NodeId, cts.Token);
+    }
+
+    /// <summary>A failed batch stays pending, so a second flush after the read would push it again;
+    /// during an outage that would double the failing pushes every round.</summary>
+    [Fact]
+    public async Task A_failed_push_is_not_retried_by_the_same_visit()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        (NodeContext nodeB, Guid projectId) = await SeedOwnerAndProjectAsync(_postgres.Store, "outage", cts.Token);
+        await QueueNoteAsync(nodeB.NodeId, projectId, cts.Token);
+        CountingMessageTransport transport = new(new InMemoryMessageTransport(new FakeLedger())) { FailFlushes = true };
+
+        MessageSweepResult result = await NewEngine(transport, nodeB, PeerlessChain()).SweepOnceAsync(cts.Token);
+
+        transport.FlushCount.Should().Be(1);
+        result.JustPushed.Should().BeFalse();
+    }
+
+    private const string SweepProjectKey = "01ARZ3NDEKTSV4RRFFQ69G5FEA";
+
+    private static TrustChain PeerlessChain() =>
+        new(new Dictionary<string, TrustedOwner>(), [], ProjectKey: SweepProjectKey);
+
+    private MessageSweepEngine NewEngine(IMessageTransport transport, NodeContext node, TrustChain trustChain) => new(
+        _postgres.Store, node, new MessageOutbox(transport), new MessageInbox(transport), transport,
+        new FakeLedgerChainReader(trustChain),
+        new MessageNodeIdentityResolver(new NodeKeyStore()),
+        Options.Create(new DaemonOptions()), NullLogger<MessageSweepEngine>.Instance,
+        new EventReplicationOutbox(new ReplicationProjectResolver()), new EventReplicationInbox(transport),
+        new EventCatchUpInbox(transport, new EventCatchUpResponder(new ReplicationProjectResolver(), new FakeLedger())),
+        new EventCatchUpCoordinator());
+
+    private async Task QueueNoteAsync(Guid nodeId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        await MessageOutbox.QueueAsync(
+            session, nodeId, projectId, "owner-b-root-fingerprint", MessageAudience.Project, about: null,
+            MessageKind.Note, "pending before the visit", Now, cancellationToken);
+    }
+
+    private async Task AssertNothingPendingAsync(Guid nodeId, CancellationToken cancellationToken)
+    {
+        await using IQuerySession session = _postgres.Store.QuerySession();
+        bool anyPending = await session.Query<MessageDetails>()
+            .Where(message => message.FromNodeId == nodeId && message.SentAt == null)
+            .AnyAsync(cancellationToken);
+        anyPending.Should().BeFalse("the visit queued nothing that would still be waiting");
+    }
+
+    private async Task<IReadOnlyList<MessageDetails>> AnswerToAsync(
+        Guid requestId, Guid answeringNodeId, CancellationToken cancellationToken)
+    {
+        await using IQuerySession session = _postgres.Store.QuerySession();
+        return await session.Query<MessageDetails>()
+            .Where(message => message.FromNodeId == answeringNodeId && message.About == requestId.ToString())
+            .OrderBy(message => message.Seq)
+            .ToListAsync(cancellationToken);
+    }
+
+    /// <summary>Node B holds a published task in its project; node A, vouched under its own owner,
+    /// has pushed a bootstrap events-request addressed to node B. Nothing of node B's is pending. Node B's
+    /// node file is seeded too, so a test can read node B's outbox back off the wire.</summary>
+    private async Task<(MessageSweepEngine Engine, CountingMessageTransport Transport, NodeContext NodeB, Guid RequestId)>
+        SeedPeerAskingForHistoryAsync(TimeSpan? slowPeerReads, CancellationToken cancellationToken)
+    {
+        Guid nodeA = DomainId.New();
+        FakeLedger ledger = new();
+        await SeedNodeFileAsync(ledger, nodeA, cancellationToken);
+        InMemoryMessageTransport wire = new(ledger);
+
+        (NodeContext nodeB, Guid projectId) = await SeedOwnerAndProjectAsync(_postgres.Store, "answering", cancellationToken);
+        await SeedNodeFileAsync(ledger, nodeB.NodeId, cancellationToken);
+        await using (IDocumentSession session = _postgres.Store.LightweightSession())
+        {
+            Guid taskId = DomainId.New();
+            session.Events.StartStream<TaskAggregate>(
+                taskId,
+                TaskDecider.Add(
+                    taskId, projectId, "Ship the thing", ["it ships"], TaskType.Feature, null, null, null, Now, nodeB.OwnerId),
+                new TaskPublished(taskId, Now, nodeB.OwnerId));
+            await session.SaveChangesAsync(cancellationToken);
+        }
+
+        Guid requestId = DomainId.New();
+        MessageEnvelopeV1 request = new(
+            Seq: 1, Now, nodeA, "owner-a-fingerprint", MessageAudience.Node(nodeB.NodeId), About: null,
+            MessageKind.EventsRequest,
+            EventReplicationCodec.EncodeRequest(
+                new EventReplicationCodec.EventsRequestRecord(requestId, ForOriginNodeId: null, SinceOriginSequence: 0, ForStreamId: null)),
+            ProjectKey: SweepProjectKey);
+        await wire.FlushAsync(
+            RepositoryPath, nodeA, [new TransportEnvelope(1, MessageEnvelopeCodec.Encode(request))],
+            new LedgerCommitter("node-a", "node-a@hall9k.local"), new LedgerSigningKey("/dev/null/node-a"), cancellationToken);
+
+        string nodeAFingerprint = NodeKeyStore.Fingerprint($"ssh-ed25519 AAAAFAKE{nodeA:N} test");
+        TrustChain trustChain = new(
+            new Dictionary<string, TrustedOwner>
+            {
+                ["owner-a-fingerprint"] = new TrustedOwner(
+                    "owner-a-fingerprint", "ssh-ed25519 AAAAFAKE owner-a-root",
+                    [new TrustedNode(nodeA.ToString(), $"ssh-ed25519 AAAAFAKE{nodeA:N} test", nodeAFingerprint, Now)]),
+            },
+            [],
+            ProjectKey: SweepProjectKey);
+
+        CountingMessageTransport transport = new(wire)
+        {
+            SlowReads = slowPeerReads is { } delay ? (nodeA, delay) : null,
+        };
+        return (NewEngine(transport, nodeB, trustChain), transport, nodeB, requestId);
+    }
+
     /// <summary>Shared setup <see cref="A_sweep_persists_a_dropped_unverifiable_vouch_its_trust_chain_observed"/>
     /// also inlines: a fresh node claims an owner root and registers one project, so a
     /// <see cref="MessageSweepEngine"/> built against it has somewhere to persist an unverified
@@ -1037,10 +1224,15 @@ public sealed class MessageSweepEngineTests : IClassFixture<PostgresFixture>, IA
     /// <see cref="InMemoryMessageTransport"/>, so a test can prove a second sweep skipped a read
     /// rather than merely inferring it from projection state that a skipped read and a read that
     /// found nothing new both leave identical.</summary>
+    /// <para>Also counts <see cref="IMessageTransport.FlushAsync"/> calls, can make every flush fail
+    /// the way a rejected push does, and can hold every read of one sender for a fixed delay.</para>
     private sealed class CountingMessageTransport(IMessageTransport inner) : IMessageTransport
     {
         public int ProbeCount { get; private set; }
         public int ReadCount { get; private set; }
+        public int FlushCount { get; private set; }
+        public bool FailFlushes { get; init; }
+        public (Guid SenderNodeId, TimeSpan Delay)? SlowReads { get; init; }
 
         public Task SendAsync(
             string repositoryPath, Guid fromNodeId, long seq, string content, LedgerCommitter committer,
@@ -1049,15 +1241,25 @@ public sealed class MessageSweepEngineTests : IClassFixture<PostgresFixture>, IA
 
         public Task FlushAsync(
             string repositoryPath, Guid fromNodeId, IReadOnlyList<TransportEnvelope> envelopes,
-            LedgerCommitter committer, LedgerSigningKey signingKey, CancellationToken cancellationToken) =>
-            inner.FlushAsync(repositoryPath, fromNodeId, envelopes, committer, signingKey, cancellationToken);
+            LedgerCommitter committer, LedgerSigningKey signingKey, CancellationToken cancellationToken)
+        {
+            FlushCount++;
+            return FailFlushes
+                ? throw new InvalidOperationException("push rejected for the test")
+                : inner.FlushAsync(repositoryPath, fromNodeId, envelopes, committer, signingKey, cancellationToken);
+        }
 
-        public Task<TransportReadResult> ReadSinceAsync(
+        public async Task<TransportReadResult> ReadSinceAsync(
             string repositoryPath, Guid senderNodeId, long sinceSeq, CancellationToken cancellationToken,
             TrustChain? trustChain = null)
         {
             ReadCount++;
-            return inner.ReadSinceAsync(repositoryPath, senderNodeId, sinceSeq, cancellationToken, trustChain);
+            if (SlowReads is { } slow && slow.SenderNodeId == senderNodeId)
+            {
+                await Task.Delay(slow.Delay, cancellationToken);
+            }
+
+            return await inner.ReadSinceAsync(repositoryPath, senderNodeId, sinceSeq, cancellationToken, trustChain);
         }
 
         public Task<IReadOnlyList<MessageOutboxTip>> ProbeAsync(string repositoryPath, CancellationToken cancellationToken)
