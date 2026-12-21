@@ -53,9 +53,27 @@ namespace Hall9k.Connectors.Replication;
 /// stream this node holds for that task — see <see cref="ResolveRequestedStreamIdsAsync"/> for why a
 /// task pull answered with the task stream alone lands a task that reads as though it never ran.
 /// </para>
+/// <para>
+/// The answer is read in pages of at most <c>pageSize</c> events (<see cref="DefaultPageSize"/>
+/// unless a caller lowers it), ascending by global sequence and keyed after the previous page's
+/// highest sequence, so it never holds more than one page and one envelope's pending batch. Its
+/// progress (<see cref="EventCatchUpAnswerProgress"/>) commits with every envelope it queues, so a
+/// restart resumes after the last batch already queued, and a request whose terminal envelope is
+/// queued is not answered again.
+/// </para>
 /// </summary>
-public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, ILedger ledger)
+public sealed class EventCatchUpResponder(
+    ReplicationProjectResolver ownership, ILedger ledger, int pageSize = EventCatchUpResponder.DefaultPageSize)
 {
+    /// <summary>How many candidate events one page reads from the event store.</summary>
+    public const int DefaultPageSize = 1_000;
+
+    private readonly int _pageSize = pageSize > 0
+        ? pageSize
+        : throw new ArgumentOutOfRangeException(nameof(pageSize), pageSize, "A page holds at least one event.");
+
+    /// <summary><see cref="AnswerRequestAsync"/>, reporting only how many events batches this call
+    /// queued.</summary>
     public async Task<int> AnswerAsync(
         IDocumentSession session,
         string repositoryPath,
@@ -68,6 +86,36 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
         TrustChain? trustChain,
         CancellationToken cancellationToken)
     {
+        EventCatchUpAnswerOutcome outcome = await AnswerRequestAsync(
+            session, repositoryPath, myNodeId, myOwnerFingerprint, projectId, requesterNodeId, request, now, trustChain,
+            cancellationToken);
+        return outcome.BatchesQueued;
+    }
+
+    /// <summary>Answers <paramref name="request"/>, resuming from its recorded progress when an
+    /// earlier attempt was interrupted, and doing nothing when an earlier attempt already queued the
+    /// terminal envelope.</summary>
+    public async Task<EventCatchUpAnswerOutcome> AnswerRequestAsync(
+        IDocumentSession session,
+        string repositoryPath,
+        Guid myNodeId,
+        string myOwnerFingerprint,
+        Guid projectId,
+        Guid requesterNodeId,
+        EventReplicationCodec.EventsRequestRecord request,
+        DateTimeOffset now,
+        TrustChain? trustChain,
+        CancellationToken cancellationToken)
+    {
+        Guid progressId = EventReplicationStreamId.ForCatchUpAnswerProgress(requesterNodeId, request.RequestId);
+        EventCatchUpAnswerProgress progress =
+            await session.LoadAsync<EventCatchUpAnswerProgress>(progressId, cancellationToken)
+            ?? new EventCatchUpAnswerProgress { Id = progressId, RequesterNodeId = requesterNodeId, RequestId = request.RequestId };
+        if (progress.TerminalQueued)
+        {
+            return new EventCatchUpAnswerOutcome(0, AlreadyFinished: true);
+        }
+
         // idea 8c5993c5: the requester's own owner root, resolved from the live trust chain — null
         // when none was supplied, or when the requester is not vouched into any owner chain this
         // read knows about, in which case a fleet-scoped item's own match below always reads false
@@ -143,97 +191,71 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
         // the order the requester's own stream ends up in, and the receiver's new
         // out-of-order refusal (that class's own OriginHighWaterAsync) would otherwise trip on a
         // shuffled answer's own head events (independent pre-PR review, cycle 4, adversarial lens,
-        // high).
-        IReadOnlyList<IEvent> candidates = await query.OrderBy(e => e.Sequence).ToListAsync(cancellationToken);
-
-        List<EventReplicationCodec.ReplicatedEventRecord> matches = [];
-        foreach (IEvent candidate in candidates)
+        // high). Each page starts after the previous page's highest sequence rather than at an
+        // offset, so a page costs the same however deep into the history it reads.
+        List<EventReplicationCodec.ReplicatedEventRecord> batch = [];
+        long batchBytes = 0;
+        long batchLastSequence = 0;
+        int queuedThisCall = 0;
+        long pageAfter = progress.ResumeAfterSequence;
+        while (true)
         {
-            EventScope scope;
-            try
-            {
-                scope = EventScopeRegistry.ClassificationOf(candidate.EventType);
-            }
-            catch (InvalidOperationException)
-            {
-                continue;
-            }
+            long after = pageAfter;
+            IReadOnlyList<IEvent> page = await query
+                .Where(e => e.Sequence > after)
+                .OrderBy(e => e.Sequence)
+                .Take(_pageSize)
+                .ToListAsync(cancellationToken);
 
-            if (scope != EventScope.ProjectScoped)
+            foreach (IEvent candidate in page)
             {
-                continue;
-            }
+                EventReplicationCodec.ReplicatedEventRecord? record = await MatchAsync(
+                    session, candidate, myNodeId, myOwnerFingerprint, projectId, requesterNodeId, request,
+                    requesterOwnerRootFingerprint, cancellationToken);
+                if (record is null)
+                {
+                    continue;
+                }
 
-            (Guid originNodeId, string originOwnerRootFingerprint, Guid originEventId, long originSequence) =
-                ReplicationEventOriginResolver.Resolve(candidate, myNodeId, myOwnerFingerprint);
+                string recordJson = System.Text.Json.JsonSerializer.Serialize(record);
+                if (batch.Count >= EventReplicationOutbox.MaxEventsPerEnvelope
+                    || (batch.Count > 0 && batchBytes + recordJson.Length > EventReplicationOutbox.MaxBytesPerEnvelope))
+                {
+                    await QueueBatchAsync(
+                        session, progress, batchLastSequence, myNodeId, projectId, myOwnerFingerprint, requesterNodeId,
+                        request.RequestId, batch, now, cancellationToken);
+                    queuedThisCall++;
+                    batch = [];
+                    batchBytes = 0;
+                }
 
-            if (originNodeId == requesterNodeId)
-            {
-                // Never hand a node its own history back: the requester's own dedupe
-                // (EventReplicationInbox.ApplyAsync) only recognises an event it received BY
-                // REPLICATION, never one it produced natively, so an echoed-back event of its own
-                // would apply as a second, un-deduped copy onto its own stream (independent pre-PR
-                // review, cycle 1, conformance lens, high).
-                continue;
-            }
-
-            // Before the ownership lookup, so history the requester already holds costs no round trip.
-            if (request is { ForStreamId: null, ForOriginNodeId: { } forOriginNodeId }
-                && (originNodeId != forOriginNodeId || originSequence <= request.SinceOriginSequence))
-            {
-                continue;
-            }
-
-            ReplicationOwnership resolved = await ownership.ResolveAsync(session, candidate, cancellationToken);
-            if (resolved.ProjectId != projectId)
-            {
-                continue;
+                batch.Add(record);
+                batchBytes += recordJson.Length;
+                batchLastSequence = candidate.Sequence;
             }
 
-            if (resolved.IsProjectStreamItself && ProjectStreamReplicationRules.IsProjectIdentityEvent(candidate.EventType))
+            if (page.Count < _pageSize)
             {
-                // Never eligible to travel at all — see EventReplicationOutbox.QueuePendingAsync's own doc.
-                continue;
+                break;
             }
 
-            if (resolved.Scope == ReplicationScope.Private)
-            {
-                // A currently-private task or idea's own events never ride the ordinary outbox
-                // flush (EventReplicationOutbox.QueuePendingAsync) — a catch-up answer must honor
-                // the identical hold-back, never forwarding a draft a teammate should not see yet
-                // just because this node happens to hold a copy of it (independent pre-PR review,
-                // cycle 1, both lenses, high).
-                continue;
-            }
-
-            // idea 8c5993c5: a fleet-scoped item answers only a requester of the SAME owner as the
-            // item's own origin — the identical restriction the ordinary outbox flush enforces by
-            // addressing the envelope to owner:<fingerprint> in the first place. A catch-up answer
-            // is a unicast to one requester rather than a broadcast, so it has to ask the question
-            // directly instead of relying on the envelope audience check every OTHER reader of this
-            // outbox already applies.
-            bool scopeAllowsRequester = resolved.Scope == ReplicationScope.Team
-                || (resolved.Scope == ReplicationScope.Fleet
-                    && requesterOwnerRootFingerprint is not null
-                    && requesterOwnerRootFingerprint == originOwnerRootFingerprint);
-            if (!scopeAllowsRequester)
-            {
-                continue;
-            }
-
-            matches.Add(new EventReplicationCodec.ReplicatedEventRecord(
-                candidate.StreamId,
-                candidate.EventType.FullName ?? candidate.EventType.Name,
-                System.Text.Json.JsonSerializer.Serialize(candidate.Data, candidate.EventType),
-                originEventId,
-                originSequence,
-                originNodeId,
-                originOwnerRootFingerprint,
-                candidate.Timestamp,
-                projectId));
+            pageAfter = page[^1].Sequence;
         }
 
-        if (matches.Count == 0)
+        if (batch.Count > 0)
+        {
+            await QueueBatchAsync(
+                session, progress, batchLastSequence, myNodeId, projectId, myOwnerFingerprint, requesterNodeId,
+                request.RequestId, batch, now, cancellationToken);
+            queuedThisCall++;
+        }
+
+        progress.TerminalQueued = true;
+        session.Store(progress);
+
+        // Only when no attempt at this request ever queued a batch: a resumed answer whose earlier
+        // attempt queued everything that matched still ends with events-answer-complete.
+        if (progress.BatchesQueued == 0)
         {
             await MessageOutbox.QueueAsync(
                 session, myNodeId, projectId, myOwnerFingerprint, MessageAudience.Node(requesterNodeId), about: null,
@@ -241,36 +263,7 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
                 EventReplicationCodec.EncodeUnavailable(new EventReplicationCodec.EventsUnavailableRecord(
                     request.RequestId, "nothing held here matches this request")),
                 now, cancellationToken);
-            return 0;
-        }
-
-        int envelopesQueued = 0;
-        List<EventReplicationCodec.ReplicatedEventRecord> batch = [];
-        long batchBytes = 0;
-        foreach (EventReplicationCodec.ReplicatedEventRecord record in matches)
-        {
-            string recordJson = System.Text.Json.JsonSerializer.Serialize(record);
-            if (batch.Count >= EventReplicationOutbox.MaxEventsPerEnvelope
-                || (batch.Count > 0 && batchBytes + recordJson.Length > EventReplicationOutbox.MaxBytesPerEnvelope))
-            {
-                await QueueBatchAsync(
-                    session, myNodeId, projectId, myOwnerFingerprint, requesterNodeId, request.RequestId, batch, now,
-                    cancellationToken);
-                envelopesQueued++;
-                batch = [];
-                batchBytes = 0;
-            }
-
-            batch.Add(record);
-            batchBytes += recordJson.Length;
-        }
-
-        if (batch.Count > 0)
-        {
-            await QueueBatchAsync(
-                session, myNodeId, projectId, myOwnerFingerprint, requesterNodeId, request.RequestId, batch, now,
-                cancellationToken);
-            envelopesQueued++;
+            return new EventCatchUpAnswerOutcome(0, AlreadyFinished: false);
         }
 
         // The terminal envelope (task 252bc5cf), after the last batch and never instead of one: an
@@ -287,15 +280,116 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
         // leaving the exchange incomplete and re-asked once rather than wrongly closed.
         // Queued for every answer, not only a reconcile's: the requester decides what to do
         // with it, and an answer that ends the same way whoever asked is one shape rather than two.
+        // The count is the total across every attempt, because FleetReconcileRules.NoteComplete
+        // compares it with the requester's own count of envelopes read.
         await MessageOutbox.QueueAsync(
             session, myNodeId, projectId, myOwnerFingerprint, MessageAudience.Node(requesterNodeId),
             about: request.RequestId.ToString(),
             MessageKind.EventsAnswerComplete,
             EventReplicationCodec.EncodeAnswerComplete(new EventReplicationCodec.EventsAnswerCompleteRecord(
-                request.RequestId, envelopesQueued)),
+                request.RequestId, progress.BatchesQueued)),
             now, cancellationToken);
 
-        return envelopesQueued;
+        return new EventCatchUpAnswerOutcome(queuedThisCall, AlreadyFinished: false);
+    }
+
+    /// <summary>
+    /// <paramref name="candidate"/> as the record the requester is sent, or null when one of the
+    /// exclusions in this class's doc keeps it back.
+    /// </summary>
+    private async Task<EventReplicationCodec.ReplicatedEventRecord?> MatchAsync(
+        IDocumentSession session,
+        IEvent candidate,
+        Guid myNodeId,
+        string myOwnerFingerprint,
+        Guid projectId,
+        Guid requesterNodeId,
+        EventReplicationCodec.EventsRequestRecord request,
+        string? requesterOwnerRootFingerprint,
+        CancellationToken cancellationToken)
+    {
+        EventScope scope;
+        try
+        {
+            scope = EventScopeRegistry.ClassificationOf(candidate.EventType);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+
+        if (scope != EventScope.ProjectScoped)
+        {
+            return null;
+        }
+
+        (Guid originNodeId, string originOwnerRootFingerprint, Guid originEventId, long originSequence) =
+            ReplicationEventOriginResolver.Resolve(candidate, myNodeId, myOwnerFingerprint);
+
+        if (originNodeId == requesterNodeId)
+        {
+            // Never hand a node its own history back: the requester's own dedupe
+            // (EventReplicationInbox.ApplyAsync) only recognises an event it received BY
+            // REPLICATION, never one it produced natively, so an echoed-back event of its own
+            // would apply as a second, un-deduped copy onto its own stream (independent pre-PR
+            // review, cycle 1, conformance lens, high).
+            return null;
+        }
+
+        // Before the ownership lookup, so history the requester already holds costs no round trip.
+        if (request is { ForStreamId: null, ForOriginNodeId: { } forOriginNodeId }
+            && (originNodeId != forOriginNodeId || originSequence <= request.SinceOriginSequence))
+        {
+            return null;
+        }
+
+        ReplicationOwnership resolved = await ownership.ResolveAsync(session, candidate, cancellationToken);
+        if (resolved.ProjectId != projectId)
+        {
+            return null;
+        }
+
+        if (resolved.IsProjectStreamItself && ProjectStreamReplicationRules.IsProjectIdentityEvent(candidate.EventType))
+        {
+            // Never eligible to travel at all — see EventReplicationOutbox.QueuePendingAsync's own doc.
+            return null;
+        }
+
+        if (resolved.Scope == ReplicationScope.Private)
+        {
+            // A currently-private task or idea's own events never ride the ordinary outbox
+            // flush (EventReplicationOutbox.QueuePendingAsync) — a catch-up answer must honor
+            // the identical hold-back, never forwarding a draft a teammate should not see yet
+            // just because this node happens to hold a copy of it (independent pre-PR review,
+            // cycle 1, both lenses, high).
+            return null;
+        }
+
+        // idea 8c5993c5: a fleet-scoped item answers only a requester of the SAME owner as the
+        // item's own origin — the identical restriction the ordinary outbox flush enforces by
+        // addressing the envelope to owner:<fingerprint> in the first place. A catch-up answer
+        // is a unicast to one requester rather than a broadcast, so it has to ask the question
+        // directly instead of relying on the envelope audience check every OTHER reader of this
+        // outbox already applies.
+        bool scopeAllowsRequester = resolved.Scope == ReplicationScope.Team
+            || (resolved.Scope == ReplicationScope.Fleet
+                && requesterOwnerRootFingerprint is not null
+                && requesterOwnerRootFingerprint == originOwnerRootFingerprint);
+        if (!scopeAllowsRequester)
+        {
+            return null;
+        }
+
+        return new EventReplicationCodec.ReplicatedEventRecord(
+            candidate.StreamId,
+            candidate.EventType.FullName ?? candidate.EventType.Name,
+            System.Text.Json.JsonSerializer.Serialize(candidate.Data, candidate.EventType),
+            originEventId,
+            originSequence,
+            originNodeId,
+            originOwnerRootFingerprint,
+            candidate.Timestamp,
+            projectId);
     }
 
     /// <summary>
@@ -356,15 +450,24 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
     /// batch body, which is a bare JSON array on the wire and cannot gain a field without breaking
     /// every build already decoding it; an events envelope is never stored as an ordinary
     /// <c>MessageDetails</c> on the receiving side, so nothing else here reads <c>about</c>.
+    /// <para>
+    /// The answer's progress is advanced and stored before the queue call, whose own
+    /// <c>SaveChangesAsync</c> commits both together.
+    /// </para>
     /// </summary>
     private static Task QueueBatchAsync(
-        IDocumentSession session, Guid myNodeId, Guid projectId, string myOwnerFingerprint, Guid requesterNodeId,
-        Guid requestId, List<EventReplicationCodec.ReplicatedEventRecord> batch, DateTimeOffset now,
-        CancellationToken cancellationToken) =>
-        MessageOutbox.QueueAsync(
+        IDocumentSession session, EventCatchUpAnswerProgress progress, long batchLastSequence, Guid myNodeId,
+        Guid projectId, string myOwnerFingerprint, Guid requesterNodeId, Guid requestId,
+        List<EventReplicationCodec.ReplicatedEventRecord> batch, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        progress.ResumeAfterSequence = batchLastSequence;
+        progress.BatchesQueued++;
+        session.Store(progress);
+        return MessageOutbox.QueueAsync(
             session, myNodeId, projectId, myOwnerFingerprint, MessageAudience.Node(requesterNodeId),
             about: requestId.ToString(),
             MessageKind.Events, EventReplicationCodec.EncodeBatch(batch), now, cancellationToken);
+    }
 
     /// <summary>
     /// idea 8c5993c5: <paramref name="requesterNodeId"/>'s own owner root, resolved by reading that

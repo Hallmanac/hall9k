@@ -36,6 +36,11 @@ public static class EventReplicationStreamId
     public static Guid ForFleetReconcile(Guid peerNodeId, Guid projectId) =>
         Derive("hall9k-fleet-project-reconcile", peerNodeId.ToString("N"), projectId.ToString("N"));
 
+    /// <summary>This node's answer to one requester's events-request:
+    /// <see cref="EventCatchUpAnswerProgress"/>'s own id.</summary>
+    public static Guid ForCatchUpAnswerProgress(Guid requesterNodeId, Guid requestId) =>
+        Derive("hall9k-event-catchup-answer-progress", requesterNodeId.ToString("N"), requestId.ToString("N"));
+
     private static Guid Derive(params string[] parts)
     {
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('|', parts)));
