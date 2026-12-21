@@ -3653,6 +3653,320 @@ public sealed class EventCatchUpTests : IClassFixture<PostgresFixture>, IAsyncLi
         }
     }
 
+    /// <summary>
+    /// A gap-fill names one origin and a bound on that origin's own sequence, and nothing else. The
+    /// answering node holds its own native events and replicated events from two other nodes on
+    /// streams of the same project; the answer carries only the named origin's events past the
+    /// bound, in this node's own global sequence order, whatever else sits around them.
+    /// </summary>
+    [Fact]
+    public async Task A_gap_fill_answers_only_the_named_origins_events_past_its_bound_in_global_order()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        Guid nodeA = DomainId.New();
+        Guid nodeB = DomainId.New();
+        Guid nodeC = DomainId.New();
+        Guid requesterNodeId = DomainId.New();
+        Guid ownerId = DomainId.New();
+        Guid projectId = DomainId.New();
+
+        FakeLedger ledger = new();
+        EventCatchUpResponder responder = new(new ReplicationProjectResolver(), ledger);
+        await RegisterAndSwitchOnAsync(_postgres.Store, nodeA, ownerId, cts.Token);
+
+        // Interleaved on purpose, so the answer's order is only right if it follows the global sequence.
+        await SeedQueuedTaskAsync(_postgres.Store, projectId, ownerId, Now.AddSeconds(1), cts.Token);
+        Guid firstTaskOfB = await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeB, firstOriginSequence: 1, cts.Token);
+        await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeC, firstOriginSequence: 1, cts.Token);
+        await SeedQueuedTaskAsync(_postgres.Store, projectId, ownerId, Now.AddSeconds(2), cts.Token);
+        Guid secondTaskOfB = await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeB, firstOriginSequence: 4, cts.Token);
+        await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeC, firstOriginSequence: 4, cts.Token);
+
+        List<EventReplicationCodec.ReplicatedEventRecord> served = await AnswerGapFillAsync(
+            responder, nodeA, projectId, requesterNodeId, nodeB, sinceOriginSequence: 2, cts.Token);
+
+        served.Select(record => record.OriginSequence).Should().Equal(
+            [3, 4, 5, 6], "only node B's events past the requester's bound of 2 travel, in global sequence order");
+        served.Should().OnlyContain(record => record.OriginNodeId == nodeB);
+        served.Select(record => record.StreamId).Should().Equal(firstTaskOfB, secondTaskOfB, secondTaskOfB, secondTaskOfB);
+    }
+
+    /// <summary>
+    /// The live stall: a gap-fill was answered by reading every event in the store and looking up
+    /// each one's project ownership (several database round trips apiece) before the origin and
+    /// bound were ever checked, inline in the message sweep. An answer's database work now follows
+    /// what it returns, so neither events of other origins nor the named origin's own history at or
+    /// below the bound add a single request, however many of them there are.
+    /// </summary>
+    [Fact]
+    public async Task A_gap_fill_costs_no_more_requests_for_other_origins_or_history_at_or_below_its_bound()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(5));
+        Guid nodeA = DomainId.New();
+        Guid nodeB = DomainId.New();
+        Guid nodeC = DomainId.New();
+        Guid requesterNodeId = DomainId.New();
+        Guid ownerId = DomainId.New();
+        Guid projectId = DomainId.New();
+        const long bound = 100;
+
+        FakeLedger ledger = new();
+        EventCatchUpResponder responder = new(new ReplicationProjectResolver(), ledger);
+        await RegisterAndSwitchOnAsync(_postgres.Store, nodeA, ownerId, cts.Token);
+        await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeB, firstOriginSequence: bound + 1, cts.Token);
+
+        long baseline = await CountGapFillRequestsAsync(responder, nodeA, projectId, requesterNodeId, nodeB, bound, cts.Token);
+
+        for (int i = 0; i < 15; i++)
+        {
+            await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeC, firstOriginSequence: (i * 3) + 1, cts.Token);
+            await SeedQueuedTaskAsync(_postgres.Store, projectId, ownerId, Now.AddSeconds(i), cts.Token);
+        }
+
+        long withOtherOrigins = await CountGapFillRequestsAsync(responder, nodeA, projectId, requesterNodeId, nodeB, bound, cts.Token);
+        withOtherOrigins.Should().Be(baseline, "events of other origins are excluded before anything is looked up for them");
+
+        for (int i = 0; i < 30; i++)
+        {
+            await SeedReplicatedTaskAsync(_postgres.Store, projectId, ownerId, nodeB, firstOriginSequence: (i * 3) + 1, cts.Token);
+        }
+
+        long withHistoryAtOrBelowBound = await CountGapFillRequestsAsync(
+            responder, nodeA, projectId, requesterNodeId, nodeB, bound, cts.Token);
+        withHistoryAtOrBelowBound.Should().Be(
+            baseline, "history the requester already holds is excluded before its stream's ownership is looked up");
+
+        List<EventReplicationCodec.ReplicatedEventRecord> served = await AnswerGapFillAsync(
+            responder, nodeA, projectId, requesterNodeId, nodeB, bound, cts.Token);
+        served.Select(record => record.OriginSequence).Should().Equal(bound + 1, bound + 2, bound + 3);
+    }
+
+    /// <summary>
+    /// A gap-fill naming the answering node itself is served from its native events, whose origin
+    /// is the stamped node id. An event stamped with the empty sentinel (appended before this
+    /// machine's node was known) falls back to the answering node; one stamped with another node's
+    /// real id belongs to that node, so it rides a gap-fill naming that node and not this one.
+    /// </summary>
+    [Fact]
+    public async Task A_gap_fill_naming_this_node_is_served_its_native_events_by_their_stamped_node()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        Guid nodeA = DomainId.New();
+        Guid machineNode = DomainId.New();
+        Guid requesterNodeId = DomainId.New();
+        Guid ownerId = DomainId.New();
+        Guid projectId = DomainId.New();
+
+        FakeLedger ledger = new();
+        EventCatchUpResponder responder = new(new ReplicationProjectResolver(), ledger);
+        await RegisterAndSwitchOnAsync(_postgres.Store, nodeA, ownerId, cts.Token);
+
+        Guid sentinelStampedTaskId = await SeedQueuedTaskAsync(_postgres.Store, projectId, ownerId, Now.AddSeconds(1), cts.Token);
+
+        // Registered under this process's own machine name, so the stamping listener names it on
+        // every event appended from here on.
+        await using (IDocumentSession session = _postgres.Store.LightweightSession())
+        {
+            session.Events.StartStream<NodeAggregate>(
+                machineNode, new NodeRegistered(machineNode, ownerId, Environment.MachineName, "macOS", Now));
+            await session.SaveChangesAsync(cts.Token);
+        }
+
+        Guid machineStampedTaskId = await SeedQueuedTaskAsync(_postgres.Store, projectId, ownerId, Now.AddSeconds(2), cts.Token);
+
+        await using (IQuerySession session = _postgres.Store.QuerySession())
+        {
+            IReadOnlyList<IEvent> stamped = await session.Events.QueryAllRawEvents()
+                .Where(e => e.StreamId == sentinelStampedTaskId || e.StreamId == machineStampedTaskId)
+                .ToListAsync(cts.Token);
+            stamped.Where(e => e.StreamId == sentinelStampedTaskId).Should().OnlyContain(
+                e => (string?)e.GetHeader(EventOriginStampingListener.NodeIdHeader) == Guid.Empty.ToString());
+            stamped.Where(e => e.StreamId == machineStampedTaskId).Should().OnlyContain(
+                e => (string?)e.GetHeader(EventOriginStampingListener.NodeIdHeader) == machineNode.ToString());
+        }
+
+        List<EventReplicationCodec.ReplicatedEventRecord> servedForThisNode = await AnswerGapFillAsync(
+            responder, nodeA, projectId, requesterNodeId, nodeA, sinceOriginSequence: 0, cts.Token);
+        servedForThisNode.Should().HaveCount(3);
+        servedForThisNode.Should().OnlyContain(
+            record => record.StreamId == sentinelStampedTaskId && record.OriginNodeId == nodeA,
+            "an event stamped with the empty sentinel falls back to this node as its origin");
+
+        List<EventReplicationCodec.ReplicatedEventRecord> servedForMachineNode = await AnswerGapFillAsync(
+            responder, nodeA, projectId, requesterNodeId, machineNode, sinceOriginSequence: 0, cts.Token);
+        servedForMachineNode.Should().HaveCount(3);
+        servedForMachineNode.Should().OnlyContain(
+            record => record.StreamId == machineStampedTaskId && record.OriginNodeId == machineNode,
+            "an event stamped with another node's real id belongs to that node");
+
+        long boundBelowLastSentinelEvent = servedForThisNode[1].OriginSequence;
+        List<EventReplicationCodec.ReplicatedEventRecord> servedPastBound = await AnswerGapFillAsync(
+            responder, nodeA, projectId, requesterNodeId, nodeA, boundBelowLastSentinelEvent, cts.Token);
+        servedPastBound.Should().ContainSingle().Which.OriginSequence.Should().Be(servedForThisNode[2].OriginSequence);
+    }
+
+    /// <summary>
+    /// The database filter has to read a header the way <see cref="ReplicationEventOriginResolver.Resolve"/>
+    /// does, or an event the answer should carry is dropped before the in-memory check ever sees it.
+    /// Headers written in shapes nothing canonical produces (a braced upper-case id, an id that does
+    /// not parse, a missing or overflowing origin sequence) still land in the answer that names the
+    /// origin Resolve gives them, at the origin sequence Resolve gives them.
+    /// </summary>
+    [Fact]
+    public async Task A_gap_fill_reads_odd_origin_headers_the_way_the_origin_resolver_does()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(2));
+        Guid nodeA = DomainId.New();
+        Guid nodeB = DomainId.New();
+        Guid requesterNodeId = DomainId.New();
+        Guid ownerId = DomainId.New();
+        Guid projectId = DomainId.New();
+
+        FakeLedger ledger = new();
+        EventCatchUpResponder responder = new(new ReplicationProjectResolver(), ledger);
+        await RegisterAndSwitchOnAsync(_postgres.Store, nodeA, ownerId, cts.Token);
+
+        (string OriginNodeId, string? OriginSequence, string? StampedNodeId)[] shapes =
+        [
+            ($"{{{nodeB.ToString().ToUpperInvariant()}}}", " 7 ", null),
+            (nodeB.ToString("N"), null, null),
+            (nodeB.ToString(), "99999999999999999999", null),
+            (nodeB.ToString(), "-99999999999999999999", null),
+            ("not-a-node-id", "5", null),
+            ("", "5", null),
+            (nodeB.ToString("X"), "8", null),
+            ("{0x1,0x2,0x3,{0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb}}", "9", null),
+            ($"\u00A0{nodeB}", "10", null),
+            ("", "5", nodeB.ToString("X")),
+            ("", "5", Guid.Empty.ToString("X")),
+            ("not-a-node-id", "5", $"\u00A0{nodeB}"),
+        ];
+        List<Guid> streamIds = [];
+        foreach ((string originNodeIdHeader, string? originSequenceHeader, string? stampedNodeIdHeader) in shapes)
+        {
+            Guid taskId = DomainId.New();
+            await using IDocumentSession session = _postgres.Store.LightweightSession();
+            TaskAdded added = TaskDecider.Add(
+                taskId, projectId, "Ship the thing", ["it ships"], TaskType.Feature, null, null, null, Now, ownerId);
+            StreamAction stream = session.Events.StartStream<TaskAggregate>(
+                taskId, added, new TaskPublished(taskId, Now, ownerId));
+            foreach (IEvent appended in stream.Events)
+            {
+                appended.SetHeader(ReplicationEventHeaders.OriginNodeId, originNodeIdHeader);
+                if (originSequenceHeader is not null)
+                {
+                    appended.SetHeader(ReplicationEventHeaders.OriginSequence, originSequenceHeader);
+                }
+            }
+
+            await session.SaveChangesAsync(cts.Token);
+            if (stampedNodeIdHeader is not null)
+            {
+                // The stamping listener overwrites this header on every save, so set it after.
+                session.QueueSqlCommand(
+                    $"update mt_events set headers = jsonb_set(headers, '{{{EventOriginStampingListener.NodeIdHeader}}}', to_jsonb(?::text)) where stream_id = ?",
+                    stampedNodeIdHeader, taskId);
+                await session.SaveChangesAsync(cts.Token);
+            }
+
+            streamIds.Add(taskId);
+        }
+
+        IReadOnlyList<IEvent> seeded;
+        await using (IQuerySession session = _postgres.Store.QuerySession())
+        {
+            seeded = await session.Events.QueryAllRawEvents()
+                .Where(e => streamIds.Contains(e.StreamId))
+                .OrderBy(e => e.Sequence)
+                .ToListAsync(cts.Token);
+        }
+
+        foreach (Guid origin in new[] { nodeA, nodeB })
+        {
+            foreach (long bound in new long[] { 0, 6 })
+            {
+                List<long> expected = [.. seeded
+                    .Select(e => ReplicationEventOriginResolver.Resolve(e, nodeA, "owner-a-fingerprint"))
+                    .Where(resolved => resolved.OriginNodeId == origin && resolved.OriginSequence > bound)
+                    .Select(resolved => resolved.OriginSequence)];
+                List<EventReplicationCodec.ReplicatedEventRecord> served = await AnswerGapFillAsync(
+                    responder, nodeA, projectId, requesterNodeId, origin, bound, cts.Token);
+                served.Select(record => record.OriginSequence).Should().Equal(
+                    expected, $"the answer for origin {origin} past {bound} follows the origin resolver exactly");
+            }
+        }
+    }
+
+    private static async Task RegisterAndSwitchOnAsync(
+        IDocumentStore store, Guid nodeId, Guid ownerId, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = store.LightweightSession();
+        session.Events.StartStream<NodeAggregate>(nodeId, new NodeRegistered(nodeId, ownerId, "node-a", "macOS", Now));
+        await session.SaveChangesAsync(cancellationToken);
+        await EventReplicationOutbox.EnsureSwitchedOnAsync(session, nodeId, Now, cancellationToken);
+    }
+
+    /// <summary>A published task whose three events this node holds by replication from
+    /// <paramref name="originNodeId"/>, at origin sequences starting at <paramref name="firstOriginSequence"/>.</summary>
+    private static async Task<Guid> SeedReplicatedTaskAsync(
+        IDocumentStore store, Guid projectId, Guid ownerId, Guid originNodeId, long firstOriginSequence,
+        CancellationToken cancellationToken)
+    {
+        Guid taskId = DomainId.New();
+        await using IDocumentSession session = store.LightweightSession();
+        TaskAdded added = TaskDecider.Add(
+            taskId, projectId, "Ship the thing", ["it ships"], TaskType.Feature, null, null, null, Now, ownerId);
+        StreamAction stream = session.Events.StartStream<TaskAggregate>(
+            taskId, added, new TaskPublished(taskId, Now, ownerId), new TaskAssigned(taskId, ownerId, [], Now, ownerId));
+        long originSequence = firstOriginSequence;
+        foreach (IEvent appended in stream.Events)
+        {
+            StampReplicationHeaders(appended, originNodeId, DomainId.New(), originSequence++);
+        }
+
+        await session.SaveChangesAsync(cancellationToken);
+        return taskId;
+    }
+
+    /// <summary>Answers one gap-fill and reads back the records it queued, in envelope order.</summary>
+    private async Task<List<EventReplicationCodec.ReplicatedEventRecord>> AnswerGapFillAsync(
+        EventCatchUpResponder responder, Guid myNodeId, Guid projectId, Guid requesterNodeId, Guid forOriginNodeId,
+        long sinceOriginSequence, CancellationToken cancellationToken)
+    {
+        Guid requestId = DomainId.New();
+        await using (IDocumentSession session = _postgres.Store.LightweightSession())
+        {
+            await responder.AnswerAsync(
+                session, RepositoryPath, myNodeId, "owner-a-fingerprint", projectId, requesterNodeId,
+                new EventReplicationCodec.EventsRequestRecord(requestId, forOriginNodeId, sinceOriginSequence, ForStreamId: null),
+                Now, trustChain: TrustChain.Empty, cancellationToken);
+            await session.SaveChangesAsync(cancellationToken);
+        }
+
+        await using IQuerySession read = _postgres.Store.QuerySession();
+        IReadOnlyList<MessageDetails> envelopes = await read.Query<MessageDetails>()
+            .Where(message => message.About == requestId.ToString() && message.Kind == MessageKind.Events.Value)
+            .OrderBy(message => message.Seq)
+            .ToListAsync(cancellationToken);
+        return [.. envelopes.SelectMany(envelope => EventReplicationCodec.DecodeBatch(envelope.Body ?? "[]") ?? [])];
+    }
+
+    /// <summary>How many database requests one gap-fill answer makes on the answering session.</summary>
+    private async Task<long> CountGapFillRequestsAsync(
+        EventCatchUpResponder responder, Guid myNodeId, Guid projectId, Guid requesterNodeId, Guid forOriginNodeId,
+        long sinceOriginSequence, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = _postgres.Store.LightweightSession();
+        long before = session.RequestCount;
+        int envelopes = await responder.AnswerAsync(
+            session, RepositoryPath, myNodeId, "owner-a-fingerprint", projectId, requesterNodeId,
+            new EventReplicationCodec.EventsRequestRecord(DomainId.New(), forOriginNodeId, sinceOriginSequence, ForStreamId: null),
+            Now, trustChain: TrustChain.Empty, cancellationToken);
+        long after = session.RequestCount;
+        envelopes.Should().Be(1, "the comparison only holds while the answer stays within one envelope");
+        return after - before;
+    }
+
     private static async Task<Guid> SeedQueuedTaskAsync(
         IDocumentStore store, Guid projectId, Guid ownerId, DateTimeOffset now, CancellationToken cancellationToken)
     {
