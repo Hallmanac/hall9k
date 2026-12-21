@@ -1,0 +1,43 @@
+hall9k-task-record: 1
+task-id: 01a28a15-f235-74cf-abb9-ee63eff89e4a
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#940
+objective: The auto-pr-review recall check stops reading GitHub for a pr-review task whose pull request it has already seen merged or closed, and, for a task already dispatched, runs on only one node of the owner's fleet, so finished pull requests and fleet peers no longer spend GraphQL quota on every sweep
+criteria:
+  - Once the recall check's read for a task shows the task's pull request merged or closed, no later sweep in the same daemon process makes a GitHub call for that task's recall check; a test that runs several sweeps over one merged and one closed pull request, both absent from the review-requested search, shows exactly one timeline read for each.
+  - Learning that a pull request is merged or closed costs no GitHub call beyond the one timeline read the recall check already makes today (the state comes back on that same read), and a daemon restart costs at most one further read per such task.
+  - When the read that first shows the pull request merged or closed also shows a removal of this login's review request that today's rule would record as a recall (one no older than the request the task was minted from, or any removal when the task recorded no request time), the recall is recorded exactly as it is today.
+  - A task whose pull request is still open and absent from the review-requested search keeps today's recall check on every sweep, including the rule that finding no removal event concludes nothing; a closed pull request that appears in the review-requested search again is treated as open from then on, so it is checked again whenever it next drops out.
+  - |-
+    A read that fails, that cannot resolve the pull request, or that does not report the pull request's state as merged or closed is never taken to mean merged or closed: the next sweep reads that task again. The same holds when a read shows a removal that the recall check would record but the recall is not recorded (a claim landed between the read and the write, or the write failed): the next sweep reads that task again.
+  - For a task in any state other than Published or Queued, the recall check runs only on the node the task is placed on, or, for a task with no placement, only on the lowest-id node of the project's enrolled fleet, with an unknown fleet treated as this node being lowest (the rule follow-up dispatch already applies). A Published or Queued task keeps today's check on every node, so a recall still concludes it before dispatch while its placed node is offline. Tests show that a dispatched task placed on a peer gets no recall read on this node, that a dispatched task placed on this node still does, and that a queued task placed on a peer is still read on this node.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/eff89e4a-the-auto-pr-review-recall-chec
+published: 2026-12-21 18:11:44Z
+context: |-
+  ## Where the cost comes from
+
+  `AutoPrReviewEngine.ConcludeWithdrawnAsync` (src/Hall9k.Daemon/AutoPrReview/AutoPrReviewEngine.cs) takes every non-Done, non-Abandoned pr-review task this owner's own login was assigned, and for each one whose pull request is missing from `ListReviewRequestedAsync` (an `--state open` search) calls `ConcludeOneAsync`, which runs `GitHubReviewAssignments.FindMostRecentRequestActorAsync` with `ReviewTimelineEventKind.Removed`: one GraphQL call (`TimelineQuery`) per task per sweep. The search cannot tell a merged or closed pull request from one that simply no longer requests this login, so a task on a finished pull request is read on every sweep for as long as the task stays open.
+
+  A task whose posted review is in follow-through is completed by `PrReviewFollowThroughEngine` when its pull request merges or closes, so it leaves this set on its own. The tasks that stay are the others: a findings report nobody has walked yet, a task held before dispatch, a running task.
+
+  `ConcludeWithdrawnAsync` filters by owner (`OwnerScopedCoverage.IsOwn`) and login but not by node, and `PollOnceAsync` sweeps every unarchived project on every node whatever its setting says, so every node of the owner's fleet makes the same read for the same task.
+
+  ## Approach, as a starting point
+
+  - Add the pull request's `state` to `TimelineQuery` and carry it on `ReviewRequestActor`, the way `Author` is already read off the same response at no extra cost. `ParseMostRecentRequestActor` is where it is parsed, and `GitHubReviewAssignmentsTests` is where its parsing is tested.
+  - `AutoPrReviewEngine` is registered as a singleton (src/Hall9k.Daemon/Program.cs), so remembering a finished pull request in process satisfies the criteria; persisting it is allowed but not required.
+  - Decide the removal first and the state second, so a recall that happened just before the merge is still recorded. Remember a pull request as finished only once nothing from that read is left for a later sweep to record: `ConcludeOneAsync` returns false when a claim lands between its read and its write, and `ConcludeWithdrawnAsync` catches any other failure per task, and both rely on the next sweep reading again.
+  - For placement, reuse `AutoPrReviewObservation.DecideFollowUpDispatchNode` (or `IsFleetLeader`), both in AutoPrReviewEngine.cs, with `TaskListItem.PlacedOnNodeId` and `enrolledNodes?.TryGet(project.Id)?.FleetNodeIds`, as the mention follow-up path already does. Apply it only past dispatch, the same Published-or-Queued split `ConcludeOneAsync` already draws with `concludesBeforeDispatch`.
+  - Integration coverage of the recall path lives in tests/Hall9k.Tests/Integration/PrReviewTaskEngineTests.cs. Use no live GitHub calls; drive the existing fake process runner.
+
+  ## Out of scope
+
+  - Do not complete, abandon, or otherwise change the state of a task because its pull request finished. This change only stops reading GitHub.
+  - Do not batch timeline reads across pull requests or change the rate-limit back-off. A separate change stacked on this one does that and has to keep this rule.
+  - Known trade-off: a recall on a dispatched task whose placed node is offline is recorded when that node returns. For a dispatched task the recall is an observation only, so the delay changes nothing the task does. A task not yet dispatched is still checked on every node, because there a recall abandons the task before its run starts.
