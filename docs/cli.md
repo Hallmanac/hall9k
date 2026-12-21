@@ -849,7 +849,9 @@ A task not yet dispatched is checked for a recall on every node of your fleet. O
 started, only the node it is placed on checks (or, for a task with no placement, the fleet's
 lowest-id node), so a recall on a dispatched task whose node is offline is recorded when that node
 returns. A pull request the check has seen merged or closed is not read again for that task until
-the daemon restarts, or until the pull request requests you again.
+the daemon restarts, or until the pull request requests you again. The check reads all of a
+project's pull requests in one GitHub call per sweep (split only past 50 pull requests); a pull
+request that call cannot resolve is simply read again on the next sweep.
 
 On a public repository, a review request or mention must come from a declared hall9k team member
 before it mints and starts a task unattended — the bar is team membership, never GitHub collaborator

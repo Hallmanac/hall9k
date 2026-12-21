@@ -1825,10 +1825,9 @@ public sealed class AutoPrReviewEngine(
         ForgetFinishedTasksNoLongerWatched(project.Id, ownTasks);
         IReadOnlyCollection<Guid>? fleetNodeIds = enrolledNodes?.TryGet(project.Id)?.FleetNodeIds;
 
-        int recalled = 0;
+        List<(TaskListItem Task, int Number)> toRead = [];
         foreach (TaskListItem watchedTask in ownTasks)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             if (watchedTask.ExternalReference is not { } reference
                 || ExternalReference.Parse(reference) is not { Provider: var provider, Key: { Length: > 0 } key }
                 || provider != WorkItemProvider.GitHubPullRequest
@@ -1844,15 +1843,40 @@ public sealed class AutoPrReviewEngine(
                 continue;
             }
 
-            if (_finishedPullRequestTasks.ContainsKey(watchedTask.Id)
-                || !ChecksRecallOnThisNode(watchedTask, fleetNodeIds))
+            if (!_finishedPullRequestTasks.ContainsKey(watchedTask.Id)
+                && ChecksRecallOnThisNode(watchedTask, fleetNodeIds))
             {
+                toRead.Add((watchedTask, number));
+            }
+        }
+
+        if (toRead.Count == 0)
+        {
+            return 0;
+        }
+
+        // One batched read for the whole project rather than one per task. A pull request missing
+        // from the answer was not observed this sweep, so its task is read again next sweep.
+        IReadOnlyDictionary<int, ReviewRequestActor> timelines = await reviewAssignments.FindMostRecentRequestActorsAsync(
+            OwnerFrom(repository), NameFrom(repository), [.. toRead.Select(read => read.Number)], login,
+            ReviewTimelineEventKind.Removed, project.RepositoryPath, cancellationToken);
+
+        int recalled = 0;
+        foreach ((TaskListItem watchedTask, int number) in toRead)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!timelines.TryGetValue(number, out ReviewRequestActor? actor))
+            {
+                logger.LogDebug(
+                    "Auto-pr-review could not read {Repository}#{Number}'s timeline for task {TaskId} this sweep, so it is "
+                    + "not concluding a recall and the next sweep reads it again",
+                    repository, number, watchedTask.Id);
                 continue;
             }
 
             try
             {
-                switch (await ConcludeOneAsync(watchedTask, project, repository, number, login, cancellationToken))
+                switch (await ConcludeOneAsync(watchedTask, repository, number, actor, cancellationToken))
                 {
                     case RecallCheckOutcome.Recalled:
                         recalled++;
@@ -1925,13 +1949,9 @@ public sealed class AutoPrReviewEngine(
     /// next sweep reads again.
     /// </summary>
     private async Task<RecallCheckOutcome> ConcludeOneAsync(
-        TaskListItem watchedTask, ProjectDetails project, string repository,
-        int number, string login, CancellationToken cancellationToken)
+        TaskListItem watchedTask, string repository, int number, ReviewRequestActor actor,
+        CancellationToken cancellationToken)
     {
-        ReviewRequestActor actor = await reviewAssignments.FindMostRecentRequestActorAsync(
-            OwnerFrom(repository), NameFrom(repository), number, login,
-            ReviewTimelineEventKind.Removed, project.RepositoryPath, cancellationToken);
-
         if (!actor.Found)
         {
             // Dropping out of the review-requested search is not proof of a recall (independent
