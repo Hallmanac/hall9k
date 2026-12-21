@@ -845,6 +845,11 @@ and a teammate's closed review never counts as yours having already answered a s
 When a reviewer is removed from a pull request, the sweep that recalls the assignment concludes only
 the task it minted for that reviewer's login on this install; a teammate's replicated review of the
 same pull request, and a task this node cannot yet attribute to an owner, are left untouched.
+A task not yet dispatched is checked for a recall on every node of your fleet. Once its run has
+started, only the node it is placed on checks (or, for a task with no placement, the fleet's
+lowest-id node), so a recall on a dispatched task whose node is offline is recorded when that node
+returns. A pull request the check has seen merged or closed is not read again for that task until
+the daemon restarts, or until the pull request requests you again.
 
 On a public repository, a review request or mention must come from a declared hall9k team member
 before it mints and starts a task unattended — the bar is team membership, never GitHub collaborator

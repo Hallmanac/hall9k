@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -491,6 +492,16 @@ public sealed class AutoPrReviewEngine(
         0, (options?.Value ?? new DaemonOptions()).AutoPrReviewMintHoldSeconds));
 
     private int _immediateLaunchesThisSweep;
+
+    /// <summary>
+    /// Watched tasks whose recall check last read their pull request merged or closed, with
+    /// nothing from that read left to record, keyed by task id with the project id as the value
+    /// so a project's sweep can drop the ones that are no longer watched. The recall check skips
+    /// these, so a finished pull request costs one timeline read per daemon process rather than
+    /// one per sweep. In memory only: a restart reads each such task once more. A task is
+    /// forgotten again the moment its pull request reappears in the review-requested search.
+    /// </summary>
+    private readonly ConcurrentDictionary<Guid, Guid> _finishedPullRequestTasks = new();
 
     /// <summary>
     /// Read fresh at the point <see cref="CreateOneAsync"/> decides whether to launch immediately,
@@ -1808,26 +1819,47 @@ public sealed class AutoPrReviewEngine(
                 [.. watched.Where(task => string.Equals(task.AutoPrReviewAssigneeLogin, login, StringComparison.OrdinalIgnoreCase))],
                 cancellationToken);
 
-        int recalled = 0;
-        foreach (TaskListItem watchedTask in candidates
+        List<TaskListItem> ownTasks = [.. candidates
             .Where(candidate => OwnerScopedCoverage.IsOwn(thisOwnerRoot, candidate.Facts))
-            .Select(candidate => candidate.Task))
+            .Select(candidate => candidate.Task)];
+        ForgetFinishedTasksNoLongerWatched(project.Id, ownTasks);
+        IReadOnlyCollection<Guid>? fleetNodeIds = enrolledNodes?.TryGet(project.Id)?.FleetNodeIds;
+
+        int recalled = 0;
+        foreach (TaskListItem watchedTask in ownTasks)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (watchedTask.ExternalReference is not { } reference
                 || ExternalReference.Parse(reference) is not { Provider: var provider, Key: { Length: > 0 } key }
                 || provider != WorkItemProvider.GitHubPullRequest
-                || !int.TryParse(key, out int number)
-                || stillRequested.Contains(number))
+                || !int.TryParse(key, out int number))
+            {
+                continue;
+            }
+
+            if (stillRequested.Contains(number))
+            {
+                // A closed pull request reopened and requesting this login again is open from here on.
+                _finishedPullRequestTasks.TryRemove(watchedTask.Id, out _);
+                continue;
+            }
+
+            if (_finishedPullRequestTasks.ContainsKey(watchedTask.Id)
+                || !ChecksRecallOnThisNode(watchedTask, fleetNodeIds))
             {
                 continue;
             }
 
             try
             {
-                if (await ConcludeOneAsync(watchedTask, project, repository, number, login, cancellationToken))
+                switch (await ConcludeOneAsync(watchedTask, project, repository, number, login, cancellationToken))
                 {
-                    recalled++;
+                    case RecallCheckOutcome.Recalled:
+                        recalled++;
+                        break;
+                    case RecallCheckOutcome.PullRequestFinished:
+                        _finishedPullRequestTasks[watchedTask.Id] = project.Id;
+                        break;
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1845,8 +1877,54 @@ public sealed class AutoPrReviewEngine(
         return recalled;
     }
 
-    /// <summary>Returns whether a recall was actually recorded — false for every path that leaves the task untouched.</summary>
-    private async Task<bool> ConcludeOneAsync(
+    /// <summary>
+    /// Whether this node runs the recall check for <paramref name="watchedTask"/>. Before dispatch
+    /// (Published or Queued) every node does, since a recall there abandons the task before its run
+    /// starts and must not wait on an offline placed node. Past dispatch the recall is only an
+    /// observation, so only one node of the fleet reads it: the placed node, or the fleet leader
+    /// for a task with no placement (<see cref="AutoPrReviewObservation.DecideFollowUpDispatchNode"/>).
+    /// </summary>
+    private bool ChecksRecallOnThisNode(TaskListItem watchedTask, IReadOnlyCollection<Guid>? fleetNodeIds) =>
+        watchedTask.State == TaskState.Published
+        || watchedTask.State == TaskState.Queued
+        || AutoPrReviewObservation.DecideFollowUpDispatchNode(
+            node.NodeId, watchedTask.PlacedOnNodeId, fleetNodeIds) is null;
+
+    /// <summary>Drops this project's remembered finished tasks that are no longer watched (concluded, recalled, or handed on).</summary>
+    private void ForgetFinishedTasksNoLongerWatched(Guid projectId, IReadOnlyList<TaskListItem> watched)
+    {
+        HashSet<Guid> watchedIds = [.. watched.Select(task => task.Id)];
+        foreach ((Guid taskId, Guid rememberedProjectId) in _finishedPullRequestTasks)
+        {
+            if (rememberedProjectId == projectId && !watchedIds.Contains(taskId))
+            {
+                _finishedPullRequestTasks.TryRemove(taskId, out _);
+            }
+        }
+    }
+
+    /// <summary>What one recall check concluded; only <see cref="PullRequestFinished"/> stops later sweeps reading the task.</summary>
+    private enum RecallCheckOutcome
+    {
+        /// <summary>A recall was recorded on the task.</summary>
+        Recalled,
+
+        /// <summary>Nothing was recorded, and the next sweep reads the task again.</summary>
+        NotRecalled,
+
+        /// <summary>The read showed the pull request merged or closed and left nothing to record.</summary>
+        PullRequestFinished,
+    }
+
+    /// <summary>
+    /// Decides the removal first and the pull request's state second, so a recall made just before
+    /// a merge is still recorded. <see cref="RecallCheckOutcome.PullRequestFinished"/> only when the
+    /// read showed the pull request merged or closed and either found no removal or found one that
+    /// predates the task's own request; every path that leaves a recordable recall unrecorded (a
+    /// lost race, a failed write) is <see cref="RecallCheckOutcome.NotRecalled"/> or throws, so the
+    /// next sweep reads again.
+    /// </summary>
+    private async Task<RecallCheckOutcome> ConcludeOneAsync(
         TaskListItem watchedTask, ProjectDetails project, string repository,
         int number, string login, CancellationToken cancellationToken)
     {
@@ -1866,14 +1944,16 @@ public sealed class AutoPrReviewEngine(
                 "Auto-pr-review saw {Repository}#{Number} drop out of the review-requested search for task "
                 + "{TaskId}, but the timeline shows no removal event — not concluding a recall this sweep",
                 repository, number, watchedTask.Id);
-            return false;
+            return actor.PullRequestMergedOrClosed
+                ? RecallCheckOutcome.PullRequestFinished
+                : RecallCheckOutcome.NotRecalled;
         }
 
         await using IDocumentSession session = store.LightweightSession();
         StreamState? fence = await session.Events.FetchStreamStateAsync(watchedTask.Id, cancellationToken);
         if (fence is null)
         {
-            return false;
+            return RecallCheckOutcome.NotRecalled;
         }
 
         TaskAggregate? task = await session.Events.AggregateStreamAsync<TaskAggregate>(
@@ -1882,7 +1962,7 @@ public sealed class AutoPrReviewEngine(
         {
             // Already handled by an earlier tick, or the stream moved since this sweep's own
             // read — a lost race, not a defect: the next poll's own fresh read is authoritative.
-            return false;
+            return RecallCheckOutcome.NotRecalled;
         }
 
         // Positive evidence that this removal is the one that actually recalled the request this
@@ -1909,7 +1989,9 @@ public sealed class AutoPrReviewEngine(
                 "Auto-pr-review saw a removal event for {Repository}#{Number} on task {TaskId}, but it "
                 + "predates the request the task was minted from — not concluding a recall this sweep",
                 repository, number, watchedTask.Id);
-            return false;
+            return actor.PullRequestMergedOrClosed
+                ? RecallCheckOutcome.PullRequestFinished
+                : RecallCheckOutcome.NotRecalled;
         }
 
         DateTimeOffset now = _clock.GetUtcNow();
@@ -1931,7 +2013,7 @@ public sealed class AutoPrReviewEngine(
             logger.LogInformation(
                 "Task {TaskId}'s GitHub reviewer assignment was recalled after its run already started — "
                 + "recorded as an observation; the work continues", task.Id);
-            return true;
+            return RecallCheckOutcome.Recalled;
         }
 
         task.Apply(recalled);
@@ -1961,13 +2043,13 @@ public sealed class AutoPrReviewEngine(
             logger.LogInformation(
                 "Task {TaskId} was claimed between this sweep's read and its recall — not concluding it; "
                 + "the work continues and the next poll's own fresh read decides instead", task.Id);
-            return false;
+            return RecallCheckOutcome.NotRecalled;
         }
 
         logger.LogInformation(
             "Task {TaskId} concluded: its GitHub reviewer assignment was recalled before the run dispatched",
             task.Id);
-        return true;
+        return RecallCheckOutcome.Recalled;
     }
 
     private static string OwnerFrom(string repository) => repository.Split('/')[0];
