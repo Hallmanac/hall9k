@@ -243,6 +243,56 @@ public sealed class GitHubReviewAssignmentsTests
         actor.Found.Should().BeFalse("gh could not even resolve the pull request");
         actor.Login.Should().BeNull();
         actor.RequestedAt.Should().BeNull();
+        actor.PullRequestMergedOrClosed.Should().BeFalse("an unresolved pull request is never read as finished");
+    }
+
+    [Theory]
+    [InlineData("MERGED", true)]
+    [InlineData("CLOSED", true)]
+    [InlineData("OPEN", false)]
+    [InlineData("SOMETHING_NEW", false)]
+    public void ParseMostRecentRequestActor_reads_the_pull_requests_state_off_the_same_response(
+        string state, bool mergedOrClosed)
+    {
+        string json = $$$$$$"""
+            {"data":{"repository":{"pullRequest":{"state":"{{{{{{state}}}}}}","timelineItems":{"nodes":[
+              {"__typename":"ReviewRequestRemovedEvent","createdAt":"2026-09-02T11:00:00Z",
+               "actor":{"login":"carol"},"requestedReviewer":{"__typename":"User","login":"brian"}}
+            ]}}}}}
+            """;
+
+        ReviewRequestActor removal = GitHubReviewAssignments.ParseMostRecentRequestActor(
+            json, "brian", ReviewTimelineEventKind.Removed);
+        ReviewRequestActor noMatch = GitHubReviewAssignments.ParseMostRecentRequestActor(
+            json, "brian", ReviewTimelineEventKind.Requested);
+
+        removal.Found.Should().BeTrue();
+        removal.PullRequestMergedOrClosed.Should().Be(mergedOrClosed);
+        noMatch.Found.Should().BeFalse();
+        noMatch.PullRequestMergedOrClosed.Should().Be(mergedOrClosed, "the state is read whether or not an event matched");
+    }
+
+    [Fact]
+    public void ParseMostRecentRequestActor_reads_a_response_without_a_state_as_not_finished()
+    {
+        ReviewRequestActor actor = GitHubReviewAssignments.ParseMostRecentRequestActor(
+            RequestThenRemovalJson, "brian", ReviewTimelineEventKind.Removed);
+
+        actor.PullRequestMergedOrClosed.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task FindMostRecentRequestActorAsync_asks_for_the_pull_requests_state_and_never_reads_a_failure_as_finished()
+    {
+        RecordingProcessRunner gh = RecordingProcessRunner.Failing("HTTP 502");
+
+        ReviewRequestActor actor = await new GitHubReviewAssignments(gh.Runner).FindMostRecentRequestActorAsync(
+            "acme", "widgets", 42, "brian", ReviewTimelineEventKind.Removed, "/repos/acme-widgets", CancellationToken.None);
+
+        gh.Calls.Should().ContainSingle().Which.Arguments.Should().Contain(argument =>
+            argument.StartsWith("query=", StringComparison.Ordinal)
+            && argument.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Contains("state"));
+        actor.PullRequestMergedOrClosed.Should().BeFalse();
     }
 
     // -------------------------------------------------------------------------------------
