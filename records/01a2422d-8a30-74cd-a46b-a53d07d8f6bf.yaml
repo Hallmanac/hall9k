@@ -40,3 +40,7 @@ context: |-
   ## Tests
 
   `tests/Hall9k.Tests/Integration/EventCatchUpTests.cs` already builds gap-fill requests directly (see `An_explicit_stream_request_and_a_bootstrap_are_answered_from_below_the_switch_on_point_but_a_gap_fill_is_not`, line 1359, gap-fill built at line 1425) and is the place for the new cases. `tests/Hall9k.Tests/TestSupport/ForeignNoteFixtures.cs` line 58 shows how origin headers are written onto an event. In this test project, nodes registered with names like "node-a" (`EventCatchUpTests.cs` line 1379) do not match the machine name, so the stamping listener writes the empty sentinel; a native event stamped with another node's real id comes from registering a node with `Environment.MachineName` whose id differs from the responder's own, as `FleetReconcileTests.cs` line 103 does. `IQuerySession.RequestCount` (Marten 9.39.0) counts each command and batch, so one `LoadAsync` moves it by one; it cannot tell a database filter from an in-memory one, so criterion 1's "in the database" is checked by reading the query.
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-12-21 18:06:20Z
