@@ -81,6 +81,7 @@ public sealed class EventCatchUpInbox(
         int reverseAsks = 0;
         int reconcilesCompleted = 0;
         long highestSeqConsidered = sinceSeq;
+        List<Guid> answeredRequestIds = [];
         foreach (TransportEnvelope raw in read.Envelopes.OrderBy(envelope => envelope.Seq))
         {
             highestSeqConsidered = raw.Seq;
@@ -146,10 +147,14 @@ public sealed class EventCatchUpInbox(
                     reverseAsks++;
                 }
 
-                await responder.AnswerAsync(
+                EventCatchUpAnswerOutcome outcome = await responder.AnswerRequestAsync(
                     session, repositoryPath, myNodeId, myOwnerFingerprint, projectId, senderNodeId, request, now,
                     trustChain, cancellationToken);
-                answered++;
+                answeredRequestIds.Add(request.RequestId);
+                if (!outcome.AlreadyFinished)
+                {
+                    answered++;
+                }
             }
             else if (envelope.Kind == MessageKind.EventsUnavailable)
             {
@@ -294,6 +299,15 @@ public sealed class EventCatchUpInbox(
                 ProjectId = projectId,
                 HighestSeqInspected = highestSeqConsidered,
             });
+
+            // Staged only here, beside the cursor: every envelope an answer queues commits the
+            // session, so a delete staged any earlier would commit before the cursor moved, and a
+            // restart in between would answer the request again from the start.
+            foreach (Guid requestId in answeredRequestIds)
+            {
+                session.Delete<EventCatchUpAnswerProgress>(
+                    EventReplicationStreamId.ForCatchUpAnswerProgress(senderNodeId, requestId));
+            }
         }
 
         await session.SaveChangesAsync(cancellationToken);
