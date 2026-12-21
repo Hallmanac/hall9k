@@ -74,33 +74,14 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
         // (nothing to compare) rather than guessing at a fleet membership nobody has proven.
         string? requesterOwnerRootFingerprint = await ResolveRequesterOwnerRootFingerprintAsync(
             ledger, repositoryPath, trustChain, requesterNodeId, cancellationToken);
-        // Bounded to the requested stream and its own run streams when the request names one (the
-        // gap-fill and bootstrap shapes still need the full scan, since neither names a stream up
-        // front) — independent pre-PR review, cycle 1, both lenses, low: an unbounded scan of this
-        // node's entire event log, on every answered request, was the worst case named there.
+        // Bounded to the requested stream and its own run streams when the request names one (a
+        // bootstrap still needs the full scan, since it names nothing up front; a gap-fill is bounded
+        // by GapFillEventFilter below) — independent pre-PR review, cycle 1, both lenses, low: an
+        // unbounded scan of this node's entire event log, on every answered request, was the worst
+        // case named there.
         List<Guid> requestedStreamIds = request.ForStreamId is { } forStreamId
             ? await ResolveRequestedStreamIdsAsync(session, forStreamId, cancellationToken)
             : [];
-        IQueryable<IEvent> query = session.Events.QueryAllRawEvents();
-        if (request.ForStreamId is not null)
-        {
-            query = query.Where(e => requestedStreamIds.Contains(e.StreamId));
-        }
-        else if (request.SinceGlobalSequence is { } sinceGlobalSequence)
-        {
-            query = query.Where(e => e.Sequence >= sinceGlobalSequence);
-        }
-
-        // Ascending by this node's own global sequence, the identical ordering
-        // EventReplicationOutbox.QueuePendingAsync's own scan already applies. An unordered scan is
-        // whatever order Postgres hands back, and the receiving EventReplicationInbox appends a
-        // batch's records to a local stream in exactly the order it reads them — so this order IS
-        // the order the requester's own stream ends up in, and the receiver's new
-        // out-of-order refusal (that class's own OriginHighWaterAsync) would otherwise trip on a
-        // shuffled answer's own head events (independent pre-PR review, cycle 4, adversarial lens,
-        // high).
-        IReadOnlyList<IEvent> candidates = await query.OrderBy(e => e.Sequence).ToListAsync(cancellationToken);
-
         // This node's own pre-replication history never travels on a RECURRING ask, in a catch-up
         // answer any more than an ordinary outbox flush (EventReplicationOutbox.QueuePendingAsync's
         // own identical Math.Max(position, switchOnSequence) exclusion) — independent pre-PR
@@ -135,18 +116,39 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
         // shape bounded neither way: it names nothing AND it is minted whenever a hole is noticed,
         // on a node that already holds the project's recent history, which is where inertness still
         // matters.
+        // Read before the query: a gap-fill's own query excludes everything at or below it.
         long? switchOnSequence = request.IsExplicitAsk || request.IsBootstrap
             ? null
             : await EventReplicationOutbox.EnsureSwitchedOnAsync(session, myNodeId, now, cancellationToken);
 
+        IQueryable<IEvent> query = session.Events.QueryAllRawEvents();
+        if (request.ForStreamId is not null)
+        {
+            query = query.Where(e => requestedStreamIds.Contains(e.StreamId));
+        }
+        else if (request.SinceGlobalSequence is { } sinceGlobalSequence)
+        {
+            query = query.Where(e => e.Sequence >= sinceGlobalSequence);
+        }
+        else if (request.ForOriginNodeId is { } gapFillOriginNodeId && switchOnSequence is { } gapFillSwitchOnSequence)
+        {
+            query = GapFillEventFilter.Apply(
+                query, gapFillOriginNodeId, request.SinceOriginSequence, gapFillSwitchOnSequence, myNodeId);
+        }
+
+        // Ascending by this node's own global sequence, the identical ordering
+        // EventReplicationOutbox.QueuePendingAsync's own scan already applies. An unordered scan is
+        // whatever order Postgres hands back, and the receiving EventReplicationInbox appends a
+        // batch's records to a local stream in exactly the order it reads them — so this order IS
+        // the order the requester's own stream ends up in, and the receiver's new
+        // out-of-order refusal (that class's own OriginHighWaterAsync) would otherwise trip on a
+        // shuffled answer's own head events (independent pre-PR review, cycle 4, adversarial lens,
+        // high).
+        IReadOnlyList<IEvent> candidates = await query.OrderBy(e => e.Sequence).ToListAsync(cancellationToken);
+
         List<EventReplicationCodec.ReplicatedEventRecord> matches = [];
         foreach (IEvent candidate in candidates)
         {
-            if (switchOnSequence is { } excludedAtOrBelow && candidate.Sequence <= excludedAtOrBelow)
-            {
-                continue;
-            }
-
             EventScope scope;
             try
             {
@@ -158,6 +160,26 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
             }
 
             if (scope != EventScope.ProjectScoped)
+            {
+                continue;
+            }
+
+            (Guid originNodeId, string originOwnerRootFingerprint, Guid originEventId, long originSequence) =
+                ReplicationEventOriginResolver.Resolve(candidate, myNodeId, myOwnerFingerprint);
+
+            if (originNodeId == requesterNodeId)
+            {
+                // Never hand a node its own history back: the requester's own dedupe
+                // (EventReplicationInbox.ApplyAsync) only recognises an event it received BY
+                // REPLICATION, never one it produced natively, so an echoed-back event of its own
+                // would apply as a second, un-deduped copy onto its own stream (independent pre-PR
+                // review, cycle 1, conformance lens, high).
+                continue;
+            }
+
+            // Before the ownership lookup, so history the requester already holds costs no round trip.
+            if (request is { ForStreamId: null, ForOriginNodeId: { } forOriginNodeId }
+                && (originNodeId != forOriginNodeId || originSequence <= request.SinceOriginSequence))
             {
                 continue;
             }
@@ -184,19 +206,6 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
                 continue;
             }
 
-            (Guid originNodeId, string originOwnerRootFingerprint, Guid originEventId, long originSequence) =
-                ReplicationEventOriginResolver.Resolve(candidate, myNodeId, myOwnerFingerprint);
-
-            if (originNodeId == requesterNodeId)
-            {
-                // Never hand a node its own history back: the requester's own dedupe
-                // (EventReplicationInbox.ApplyAsync) only recognises an event it received BY
-                // REPLICATION, never one it produced natively, so an echoed-back event of its own
-                // would apply as a second, un-deduped copy onto its own stream (independent pre-PR
-                // review, cycle 1, conformance lens, high).
-                continue;
-            }
-
             // idea 8c5993c5: a fleet-scoped item answers only a requester of the SAME owner as the
             // item's own origin — the identical restriction the ordinary outbox flush enforces by
             // addressing the envelope to owner:<fingerprint> in the first place. A catch-up answer
@@ -208,17 +217,6 @@ public sealed class EventCatchUpResponder(ReplicationProjectResolver ownership, 
                     && requesterOwnerRootFingerprint is not null
                     && requesterOwnerRootFingerprint == originOwnerRootFingerprint);
             if (!scopeAllowsRequester)
-            {
-                continue;
-            }
-
-            bool isMatch = request switch
-            {
-                { ForStreamId: not null } => requestedStreamIds.Contains(candidate.StreamId),
-                { ForOriginNodeId: { } forOriginNodeId } => originNodeId == forOriginNodeId && originSequence > request.SinceOriginSequence,
-                _ => true,
-            };
-            if (!isMatch)
             {
                 continue;
             }
