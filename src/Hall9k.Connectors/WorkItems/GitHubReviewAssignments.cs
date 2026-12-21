@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Hall9k.Connectors.Processes;
@@ -125,37 +126,49 @@ public sealed class GitHubReviewAssignments(ProcessRunner? runner = null)
 {
     private readonly ProcessRunner runner = runner ?? ExternalProcess.Runner;
 
-    // first: 20 is the same deliberate cap GitHubPullRequestInspector's own reviewRequests query
+    // last: 20 is the same deliberate cap GitHubPullRequestInspector's own reviewRequests query
     // uses, for the same reason — a pull request with a reviewer-request history this long has
     // left the range this feature reads, and reading past it silently would risk missing the
     // most recent entry rather than the oldest.
-    private const string TimelineQuery =
+    private const string TimelineFragment =
         """
-        query($owner: String!, $name: String!, $number: Int!) {
-          repository(owner: $owner, name: $name) {
-            pullRequest(number: $number) {
-              state
-              author { login ... on User { databaseId } ... on Bot { databaseId } }
-              authorAssociation
-              timelineItems(last: 20, itemTypes: [REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) {
-                nodes {
-                  __typename
-                  ... on ReviewRequestedEvent {
-                    createdAt
-                    actor { login }
-                    requestedReviewer { __typename ... on User { login } ... on Bot { login } }
-                  }
-                  ... on ReviewRequestRemovedEvent {
-                    createdAt
-                    actor { login }
-                    requestedReviewer { __typename ... on User { login } ... on Bot { login } }
-                  }
-                }
+        fragment ReviewTimeline on PullRequest {
+          state
+          author { login ... on User { databaseId } ... on Bot { databaseId } }
+          authorAssociation
+          timelineItems(last: 20, itemTypes: [REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) {
+            nodes {
+              __typename
+              ... on ReviewRequestedEvent {
+                createdAt
+                actor { login }
+                requestedReviewer { __typename ... on User { login } ... on Bot { login } }
+              }
+              ... on ReviewRequestRemovedEvent {
+                createdAt
+                actor { login }
+                requestedReviewer { __typename ... on User { login } ... on Bot { login } }
               }
             }
           }
         }
         """;
+
+    private const string TimelineQuery =
+        """
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) { ...ReviewTimeline }
+          }
+        }
+
+        """ + TimelineFragment;
+
+    /// <summary>
+    /// The most pull requests one batched timeline read asks for. Each costs one 20-node
+    /// connection, so 50 keeps a call far inside GitHub's GraphQL node and complexity limits.
+    /// </summary>
+    internal const int TimelineBatchSize = 50;
 
     /// <summary>
     /// The login <c>gh</c> is authenticated as right now — read back from GitHub at call time,
@@ -589,23 +602,198 @@ public sealed class GitHubReviewAssignments(ProcessRunner? runner = null)
         }
     }
 
+    /// <summary>
+    /// <see cref="FindMostRecentRequestActorAsync"/> for many pull requests of one repository at
+    /// once: one <c>gh api graphql</c> call per <see cref="TimelineBatchSize"/> numbers, each pull
+    /// request an aliased selection read by the single read's own rules. The answer holds only the
+    /// pull requests a call actually resolved. One that is absent was not observed this time,
+    /// whether its entry came back null, lacked a field, was named by an error, or its whole call
+    /// failed. gh exits non-zero whenever any entry errs while still printing the partial
+    /// <c>data</c>, so the exit code alone never discards the entries that did resolve.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, ReviewRequestActor>> FindMostRecentRequestActorsAsync(
+        string owner, string name, IReadOnlyCollection<int> numbers, string login, ReviewTimelineEventKind kind,
+        string workingDirectory, CancellationToken cancellationToken)
+    {
+        Dictionary<int, ReviewRequestActor> found = [];
+        foreach (int[] batch in numbers.Distinct().Chunk(TimelineBatchSize))
+        {
+            ProcessResult result;
+            try
+            {
+                result = await runner(
+                    "gh",
+                    [
+                        "api", "graphql",
+                        "-f", $"query={BatchedTimelineQuery(batch)}",
+                        "-f", $"owner={owner}",
+                        "-f", $"name={name}",
+                    ],
+                    workingDirectory, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                continue;
+            }
+
+            try
+            {
+                foreach ((int number, ReviewRequestActor actor) in ParseMostRecentRequestActors(
+                    result.StandardOutput, batch, login, kind))
+                {
+                    found[number] = actor;
+                }
+            }
+            catch (Exception exception) when (
+                exception is JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                // No usable data object in the output: nothing in this call was observed.
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>The alias one pull request's selection carries in a batched timeline query.</summary>
+    internal static string TimelineAlias(int number) =>
+        "pr" + number.ToString(CultureInfo.InvariantCulture);
+
+    internal static string BatchedTimelineQuery(IEnumerable<int> numbers)
+    {
+        StringBuilder query = new("query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n");
+        foreach (int number in numbers)
+        {
+            query.Append(CultureInfo.InvariantCulture, $"    {TimelineAlias(number)}: pullRequest(number: {number}) {{ ...ReviewTimeline }}\n");
+        }
+
+        return query.Append("  }\n}\n\n").Append(TimelineFragment).ToString();
+    }
+
+    /// <summary>
+    /// The batched read's parse, split from the gh call so it is testable against recorded gh
+    /// output. Throws <see cref="JsonException"/> on output that is not JSON at all.
+    /// </summary>
+    internal static IReadOnlyDictionary<int, ReviewRequestActor> ParseMostRecentRequestActors(
+        string json, IReadOnlyCollection<int> numbers, string login, ReviewTimelineEventKind kind)
+    {
+        using JsonDocument document = JsonDocument.Parse(json);
+        Dictionary<int, ReviewRequestActor> found = [];
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty("data", out JsonElement data)
+            || data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("repository", out JsonElement repository)
+            || repository.ValueKind != JsonValueKind.Object)
+        {
+            return found;
+        }
+
+        HashSet<string> erred = ErredAliases(document.RootElement);
+        foreach (int number in numbers)
+        {
+            string alias = TimelineAlias(number);
+            if (!erred.Contains(alias)
+                && repository.TryGetProperty(alias, out JsonElement pullRequest)
+                && TryParsePullRequestTimeline(pullRequest, login, kind) is { } actor)
+            {
+                found[number] = actor;
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// One entry of a batch, where a malformed node costs only that entry rather than the whole
+    /// call. The batch's answer decides whether a task is recalled and whether its pull request
+    /// is remembered as finished and never read again, so an entry counts only when it carries
+    /// everything the fragment asks for: a <c>state</c>, and a <c>__typename</c> on every
+    /// timeline node. Without the first, a removal could recall a task whose pull request's state
+    /// was never seen; without the second, a merged pull request could be remembered as finished
+    /// off a timeline that was never actually read.
+    /// </summary>
+    private static ReviewRequestActor? TryParsePullRequestTimeline(
+        JsonElement pullRequest, string login, ReviewTimelineEventKind kind)
+    {
+        if (!IsCompleteBatchEntry(pullRequest))
+        {
+            return null;
+        }
+
+        try
+        {
+            return ParsePullRequestTimeline(pullRequest, login, kind);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsCompleteBatchEntry(JsonElement pullRequest) =>
+        pullRequest.ValueKind == JsonValueKind.Object
+        && ReadString(pullRequest, "state") is not null
+        && pullRequest.TryGetProperty("timelineItems", out JsonElement timelineItems)
+        && timelineItems.ValueKind == JsonValueKind.Object
+        && timelineItems.TryGetProperty("nodes", out JsonElement nodes)
+        && nodes.ValueKind == JsonValueKind.Array
+        && nodes.EnumerateArray().All(node =>
+            node.ValueKind == JsonValueKind.Object && ReadString(node, "__typename") is not null);
+
+    /// <summary>Every alias a GraphQL error's <c>path</c> names under <c>repository</c>; an entry an error touched is not trusted.</summary>
+    private static HashSet<string> ErredAliases(JsonElement root)
+    {
+        HashSet<string> erred = new(StringComparer.Ordinal);
+        if (!root.TryGetProperty("errors", out JsonElement errors) || errors.ValueKind != JsonValueKind.Array)
+        {
+            return erred;
+        }
+
+        foreach (JsonElement error in errors.EnumerateArray())
+        {
+            if (error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("path", out JsonElement path)
+                && path.ValueKind == JsonValueKind.Array
+                && path.GetArrayLength() >= 2
+                && path[1].ValueKind == JsonValueKind.String
+                && path[1].GetString() is { } alias)
+            {
+                erred.Add(alias);
+            }
+        }
+
+        return erred;
+    }
+
     /// <summary>Split from the gh call so the mapping is testable against recorded gh output.</summary>
     internal static ReviewRequestActor ParseMostRecentRequestActor(string json, string login, ReviewTimelineEventKind kind)
     {
         using JsonDocument document = JsonDocument.Parse(json);
-        if (!document.RootElement.TryGetProperty("data", out JsonElement data)
-            || !data.TryGetProperty("repository", out JsonElement repository)
-            || repository.ValueKind != JsonValueKind.Object
-            || !repository.TryGetProperty("pullRequest", out JsonElement pullRequest)
-            || pullRequest.ValueKind != JsonValueKind.Object
+        // A pull request GraphQL cannot resolve (a stale number in a repository that has moved
+        // or renamed) returns "pullRequest": null rather than an error, with no "timelineItems"
+        // to walk — honestly unattributed rather than a guess.
+        return document.RootElement.TryGetProperty("data", out JsonElement data)
+            && data.TryGetProperty("repository", out JsonElement repository)
+            && repository.ValueKind == JsonValueKind.Object
+            && repository.TryGetProperty("pullRequest", out JsonElement pullRequest)
+            && ParsePullRequestTimeline(pullRequest, login, kind) is { } actor
+                ? actor
+                : new ReviewRequestActor(Found: false, null, null);
+    }
+
+    /// <summary>
+    /// One <c>pullRequest</c> node's answer, shared by the single and the batched read. Null when
+    /// the node is not an object or carries no <c>timelineItems.nodes</c> array to walk.
+    /// </summary>
+    private static ReviewRequestActor? ParsePullRequestTimeline(
+        JsonElement pullRequest, string login, ReviewTimelineEventKind kind)
+    {
+        if (pullRequest.ValueKind != JsonValueKind.Object
             || !pullRequest.TryGetProperty("timelineItems", out JsonElement timelineItems)
+            || timelineItems.ValueKind != JsonValueKind.Object
             || !timelineItems.TryGetProperty("nodes", out JsonElement nodes)
             || nodes.ValueKind != JsonValueKind.Array)
         {
-            // A pull request GraphQL cannot resolve (a stale number in a repository that has
-            // moved or renamed) returns "pullRequest": null rather than an error, with no
-            // "timelineItems" to walk — honestly unattributed rather than a guess.
-            return new ReviewRequestActor(Found: false, null, null);
+            return null;
         }
 
         PullRequestAuthor? author = ReadAuthor(pullRequest);

@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Hall9k.Connectors.Processes;
 using Hall9k.Connectors.WorkItems;
 using Hall9k.Tests.Fakes;
 using Xunit;
@@ -293,6 +294,110 @@ public sealed class GitHubReviewAssignmentsTests
             argument.StartsWith("query=", StringComparison.Ordinal)
             && argument.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Contains("state"));
         actor.PullRequestMergedOrClosed.Should().BeFalse();
+    }
+
+    // -------------------------------------------------------------------------------------
+    // The recall check's batched timeline read: one gh call per TimelineBatchSize pull requests.
+    // -------------------------------------------------------------------------------------
+
+    private static string RemovalNode(string state) => $$$"""
+        {"state":"{{{state}}}","author":{"login":"dana","databaseId":7},"authorAssociation":"MEMBER",
+         "timelineItems":{"nodes":[
+          {"__typename":"ReviewRequestRemovedEvent","createdAt":"2026-09-02T11:00:00Z",
+           "actor":{"login":"carol"},"requestedReviewer":{"__typename":"User","login":"brian"}}
+        ]}}
+        """;
+
+    [Fact]
+    public void BatchedTimelineQuery_aliases_every_pull_request_and_asks_for_its_state()
+    {
+        string query = GitHubReviewAssignments.BatchedTimelineQuery([42, 7]);
+
+        query.Should().Contain("pr42: pullRequest(number: 42) { ...ReviewTimeline }");
+        query.Should().Contain("pr7: pullRequest(number: 7) { ...ReviewTimeline }");
+        query.Should().Contain("fragment ReviewTimeline on PullRequest");
+        query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Should().Contain("state");
+    }
+
+    [Fact]
+    public async Task FindMostRecentRequestActorsAsync_splits_only_past_the_per_call_cap()
+    {
+        const int cap = GitHubReviewAssignments.TimelineBatchSize;
+        int[] numbers = [.. Enumerable.Range(1, (2 * cap) + 1)];
+        RecordingProcessRunner gh = RecordingProcessRunner.Succeeding("""{"data":{"repository":{}}}""");
+
+        await new GitHubReviewAssignments(gh.Runner).FindMostRecentRequestActorsAsync(
+            "acme", "widgets", numbers, "brian", ReviewTimelineEventKind.Removed, "/repos/acme-widgets", CancellationToken.None);
+
+        gh.Calls.Should().HaveCount((numbers.Length + cap - 1) / cap);
+        gh.Calls.Select(call => call.Arguments.Single(argument => argument.StartsWith("query=", StringComparison.Ordinal))
+                .Split(": pullRequest(number: ").Length - 1)
+            .Should().Equal(cap, cap, 1);
+    }
+
+    [Fact]
+    public async Task FindMostRecentRequestActorsAsync_makes_one_call_for_a_batch_within_the_cap()
+    {
+        RecordingProcessRunner gh = RecordingProcessRunner.Succeeding("""{"data":{"repository":{}}}""");
+
+        await new GitHubReviewAssignments(gh.Runner).FindMostRecentRequestActorsAsync(
+            "acme", "widgets", [.. Enumerable.Range(1, GitHubReviewAssignments.TimelineBatchSize)], "brian",
+            ReviewTimelineEventKind.Removed, "/repos/acme-widgets", CancellationToken.None);
+
+        gh.Calls.Should().ContainSingle().Which.Arguments.Should().Contain(["owner=acme", "name=widgets"]);
+    }
+
+    private const string MalformedNode = """{"state":"OPEN","timelineItems":{"nodes":["not a node"]}}""";
+
+    private const string UntypedMergedNode = """{"state":"MERGED","timelineItems":{"nodes":[{}]}}""";
+
+    private static string StatelessRemovalNode => RemovalNode("OPEN").Replace("\"state\":\"OPEN\",", string.Empty, StringComparison.Ordinal);
+
+    /// <summary>The shape gh 2.108.0 actually printed for one resolvable and one unresolvable alias, with exit code 1.</summary>
+    [Fact]
+    public async Task FindMostRecentRequestActorsAsync_reads_the_resolved_entries_of_a_partial_response_whatever_the_exit_code()
+    {
+        string partial = $$$"""
+            {"data":{"repository":{"pr1":{{{RemovalNode("MERGED")}}},"pr2":null,"pr3":{{{RemovalNode("OPEN")}}},"pr4":{"state":"OPEN"},"pr5":{{{RemovalNode("OPEN")}}},"pr6":{{{MalformedNode}}},"pr7":{{{StatelessRemovalNode}}},"pr8":{{{UntypedMergedNode}}}}},
+             "errors":[
+              {"type":"NOT_FOUND","path":["repository","pr2"],"message":"Could not resolve to a PullRequest with the number of 2."},
+              {"type":"FORBIDDEN","path":["repository","pr5","author"],"message":"Resource not accessible."}]}
+            """;
+        RecordingProcessRunner gh = new(() => new ProcessResult(1, partial, "GraphQL: Could not resolve to a PullRequest with the number of 2."));
+
+        IReadOnlyDictionary<int, ReviewRequestActor> found = await new GitHubReviewAssignments(gh.Runner).FindMostRecentRequestActorsAsync(
+            "acme", "widgets", [1, 2, 3, 4, 5, 6, 7, 8], "brian", ReviewTimelineEventKind.Removed, "/repos/acme-widgets", CancellationToken.None);
+
+        found.Keys.Should().BeEquivalentTo([1, 3], "a null entry, a missing field (state included), a malformed or untyped timeline node, and an entry an error names are not observed");
+        found[1].Should().Be(new ReviewRequestActor(
+            true, "carol", DateTimeOffset.Parse("2026-09-02T11:00:00Z", System.Globalization.CultureInfo.InvariantCulture),
+            new PullRequestAuthor("dana", 7, "MEMBER"), PullRequestMergedOrClosed: true));
+        found[3].PullRequestMergedOrClosed.Should().BeFalse();
+    }
+
+    public static TheoryData<string> UnusableOutputs => ["", "not json", """{"message":"Bad credentials"}""", """{"data":null}"""];
+
+    [Theory]
+    [MemberData(nameof(UnusableOutputs))]
+    public async Task FindMostRecentRequestActorsAsync_observes_nothing_from_output_with_no_usable_data(string output)
+    {
+        RecordingProcessRunner gh = new(() => new ProcessResult(1, output, "HTTP 502"));
+
+        IReadOnlyDictionary<int, ReviewRequestActor> found = await new GitHubReviewAssignments(gh.Runner).FindMostRecentRequestActorsAsync(
+            "acme", "widgets", [1, 2], "brian", ReviewTimelineEventKind.Removed, "/repos/acme-widgets", CancellationToken.None);
+
+        found.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task FindMostRecentRequestActorsAsync_observes_nothing_when_gh_cannot_run()
+    {
+        RecordingProcessRunner gh = RecordingProcessRunner.Unstartable(new InvalidOperationException("no gh"));
+
+        IReadOnlyDictionary<int, ReviewRequestActor> found = await new GitHubReviewAssignments(gh.Runner).FindMostRecentRequestActorsAsync(
+            "acme", "widgets", [1], "brian", ReviewTimelineEventKind.Removed, "/repos/acme-widgets", CancellationToken.None);
+
+        found.Should().BeEmpty();
     }
 
     // -------------------------------------------------------------------------------------
