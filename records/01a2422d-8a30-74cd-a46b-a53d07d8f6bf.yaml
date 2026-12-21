@@ -1,0 +1,42 @@
+hall9k-task-record: 1
+task-id: 01a2422d-8a30-74cd-a46b-a53d07d8f6bf
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#936
+objective: Answering a gap-fill events-request (one that names an origin node but no stream and no global sequence bound) reads only that origin's events from the event store and looks up project ownership only for the events past the requester's bound, so the answer costs work in proportion to what it returns and no longer holds the daemon's message sweep for many minutes.
+criteria:
+  - For a gap-fill request (one that sets ForOriginNodeId and leaves both ForStreamId and SinceGlobalSequence null), the event query that EventCatchUpResponder.AnswerAsync runs excludes, in the database, every event at or below this node's replication switch-on point and every event whose origin, as ReplicationEventOriginResolver.Resolve computes it, is a node other than the requested one. Events from other origins are no longer read into memory.
+  - For a gap-fill request, every event whose origin sequence is at or below the request's SinceOriginSequence is excluded before its stream's ownership is looked up, whether in the database or in memory, so history the requester already holds costs no ownership lookup.
+  - |-
+    The answer to a gap-fill request carries exactly the records it carries at commit 61a54134d, in the same order and the same envelopes. Origin follows ReplicationEventOriginResolver.Resolve: a parseable OriginNodeId header names the origin; otherwise the stamped node id header names it, even when that id is a node other than this one, and this node is the origin only when that header is missing, unparseable, or the empty sentinel. Only records with an origin sequence greater than SinceOriginSequence are included, and the private, fleet-scope, project-identity, and never-echo-the-requester exclusions still apply.
+  - |-
+    A new integration test records this node's replication switch-on point first, then seeds one project with project-scoped events from at least three origins across several streams: native events of the answering node, and replicated events of two other nodes. It asks a gap-fill for one foreign origin with a nonzero SinceOriginSequence, and asserts that the answer holds only that origin's events past the bound, in global sequence order. The same test, or a sibling, reads IQuerySession.RequestCount on the answering session immediately before and after one AnswerAsync call, and asserts that the difference is unchanged when many project-scoped events from other origins are added on streams the answer does not cover, and unchanged when many project-scoped events of the requested origin at or below SinceOriginSequence are added on streams the answer does not cover, while the answer stays within one envelope. This request-count part of the test fails at commit 61a54134d.
+  - A gap-fill request that names this node itself as the origin is answered with this node's own native events past SinceOriginSequence. A test covers both a native event whose stamped node id is the empty sentinel, which is included, and a native event whose stamped node id names a different node, which is left out of this answer and is served to a gap-fill naming that node.
+  - The existing catch-up suites (EventCatchUpTests, EventCatchUpResponderStreamsTests, ProjectTeamHistoryCatchUpTests, FleetReconcileTests) pass unchanged.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/07d8f6bf-answering-a-gap-fill-events-re
+published: 2026-12-21 18:05:37Z
+context: |-
+  ## Why
+
+  A gap-fill request (`EventsRequestRecord` with `ForOriginNodeId` set and `ForStreamId` and `SinceGlobalSequence` both null) is answered today by loading every raw event in the store, then, per event, classifying it and calling `ReplicationProjectResolver.ResolveAsync` before the origin filter runs. At commit 61a54134d this is `src/Hall9k.Connectors/Replication/EventCatchUpResponder.cs`: the query at lines 84-102 adds no filter for this shape, the switch-on exclusion is applied in memory at lines 145-148, the resolver is called per candidate at line 165, and the origin and sequence match runs last, at line 218. The resolver (`ReplicationProjectResolver.cs` lines 81-150) issues up to seven `LoadAsync` calls per event, and the session it gets is a lightweight one with no identity map (`src/Hall9k.Daemon/Messaging/MessageSweepEngine.cs` line 410), so each call is a database round trip. The answer runs inline in the per-sender loop of `MessageSweepEngine.ProbeAndReadAsync` (line 411, through `EventCatchUpInbox.ReadFromAsync` line 149), which is why one answer held the sweep. A stall of about 20 minutes was reported on a live node; that figure was not reproduced here.
+
+  Most of what a gap-fill touches sits at or below its own bound: `EventCatchUpCoordinator.cs` line 131 mints the request with `SinceOriginSequence` set to the requester's highest applied origin sequence. Filtering by origin alone, while leaving the bound after the ownership lookup, would still cost a lookup for every event of that origin's whole history; that is why the bound has its own criterion.
+
+  ## Where origin lives
+
+  `ReplicationEventOriginResolver.Resolve` (same directory, lines 32-61) is the rule the narrowed query must match exactly. A replicated event carries `ReplicationEventHeaders.OriginNodeId` and `OriginSequence` as string headers, written in canonical form. A native event carries `EventOriginStampingListener.NodeIdHeader` (`src/Hall9k.Domain/Infrastructure/Persistence/EventOriginStampingListener.cs`); its origin is that id when it is a parseable, non-empty id, even one that is not this node, and falls back to this node's id when the header is missing, unparseable, or `Guid.Empty`. A native event uses its own global sequence as its origin sequence. Event headers are stored (`MartenConfiguration.cs` line 65, `HeadersEnabled = true`), so the filter can run in the database. When the requested origin is this node, the native fallback must still be included.
+
+  The switch-on point is computed by `EventReplicationOutbox.EnsureSwitchedOnAsync` (lines 840-853), which today runs after the query (`EventCatchUpResponder.cs` lines 138-140); a database filter needs it first. On a first call it records the switch-on at the current highest sequence, which is also why the request-count test records it before seeding.
+
+  ## Scope
+
+  Only the gap-fill shape gets the new query filter. Resolving each stream's ownership once per answer is not part of this task: a separate draft in the store, 24cc7578, has exactly that as its objective for the gap-fill and bootstrap shapes, with its own no-reuse-across-calls rule. Moving catch-up answers off the message inbox loop, and batching full-history or bootstrap answers, belongs to the sibling draft 01a284eb and is not part of this task. Both drafts touch `EventCatchUpResponder.cs`, so whichever lands second rebases onto the other; neither depends on the other to be useful.
+
+  ## Tests
+
+  `tests/Hall9k.Tests/Integration/EventCatchUpTests.cs` already builds gap-fill requests directly (see `An_explicit_stream_request_and_a_bootstrap_are_answered_from_below_the_switch_on_point_but_a_gap_fill_is_not`, line 1359, gap-fill built at line 1425) and is the place for the new cases. `tests/Hall9k.Tests/TestSupport/ForeignNoteFixtures.cs` line 58 shows how origin headers are written onto an event. In this test project, nodes registered with names like "node-a" (`EventCatchUpTests.cs` line 1379) do not match the machine name, so the stamping listener writes the empty sentinel; a native event stamped with another node's real id comes from registering a node with `Environment.MachineName` whose id differs from the responder's own, as `FleetReconcileTests.cs` line 103 does. `IQuerySession.RequestCount` (Marten 9.39.0) counts each command and batch, so one `LoadAsync` moves it by one; it cannot tell a database filter from an in-memory one, so criterion 1's "in the database" is checked by reading the query.
