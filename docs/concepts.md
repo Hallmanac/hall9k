@@ -1656,6 +1656,22 @@ from the gap-fill: that one is minted whenever a hole is noticed, on a node that
 project's recent history, and it keeps the bound. The private and own-history exclusions apply to a
 bootstrap exactly as they do to everything else.
 
+**How a large answer is sent.** An answering node reads its log for one ask in pages of 1,000
+events and reads at most 20 pages of it in one message sweep round, then stops and picks the answer
+up again on the next round from where it left off, so a log of 300,000 events is answered over about
+15 rounds. While an answer is unfinished the next round starts at once rather than after the poll
+interval, unless that project's push just failed. Between slices the sweep reads the project's other
+members and flushes this node's other projects, which a whole-history answer used to hold up until
+it finished. Two things can now take longer than before: an ask whose early pages hold nothing for
+it (a bootstrap on a node whose log begins with other projects' history) pays each round's fixed
+cost of reading the ledger and probing the outboxes, and a later ask from the same member waits
+until the earlier answer is done. Either can outlast the asker's own five-minute wait for an answer,
+in which case it asks its next candidate too; the duplicate answer applies idempotently and nothing
+is lost. On the asking side, a tail held for a stream whose genesis arrives in an answer replays only
+once that answer's completion has arrived, not at the end of the round that carried the genesis:
+replaying it earlier would put the tail ahead of the stream's middle, which a later round still
+carries, and the middle would then be refused as out of order.
+
 **What a pull cannot reach: a stream a node holds only the tail of.** A replicated event is
 appended to the local stream, never inserted in front of what is already there. A task that was
 open on its own node when that node switched replication on is exactly this shape elsewhere: the
