@@ -661,10 +661,16 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         return ownRoot;
     }
 
-    /// <summary>A Queued auto-pr-review task for one pull request, assigned to <paramref name="ownerId"/> under <paramref name="ownerRoot"/>, watching <paramref name="assigneeLogin"/>'s request.</summary>
+    /// <summary>
+    /// A Queued auto-pr-review task for one pull request, assigned to <paramref name="ownerId"/> under
+    /// <paramref name="ownerRoot"/>, watching <paramref name="assigneeLogin"/>'s request. Placed on
+    /// <paramref name="placedOnNodeId"/> when one is given, and claimed (dispatched) on
+    /// <paramref name="claimedOnNodeId"/> when one is given.
+    /// </summary>
     private static async Task<Guid> SeedQueuedReviewAsync(
         DocumentStore store, Guid projectId, string repository, int number, string assigneeLogin,
-        Guid ownerId, string ownerRoot, CancellationToken cancellationToken)
+        Guid ownerId, string ownerRoot, CancellationToken cancellationToken,
+        Guid? placedOnNodeId = null, Guid? claimedOnNodeId = null)
     {
         Guid taskId = DomainId.New();
         TaskAdded added = TaskDecider.Add(
@@ -680,10 +686,17 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         TaskPublished published = TaskDecider.Publish(task, TaskDependencyGraph.Empty, Now.AddHours(-1), ownerId, BacklogPolicy.None);
         task.Apply(published);
         TaskAssigned assigned = TaskDecider.Assign(
-            task, ownerId, [], Now.AddHours(-1), ownerId, assignedOwnerRootFingerprint: ownerRoot);
+            task, ownerId, [], Now.AddHours(-1), ownerId, assignedOwnerRootFingerprint: ownerRoot,
+            placedOnNodeId: placedOnNodeId is { } placed ? Optional<Guid?>.Of(placed) : default);
+        task.Apply(assigned);
+        List<object> events = [added, observed, published, assigned];
+        if (claimedOnNodeId is { } claimingNode)
+        {
+            events.Add(TaskDecider.Claim(task, claimingNode, ownerId, DomainId.New(), Now.AddHours(-1), ownerRoot));
+        }
 
         await using IDocumentSession session = store.LightweightSession();
-        session.Events.StartStream<TaskAggregate>(taskId, [added, observed, published, assigned]);
+        session.Events.StartStream<TaskAggregate>(taskId, [.. events]);
         await session.SaveChangesAsync(cancellationToken);
         return taskId;
     }
@@ -757,6 +770,429 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
                     "a teammate's replicated review is theirs alone and Brian's removal says nothing about it");
                 stream.Should().HaveCount(4, "nothing at all was appended to it");
             }
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    // -------------------------------------------------------------------------------------
+    // What the recall check stops reading: a pull request it has already seen merged or closed,
+    // and, past dispatch, a task another node of the fleet owns the check for.
+    // -------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A gh that answers for one repository, with a mutable review-requested list and a mutable
+    /// timeline answer per pull request, and that counts the recall check's own timeline reads per
+    /// pull request. Only reads of <see cref="Repository"/> are counted, since a sweep also reads
+    /// every sibling test's leftover project in this shared database.
+    /// </summary>
+    private sealed class RecallCheckGh(string repository, string login = "brian")
+    {
+        private readonly Dictionary<int, int> _timelineReads = [];
+
+        public string Repository { get; } = repository;
+
+        /// <summary>The numbers the review-requested search reports this sweep.</summary>
+        public HashSet<int> Requested { get; } = [];
+
+        /// <summary>The timeline answer per pull request; a null answer is a failed gh call.</summary>
+        public Dictionary<int, string?> Timelines { get; } = [];
+
+        /// <summary>Called with the pull request's number after each counted timeline read, before its answer returns.</summary>
+        public Action<int>? AfterTimelineRead { get; set; }
+
+        public int TimelineReads(int number)
+        {
+            lock (_timelineReads)
+            {
+                return _timelineReads.GetValueOrDefault(number);
+            }
+        }
+
+        public ProcessRunner Runner => (_, arguments, _, _) =>
+        {
+            if (IsVisibilityRead(arguments))
+            {
+                return Answer(0, """{"isPrivate":true}""");
+            }
+
+            if (IsRepositoryHostRead(arguments))
+            {
+                return Answer(1, string.Empty, "no repository this test knows");
+            }
+
+            if (arguments.Contains("user"))
+            {
+                return Answer(0, login + "\n");
+            }
+
+            if (arguments.Contains("list"))
+            {
+                bool reviewRequestedSearch = arguments.Contains($"review-requested:{login}");
+                string listJson = AsksAbout(arguments, Repository) && reviewRequestedSearch
+                    ? "[" + string.Join(",", Requested.Select(number =>
+                        $$"""{"number":{{number}},"url":"https://github.com/{{Repository}}/pull/{{number}}","title":"Change","body":"none"}"""))
+                        + "]"
+                    : "[]";
+                return Answer(0, listJson);
+            }
+
+            if (TimelineReadNumber(arguments) is { } read)
+            {
+                lock (_timelineReads)
+                {
+                    _timelineReads[read] = _timelineReads.GetValueOrDefault(read) + 1;
+                }
+
+                AfterTimelineRead?.Invoke(read);
+                return Timelines.GetValueOrDefault(read) is { } timeline
+                    ? Answer(0, timeline)
+                    : Answer(1, string.Empty, "HTTP 502");
+            }
+
+            return Answer(0, """{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]}}}}}""");
+        };
+
+        private int? TimelineReadNumber(IReadOnlyList<string> arguments)
+        {
+            string[] parts = Repository.Split('/');
+            if (!arguments.Contains("graphql")
+                || !arguments.Any(argument => argument.StartsWith("query=", StringComparison.Ordinal)
+                    && argument.Contains("REVIEW_REQUEST_REMOVED_EVENT", StringComparison.Ordinal))
+                || !arguments.Contains($"owner={parts[0]}")
+                || !arguments.Contains($"name={parts[1]}"))
+            {
+                return null;
+            }
+
+            return arguments.FirstOrDefault(argument => argument.StartsWith("number=", StringComparison.Ordinal)) is { } number
+                ? int.Parse(number["number=".Length..], System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+        }
+
+        private static Task<ProcessResult> Answer(int exitCode, string standardOutput, string standardError = "") =>
+            Task.FromResult(new ProcessResult(exitCode, standardOutput, standardError));
+    }
+
+    /// <summary>
+    /// A fixed clock that runs one armed interruption the next time it is read. The recall check's
+    /// first clock read after its timeline read sits between its fence read and its write, so an
+    /// interruption armed from <see cref="RecallCheckGh.AfterTimelineRead"/> lands exactly there.
+    /// </summary>
+    private sealed class InterruptingClock(DateTimeOffset now) : TimeProvider
+    {
+        private Action? _interruption;
+
+        public void Arm(Action interruption) => _interruption = interruption;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Exchange(ref _interruption, null)?.Invoke();
+            return now;
+        }
+    }
+
+    /// <summary>A timeline answer with the pull request's own state and, optionally, one removal of brian's request at <paramref name="removedAt"/>.</summary>
+    private static string TimelineWithState(string state, string? removedAt = null) =>
+        "{\"data\":{\"repository\":{\"pullRequest\":{\"state\":\"" + state + "\",\"timelineItems\":{\"nodes\":["
+        + "{\"__typename\":\"ReviewRequestedEvent\",\"createdAt\":\"2026-09-04T10:00:00Z\","
+        + "\"actor\":{\"login\":\"alice\"},\"requestedReviewer\":{\"__typename\":\"User\",\"login\":\"brian\"}}"
+        + (removedAt is null
+            ? string.Empty
+            : ",{\"__typename\":\"ReviewRequestRemovedEvent\",\"createdAt\":\"" + removedAt + "\","
+              + "\"actor\":{\"login\":\"alice\"},\"requestedReviewer\":{\"__typename\":\"User\",\"login\":\"brian\"}}")
+        + "]}}}}}";
+
+    /// <summary>Registers a project opted in at Normal against <paramref name="repository"/>, and returns its id with this install's own root.</summary>
+    private async Task<(DocumentStore Store, NodeContext Node, Guid ProjectId, string OwnRoot)> SeedRecallCheckProjectAsync(
+        string repository, CancellationToken cancellationToken)
+    {
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cancellationToken);
+        string ownRoot = await EnsureOwnRootAsync(store, node, cancellationToken);
+        Guid projectId = DomainId.New();
+
+        await using IDocumentSession session = store.LightweightSession();
+        ProjectRegistered registered = ProjectDecider.Register(
+            projectId, node.OwnerId, DomainId.New(), $"recall-check-{projectId:N}", $"/tmp/recall-check-{projectId:N}-repo",
+            new Uri($"https://github.com/{repository}"), "main", Now);
+        session.Events.StartStream<ProjectAggregate>(registered.Id, registered);
+        ProjectAggregate project = new();
+        project.Apply(registered);
+        session.Events.Append(projectId, ProjectDecider.ChangeSettings(
+            project, Optional<IReadOnlyList<VerifyCommand>>.None, Optional<bool>.None,
+            Optional<IReadOnlyList<ContextLink>>.None, Now, node.OwnerId,
+            autoPrReview: Optional<AutoPrReviewSpeed>.Of(AutoPrReviewSpeed.Normal)));
+        await session.SaveChangesAsync(cancellationToken);
+        return (store, node, projectId, ownRoot);
+    }
+
+    [Fact]
+    public async Task A_merged_or_closed_pull_request_is_read_once_and_never_again_in_the_same_process()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/finished-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        Guid merged = await SeedQueuedReviewAsync(store, projectId, repository, 101, "brian", node.OwnerId, ownRoot, cts.Token);
+        Guid closed = await SeedQueuedReviewAsync(store, projectId, repository, 102, "brian", node.OwnerId, ownRoot, cts.Token);
+
+        RecallCheckGh gh = new(repository);
+        gh.Timelines[101] = TimelineWithState("MERGED");
+        gh.Timelines[102] = TimelineWithState("CLOSED");
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            for (int sweep = 0; sweep < 3; sweep++)
+            {
+                await engine.PollOnceAsync(cts.Token);
+            }
+
+            gh.TimelineReads(101).Should().Be(1, "the first read showed the pull request merged");
+            gh.TimelineReads(102).Should().Be(1, "the first read showed the pull request closed");
+
+            await using IQuerySession query = store.QuerySession();
+            foreach (Guid taskId in new[] { merged, closed })
+            {
+                TaskAggregate? task = await query.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cts.Token);
+                task!.State.Should().Be(TaskState.Queued, "a finished pull request only stops the reads; it never changes the task");
+                task.AutoPrReviewAssigneeLogin.Should().Be("brian");
+            }
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_recall_on_the_read_that_first_shows_the_merge_is_still_recorded()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/recalled-then-merged-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        Guid queued = await SeedQueuedReviewAsync(store, projectId, repository, 201, "brian", node.OwnerId, ownRoot, cts.Token);
+        Guid stale = await SeedQueuedReviewAsync(store, projectId, repository, 202, "brian", node.OwnerId, ownRoot, cts.Token);
+
+        RecallCheckGh gh = new(repository);
+        gh.Timelines[201] = TimelineWithState("MERGED", removedAt: "2026-09-04T11:30:00Z");
+        // A removal older than the request the task was minted from is not this task's recall.
+        gh.Timelines[202] = TimelineWithState("CLOSED", removedAt: "2026-09-04T10:30:00Z");
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+            await engine.PollOnceAsync(cts.Token);
+
+            await using IQuerySession query = store.QuerySession();
+            IReadOnlyList<object> stream = [.. (await query.Events.FetchStreamAsync(queued, token: cts.Token)).Select(recorded => recorded.Data)];
+            stream.OfType<PullRequestReviewAssignmentRecalled>().Should().ContainSingle("the removal postdates the request, merge or not");
+            (await query.Events.AggregateStreamAsync<TaskAggregate>(queued, token: cts.Token))!.State.Should().Be(TaskState.Abandoned);
+
+            IReadOnlyList<object> staleStream = [.. (await query.Events.FetchStreamAsync(stale, token: cts.Token)).Select(recorded => recorded.Data)];
+            staleStream.OfType<PullRequestReviewAssignmentRecalled>().Should().BeEmpty();
+            gh.TimelineReads(202).Should().Be(1, "a stale removal left nothing to record, so the closed pull request is not read again");
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_recall_left_unrecorded_on_a_merged_pull_request_is_read_and_recorded_on_the_next_sweep()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/unrecorded-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        Guid fenceLost = await SeedQueuedReviewAsync(store, projectId, repository, 601, "brian", node.OwnerId, ownRoot, cts.Token);
+        Guid writeFailed = await SeedQueuedReviewAsync(store, projectId, repository, 602, "brian", node.OwnerId, ownRoot, cts.Token);
+
+        RecallCheckGh gh = new(repository);
+        gh.Timelines[601] = TimelineWithState("MERGED", removedAt: "2026-09-04T11:30:00Z");
+        gh.Timelines[602] = TimelineWithState("CLOSED", removedAt: "2026-09-04T11:30:00Z");
+        InterruptingClock clock = new(Now);
+        gh.AfterTimelineRead = number =>
+        {
+            if (gh.TimelineReads(number) != 1)
+            {
+                return;
+            }
+
+            switch (number)
+            {
+                case 601:
+                    // A claim commits between the recall's fence read and its fenced append.
+                    clock.Arm(() => Task.Run(() => ClaimOnAsync(store, fenceLost, node, ownRoot, cts.Token)).GetAwaiter().GetResult());
+                    break;
+                case 602:
+                    clock.Arm(() => throw new InvalidOperationException("the recall write failed"));
+                    break;
+            }
+        };
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance),
+            NullLogger<AutoPrReviewEngine>.Instance, clock: clock);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            await using (IQuerySession query = store.QuerySession())
+            {
+                foreach (Guid taskId in new[] { fenceLost, writeFailed })
+                {
+                    IReadOnlyList<object> stream = [.. (await query.Events.FetchStreamAsync(taskId, token: cts.Token)).Select(recorded => recorded.Data)];
+                    stream.OfType<PullRequestReviewAssignmentRecalled>().Should().BeEmpty("the first sweep's recall was never saved");
+                }
+            }
+
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineReads(601).Should().Be(2, "a claim that beat the recall's write leaves the merged pull request to be read again");
+            gh.TimelineReads(602).Should().Be(2, "a failed recall write leaves the closed pull request to be read again");
+
+            await using IQuerySession after = store.QuerySession();
+            IReadOnlyList<object> fenceLostStream = [.. (await after.Events.FetchStreamAsync(fenceLost, token: cts.Token)).Select(recorded => recorded.Data)];
+            fenceLostStream.OfType<PullRequestReviewAssignmentRecalled>().Should().ContainSingle("the second read records the recall, now as an observation on the claimed task");
+            (await after.Events.AggregateStreamAsync<TaskAggregate>(fenceLost, token: cts.Token))!.State.Should().Be(TaskState.Claimed);
+
+            IReadOnlyList<object> writeFailedStream = [.. (await after.Events.FetchStreamAsync(writeFailed, token: cts.Token)).Select(recorded => recorded.Data)];
+            writeFailedStream.OfType<PullRequestReviewAssignmentRecalled>().Should().ContainSingle("the second read records the recall the failed write lost");
+            (await after.Events.AggregateStreamAsync<TaskAggregate>(writeFailed, token: cts.Token))!.State.Should().Be(TaskState.Abandoned);
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>Claims <paramref name="taskId"/> on <paramref name="node"/>, as the dispatcher would.</summary>
+    private static async Task ClaimOnAsync(
+        DocumentStore store, Guid taskId, NodeContext node, string ownRoot, CancellationToken cancellationToken)
+    {
+        await using IDocumentSession session = store.LightweightSession();
+        TaskAggregate? task = await session.Events.AggregateStreamAsync<TaskAggregate>(taskId, token: cancellationToken);
+        session.Events.Append(taskId, TaskDecider.Claim(task!, node.NodeId, node.OwnerId, DomainId.New(), Now, ownRoot));
+        await session.SaveChangesAsync(cancellationToken);
+    }
+
+    [Fact]
+    public async Task An_open_pull_request_or_a_failed_read_is_read_again_on_every_sweep()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/still-open-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        await SeedQueuedReviewAsync(store, projectId, repository, 301, "brian", node.OwnerId, ownRoot, cts.Token);
+        await SeedQueuedReviewAsync(store, projectId, repository, 302, "brian", node.OwnerId, ownRoot, cts.Token);
+        await SeedQueuedReviewAsync(store, projectId, repository, 303, "brian", node.OwnerId, ownRoot, cts.Token);
+        await SeedQueuedReviewAsync(store, projectId, repository, 304, "brian", node.OwnerId, ownRoot, cts.Token);
+
+        RecallCheckGh gh = new(repository);
+        gh.Timelines[301] = TimelineWithState("OPEN");
+        gh.Timelines[302] = null;
+        gh.Timelines[303] = """{"data":{"repository":{"pullRequest":null}}}""";
+        gh.Timelines[304] = """{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]}}}}}""";
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            for (int sweep = 0; sweep < 3; sweep++)
+            {
+                await engine.PollOnceAsync(cts.Token);
+            }
+
+            gh.TimelineReads(301).Should().Be(3, "an open pull request keeps today's check on every sweep");
+            gh.TimelineReads(302).Should().Be(3, "a failed read is never taken to mean merged or closed");
+            gh.TimelineReads(303).Should().Be(3, "an unresolved pull request is never taken to mean merged or closed");
+            gh.TimelineReads(304).Should().Be(3, "a read reporting no state is never taken to mean merged or closed");
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_closed_pull_request_requested_again_is_checked_again_when_it_next_drops_out()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/reopened-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        await SeedQueuedReviewAsync(store, projectId, repository, 401, "brian", node.OwnerId, ownRoot, cts.Token);
+
+        RecallCheckGh gh = new(repository);
+        gh.Timelines[401] = TimelineWithState("CLOSED");
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+            await engine.PollOnceAsync(cts.Token);
+            gh.TimelineReads(401).Should().Be(1, "the first read showed it closed");
+
+            // Reopened and requesting this login again: the review-requested search reports it.
+            gh.Requested.Add(401);
+            await engine.PollOnceAsync(cts.Token);
+
+            // Out of the search again: the recall check is back, and it closed again.
+            gh.Requested.Clear();
+            int before = gh.TimelineReads(401);
+            await engine.PollOnceAsync(cts.Token);
+            gh.TimelineReads(401).Should().Be(before + 1, "a pull request seen requested again is treated as open from then on");
+            await engine.PollOnceAsync(cts.Token);
+            gh.TimelineReads(401).Should().Be(before + 1, "the read showed it closed again");
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task Past_dispatch_only_the_placed_node_or_the_fleet_leader_reads_the_recall()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/fleet-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        await SeedQueuedReviewAsync(
+            store, projectId, repository, 501, "brian", node.OwnerId, ownRoot, cts.Token,
+            placedOnNodeId: LowerRankedPeer, claimedOnNodeId: LowerRankedPeer);
+        await SeedQueuedReviewAsync(
+            store, projectId, repository, 502, "brian", node.OwnerId, ownRoot, cts.Token,
+            placedOnNodeId: node.NodeId, claimedOnNodeId: node.NodeId);
+        await SeedQueuedReviewAsync(
+            store, projectId, repository, 503, "brian", node.OwnerId, ownRoot, cts.Token,
+            placedOnNodeId: LowerRankedPeer);
+        await SeedQueuedReviewAsync(
+            store, projectId, repository, 504, "brian", node.OwnerId, ownRoot, cts.Token,
+            claimedOnNodeId: LowerRankedPeer);
+
+        RecallCheckGh gh = new(repository);
+        foreach (int number in new[] { 501, 502, 503, 504 })
+        {
+            gh.Timelines[number] = TimelineWithState("OPEN");
+        }
+
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance),
+            NullLogger<AutoPrReviewEngine>.Instance, enrolledNodes: FleetOfThisNodeAnd(projectId, node, LowerRankedPeer));
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineReads(501).Should().Be(0, "a dispatched task placed on a peer is that peer's to check");
+            gh.TimelineReads(502).Should().Be(1, "a dispatched task placed on this node is this node's to check");
+            gh.TimelineReads(503).Should().Be(1, "a queued task is checked on every node, so a recall still concludes it before dispatch");
+            gh.TimelineReads(504).Should().Be(0, "an unplaced dispatched task is the fleet leader's to check, and the peer ranks first");
         }
         finally
         {
