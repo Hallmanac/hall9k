@@ -48,9 +48,16 @@ public sealed record GitHubLoginRead(string? Login, string? Error, bool Authenti
 /// response at zero extra cost (security review idea 6be68ee2, finding 1) — set whenever the
 /// pull request itself resolved, whether or not a matching timeline event was ever found.
 /// </para>
+/// <para>
+/// <see cref="PullRequestMergedOrClosed"/> is the pull request's own <c>state</c>, read off the
+/// same response: true only when GitHub reported it <c>MERGED</c> or <c>CLOSED</c>. A failed read,
+/// an unresolved pull request, or any other state is false, so nothing ever reads a failure as a
+/// finished pull request.
+/// </para>
 /// </summary>
 public sealed record ReviewRequestActor(
-    bool Found, string? Login, DateTimeOffset? RequestedAt, PullRequestAuthor? Author = null);
+    bool Found, string? Login, DateTimeOffset? RequestedAt, PullRequestAuthor? Author = null,
+    bool PullRequestMergedOrClosed = false);
 
 /// <summary>
 /// One comment <see cref="GitHubReviewAssignments.FindMentionCommentsAsync"/> found mentioning the
@@ -127,6 +134,7 @@ public sealed class GitHubReviewAssignments(ProcessRunner? runner = null)
         query($owner: String!, $name: String!, $number: Int!) {
           repository(owner: $owner, name: $name) {
             pullRequest(number: $number) {
+              state
               author { login ... on User { databaseId } ... on Bot { databaseId } }
               authorAssociation
               timelineItems(last: 20, itemTypes: [REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) {
@@ -601,6 +609,7 @@ public sealed class GitHubReviewAssignments(ProcessRunner? runner = null)
         }
 
         PullRequestAuthor? author = ReadAuthor(pullRequest);
+        bool mergedOrClosed = ReadString(pullRequest, "state") is "MERGED" or "CLOSED";
 
         string expectedTypeName = kind == ReviewTimelineEventKind.Requested
             ? "ReviewRequestedEvent"
@@ -629,10 +638,10 @@ public sealed class GitHubReviewAssignments(ProcessRunner? runner = null)
                     stamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset parsed)
                     ? parsed
                     : null;
-            return new ReviewRequestActor(Found: true, actorLogin, requestedAt, author);
+            return new ReviewRequestActor(Found: true, actorLogin, requestedAt, author, mergedOrClosed);
         }
 
-        return new ReviewRequestActor(Found: false, null, null, author);
+        return new ReviewRequestActor(Found: false, null, null, author, mergedOrClosed);
     }
 
     /// <summary>
