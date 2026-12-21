@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using FluentAssertions;
 using Hall9k.Connectors.Processes;
@@ -448,9 +449,44 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             return Task.FromResult(new ProcessResult(0, "[]", string.Empty));
         }
 
-        // "graphql" — the timeline read FindMostRecentRequestActorAsync makes.
-        return Task.FromResult(new ProcessResult(0, timelineJson, string.Empty));
+        // "graphql": the mint path's single timeline read, or the recall check's batched one,
+        // which gets the same scripted pull request under every alias it asks for.
+        return Task.FromResult(new ProcessResult(
+            0,
+            BatchedTimelineNumbers(arguments) is { } numbers ? AsBatchedTimeline(timelineJson, numbers) : timelineJson,
+            string.Empty));
     };
+
+    /// <summary>The pull request numbers a batched recall-check timeline read asks for, or null for any other gh call.</summary>
+    private static IReadOnlyList<int>? BatchedTimelineNumbers(IReadOnlyList<string> arguments)
+    {
+        if (!arguments.Contains("graphql")
+            || arguments.FirstOrDefault(argument => argument.StartsWith("query=", StringComparison.Ordinal)) is not { } query
+            || !query.Contains("REVIEW_REQUEST_REMOVED_EVENT", StringComparison.Ordinal)
+            || arguments.Any(argument => argument.StartsWith("number=", StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        return [.. System.Text.RegularExpressions.Regex.Matches(query, @"pr\d+: pullRequest\(number: (\d+)\)")
+            .Select(match => int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture))];
+    }
+
+    /// <summary>
+    /// A single-read answer re-shaped as a batched one: its <c>pullRequest</c> node under every
+    /// alias asked for. An answer with no such node is returned as it is.
+    /// </summary>
+    private static string AsBatchedTimeline(string singleTimelineJson, IReadOnlyList<int> numbers)
+    {
+        using JsonDocument document = JsonDocument.Parse(singleTimelineJson);
+        return document.RootElement.TryGetProperty("data", out JsonElement data)
+            && data.TryGetProperty("repository", out JsonElement repository)
+            && repository.TryGetProperty("pullRequest", out JsonElement pullRequest)
+                ? "{\"data\":{\"repository\":{"
+                  + string.Join(",", numbers.Select(number => $"\"pr{number}\":{pullRequest.GetRawText()}"))
+                  + "}}}"
+                : singleTimelineJson;
+    }
 
     private async Task<(DocumentStore Store, NodeContext Node, Guid ProjectId, Guid TaskId)> SeedWatchedTaskAsync(
         TaskState leaveAt, CancellationToken cancellationToken)
@@ -515,7 +551,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         (DocumentStore store, NodeContext node, Guid projectId, Guid taskId) = await SeedWatchedTaskAsync(TaskState.Queued, cts.Token);
 
         const string removalJson = """
-            {"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[
+            {"data":{"repository":{"pullRequest":{"state":"OPEN","timelineItems":{"nodes":[
               {"__typename":"ReviewRequestedEvent","createdAt":"2026-09-04T10:00:00Z",
                "actor":{"login":"alice"},"requestedReviewer":{"__typename":"User","login":"brian"}},
               {"__typename":"ReviewRequestRemovedEvent","createdAt":"2026-09-04T11:00:00Z",
@@ -567,7 +603,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         (DocumentStore store, NodeContext node, Guid projectId, Guid taskId) = await SeedWatchedTaskAsync(TaskState.Queued, cts.Token);
 
         const string requestOnlyJson = """
-            {"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[
+            {"data":{"repository":{"pullRequest":{"state":"OPEN","timelineItems":{"nodes":[
               {"__typename":"ReviewRequestedEvent","createdAt":"2026-09-04T10:00:00Z",
                "actor":{"login":"alice"},"requestedReviewer":{"__typename":"User","login":"brian"}}
             ]}}}}}
@@ -610,7 +646,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         (DocumentStore store, NodeContext node, Guid projectId, Guid taskId) = await SeedWatchedTaskAsync(TaskState.Claimed, cts.Token);
 
         const string removalJson = """
-            {"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[
+            {"data":{"repository":{"pullRequest":{"state":"OPEN","timelineItems":{"nodes":[
               {"__typename":"ReviewRequestRemovedEvent","createdAt":"2026-09-04T11:00:00Z",
                "actor":{"login":"alice"},"requestedReviewer":{"__typename":"User","login":"brian"}}
             ]}}}}}
@@ -742,7 +778,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             store, projectId, repository, number, "brian", DomainId.New(), TeammateRoot, cts.Token);
 
         const string removalJson = """
-            {"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[
+            {"data":{"repository":{"pullRequest":{"state":"OPEN","timelineItems":{"nodes":[
               {"__typename":"ReviewRequestedEvent","createdAt":"2026-09-04T10:00:00Z",
                "actor":{"login":"alice"},"requestedReviewer":{"__typename":"User","login":"brian"}},
               {"__typename":"ReviewRequestRemovedEvent","createdAt":"2026-09-04T11:00:00Z",
@@ -784,24 +820,35 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
 
     /// <summary>
     /// A gh that answers for one repository, with a mutable review-requested list and a mutable
-    /// timeline answer per pull request, and that counts the recall check's own timeline reads per
-    /// pull request. Only reads of <see cref="Repository"/> are counted, since a sweep also reads
-    /// every sibling test's leftover project in this shared database.
+    /// <c>pullRequest</c> node per pull request, and that counts the recall check's own timeline
+    /// calls and, per pull request, how often one asked for it. Only reads of
+    /// <see cref="Repository"/> are counted, since a sweep also reads every sibling test's
+    /// leftover project in this shared database. A batched read answers the way gh 2.108.0 does:
+    /// an entry with no node scripted comes back null, named by a <c>NOT_FOUND</c> error, and the
+    /// call exits 1 with the partial <c>data</c> still on standard output.
     /// </summary>
     private sealed class RecallCheckGh(string repository, string login = "brian")
     {
         private readonly Dictionary<int, int> _timelineReads = [];
+        private int _timelineCalls;
 
         public string Repository { get; } = repository;
 
         /// <summary>The numbers the review-requested search reports this sweep.</summary>
         public HashSet<int> Requested { get; } = [];
 
-        /// <summary>The timeline answer per pull request; a null answer is a failed gh call.</summary>
+        /// <summary>The <c>pullRequest</c> node per pull request; a null node is one GitHub cannot resolve.</summary>
         public Dictionary<int, string?> Timelines { get; } = [];
 
-        /// <summary>Called with the pull request's number after each counted timeline read, before its answer returns.</summary>
+        /// <summary>
+        /// Called with each pull request's number after its timeline read is counted, before the
+        /// call answers, in the order the call asked for them, which is the order the recall check
+        /// then concludes them in.
+        /// </summary>
         public Action<int>? AfterTimelineRead { get; set; }
+
+        /// <summary>While set, every timeline call fails outright with no output at all.</summary>
+        public bool FailTimelineCalls { get; set; }
 
         public int TimelineReads(int number)
         {
@@ -810,6 +857,9 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
                 return _timelineReads.GetValueOrDefault(number);
             }
         }
+
+        /// <summary>How many gh calls read timelines for <see cref="Repository"/>, however many pull requests each asked for.</summary>
+        public int TimelineCalls => Volatile.Read(ref _timelineCalls);
 
         public ProcessRunner Runner => (_, arguments, _, _) =>
         {
@@ -839,23 +889,45 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
                 return Answer(0, listJson);
             }
 
-            if (TimelineReadNumber(arguments) is { } read)
+            if (TimelineReadNumbers(arguments) is { } numbers)
             {
+                Interlocked.Increment(ref _timelineCalls);
                 lock (_timelineReads)
                 {
-                    _timelineReads[read] = _timelineReads.GetValueOrDefault(read) + 1;
+                    foreach (int number in numbers)
+                    {
+                        _timelineReads[number] = _timelineReads.GetValueOrDefault(number) + 1;
+                    }
                 }
 
-                AfterTimelineRead?.Invoke(read);
-                return Timelines.GetValueOrDefault(read) is { } timeline
-                    ? Answer(0, timeline)
-                    : Answer(1, string.Empty, "HTTP 502");
+                foreach (int number in numbers)
+                {
+                    AfterTimelineRead?.Invoke(number);
+                }
+
+                if (FailTimelineCalls)
+                {
+                    return Answer(1, string.Empty, "HTTP 502");
+                }
+
+                bool batched = BatchedTimelineNumbers(arguments) is not null;
+                List<int> unresolved = [.. numbers.Where(number => Timelines.GetValueOrDefault(number) is null)];
+                string entries = string.Join(",", numbers.Select(number =>
+                    $"\"{(batched ? $"pr{number}" : "pullRequest")}\":{Timelines.GetValueOrDefault(number) ?? "null"}"));
+                string errors = string.Join(",", unresolved.Select(number =>
+                    $$"""{"type":"NOT_FOUND","path":["repository","{{(batched ? $"pr{number}" : "pullRequest")}}"],"message":"Could not resolve to a PullRequest with the number of {{number}}."}"""));
+                string response = "{\"data\":{\"repository\":{" + entries + "}}"
+                    + (unresolved.Count == 0 ? string.Empty : ",\"errors\":[" + errors + "]") + "}";
+                return unresolved.Count == 0
+                    ? Answer(0, response)
+                    : Answer(1, response, "GraphQL: Could not resolve to a PullRequest.");
             }
 
             return Answer(0, """{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]}}}}}""");
         };
 
-        private int? TimelineReadNumber(IReadOnlyList<string> arguments)
+        /// <summary>The pull requests a timeline read of <see cref="Repository"/> asks for, batched or single, or null for any other call.</summary>
+        private IReadOnlyList<int>? TimelineReadNumbers(IReadOnlyList<string> arguments)
         {
             string[] parts = Repository.Split('/');
             if (!arguments.Contains("graphql")
@@ -868,8 +940,8 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             }
 
             return arguments.FirstOrDefault(argument => argument.StartsWith("number=", StringComparison.Ordinal)) is { } number
-                ? int.Parse(number["number=".Length..], System.Globalization.CultureInfo.InvariantCulture)
-                : null;
+                ? [int.Parse(number["number=".Length..], System.Globalization.CultureInfo.InvariantCulture)]
+                : BatchedTimelineNumbers(arguments);
         }
 
         private static Task<ProcessResult> Answer(int exitCode, string standardOutput, string standardError = "") =>
@@ -877,33 +949,38 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
     }
 
     /// <summary>
-    /// A fixed clock that runs one armed interruption the next time it is read. The recall check's
-    /// first clock read after its timeline read sits between its fence read and its write, so an
-    /// interruption armed from <see cref="RecallCheckGh.AfterTimelineRead"/> lands exactly there.
+    /// A fixed clock that runs the oldest armed interruption, if any, each time it is read. The recall
+    /// check reads the clock once per concluded task, between that task's fence read and its write,
+    /// and concludes tasks in the order its batched timeline read asked for them, so interruptions
+    /// armed from <see cref="RecallCheckGh.AfterTimelineRead"/> land each in its own task's window.
     /// </summary>
     private sealed class InterruptingClock(DateTimeOffset now) : TimeProvider
     {
-        private Action? _interruption;
+        private readonly ConcurrentQueue<Action> _interruptions = new();
 
-        public void Arm(Action interruption) => _interruption = interruption;
+        public void Arm(Action interruption) => _interruptions.Enqueue(interruption);
 
         public override DateTimeOffset GetUtcNow()
         {
-            Interlocked.Exchange(ref _interruption, null)?.Invoke();
+            if (_interruptions.TryDequeue(out Action? interruption))
+            {
+                interruption();
+            }
+
             return now;
         }
     }
 
-    /// <summary>A timeline answer with the pull request's own state and, optionally, one removal of brian's request at <paramref name="removedAt"/>.</summary>
+    /// <summary>A <c>pullRequest</c> node with the pull request's own state and, optionally, one removal of brian's request at <paramref name="removedAt"/>.</summary>
     private static string TimelineWithState(string state, string? removedAt = null) =>
-        "{\"data\":{\"repository\":{\"pullRequest\":{\"state\":\"" + state + "\",\"timelineItems\":{\"nodes\":["
+        "{\"state\":\"" + state + "\",\"timelineItems\":{\"nodes\":["
         + "{\"__typename\":\"ReviewRequestedEvent\",\"createdAt\":\"2026-09-04T10:00:00Z\","
         + "\"actor\":{\"login\":\"alice\"},\"requestedReviewer\":{\"__typename\":\"User\",\"login\":\"brian\"}}"
         + (removedAt is null
             ? string.Empty
             : ",{\"__typename\":\"ReviewRequestRemovedEvent\",\"createdAt\":\"" + removedAt + "\","
               + "\"actor\":{\"login\":\"alice\"},\"requestedReviewer\":{\"__typename\":\"User\",\"login\":\"brian\"}}")
-        + "]}}}}}";
+        + "]}}";
 
     /// <summary>Registers a project opted in at Normal against <paramref name="repository"/>, and returns its id with this install's own root.</summary>
     private async Task<(DocumentStore Store, NodeContext Node, Guid ProjectId, string OwnRoot)> SeedRecallCheckProjectAsync(
@@ -1096,8 +1173,8 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
         RecallCheckGh gh = new(repository);
         gh.Timelines[301] = TimelineWithState("OPEN");
         gh.Timelines[302] = null;
-        gh.Timelines[303] = """{"data":{"repository":{"pullRequest":null}}}""";
-        gh.Timelines[304] = """{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]}}}}}""";
+        gh.Timelines[303] = """{"state":"MERGED"}""";
+        gh.Timelines[304] = """{"timelineItems":{"nodes":[]}}""";
         AutoPrReviewEngine engine = new(
             store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
 
@@ -1109,8 +1186,8 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             }
 
             gh.TimelineReads(301).Should().Be(3, "an open pull request keeps today's check on every sweep");
-            gh.TimelineReads(302).Should().Be(3, "a failed read is never taken to mean merged or closed");
-            gh.TimelineReads(303).Should().Be(3, "an unresolved pull request is never taken to mean merged or closed");
+            gh.TimelineReads(302).Should().Be(3, "an unresolved pull request is never taken to mean merged or closed");
+            gh.TimelineReads(303).Should().Be(3, "an entry missing its timeline is not observed, whatever state it reports");
             gh.TimelineReads(304).Should().Be(3, "a read reporting no state is never taken to mean merged or closed");
         }
         finally
@@ -1193,6 +1270,135 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             gh.TimelineReads(502).Should().Be(1, "a dispatched task placed on this node is this node's to check");
             gh.TimelineReads(503).Should().Be(1, "a queued task is checked on every node, so a recall still concludes it before dispatch");
             gh.TimelineReads(504).Should().Be(0, "an unplaced dispatched task is the fleet leader's to check, and the peer ranks first");
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task One_sweep_reads_every_recall_check_timeline_of_a_project_in_one_call()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/batched-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        int[] numbers = [.. Enumerable.Range(601, 10)];
+        RecallCheckGh gh = new(repository);
+        foreach (int number in numbers)
+        {
+            await SeedQueuedReviewAsync(store, projectId, repository, number, "brian", node.OwnerId, ownRoot, cts.Token);
+            gh.Timelines[number] = TimelineWithState("OPEN");
+        }
+
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineCalls.Should().Be(1, "ten pull requests out of the review-requested search are read in one batched call");
+            numbers.Should().OnlyContain(number => gh.TimelineReads(number) == 1);
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// gh exits non-zero for a response with any error in it, yet still prints the partial data.
+    /// The entries that resolved are used; the one the error names is read again next sweep.
+    /// </summary>
+    [Fact]
+    public async Task A_partially_resolved_batch_still_records_the_resolved_recalls_and_reads_the_rest_again()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/partial-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        RecallCheckGh gh = new(repository);
+        List<Guid> recalledTasks = [];
+        foreach (int number in new[] { 701, 702, 703 })
+        {
+            recalledTasks.Add(await SeedQueuedReviewAsync(store, projectId, repository, number, "brian", node.OwnerId, ownRoot, cts.Token));
+            gh.Timelines[number] = TimelineWithState("OPEN", removedAt: "2026-09-04T11:30:00Z");
+        }
+
+        Guid unresolved = await SeedQueuedReviewAsync(store, projectId, repository, 704, "brian", node.OwnerId, ownRoot, cts.Token);
+        gh.Timelines[704] = null;
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineCalls.Should().Be(1);
+            await using (IQuerySession query = store.QuerySession())
+            {
+                foreach (Guid taskId in recalledTasks)
+                {
+                    IReadOnlyList<object> stream = [.. (await query.Events.FetchStreamAsync(taskId, token: cts.Token)).Select(recorded => recorded.Data)];
+                    stream.OfType<PullRequestReviewAssignmentRecalled>().Should().ContainSingle("its entry resolved, whatever gh's exit code");
+                }
+
+                IReadOnlyList<object> unresolvedStream = [.. (await query.Events.FetchStreamAsync(unresolved, token: cts.Token)).Select(recorded => recorded.Data)];
+                unresolvedStream.OfType<PullRequestReviewAssignmentRecalled>().Should().BeEmpty();
+            }
+
+            // Once GitHub resolves it, the removal it shows is recorded like any other.
+            gh.Timelines[704] = TimelineWithState("OPEN", removedAt: "2026-09-04T11:30:00Z");
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineReads(704).Should().Be(2, "an entry the response did not resolve was not observed, so the next sweep reads it again");
+            new[] { 701, 702, 703 }.Should().OnlyContain(number => gh.TimelineReads(number) == 1, "their recalls ended the watch");
+            await using IQuerySession after = store.QuerySession();
+            (await after.Events.FetchStreamAsync(unresolved, token: cts.Token)).Select(recorded => recorded.Data)
+                .OfType<PullRequestReviewAssignmentRecalled>().Should().ContainSingle();
+        }
+        finally
+        {
+            await TurnOffAutoPrReviewAsync(store, projectId, node.OwnerId, cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_batch_that_fails_with_no_output_observes_nothing_and_is_read_again()
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        string repository = $"acme/failed-batch-{DomainId.New():N}";
+        (DocumentStore store, NodeContext node, Guid projectId, string ownRoot) = await SeedRecallCheckProjectAsync(repository, cts.Token);
+        RecallCheckGh gh = new(repository) { FailTimelineCalls = true };
+        Guid recalledLater = await SeedQueuedReviewAsync(store, projectId, repository, 801, "brian", node.OwnerId, ownRoot, cts.Token);
+        gh.Timelines[801] = TimelineWithState("OPEN", removedAt: "2026-09-04T11:30:00Z");
+        Guid merged = await SeedQueuedReviewAsync(store, projectId, repository, 802, "brian", node.OwnerId, ownRoot, cts.Token);
+        gh.Timelines[802] = TimelineWithState("MERGED");
+        AutoPrReviewEngine engine = new(
+            store, node, NewLauncher(store, node), gh.Runner, new LaunchHoldEngine(store, NullLogger<LaunchHoldEngine>.Instance), NullLogger<AutoPrReviewEngine>.Instance);
+
+        try
+        {
+            await engine.PollOnceAsync(cts.Token);
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineReads(801).Should().Be(2);
+            gh.TimelineReads(802).Should().Be(2, "a failed call is never taken to mean merged or closed");
+            await using (IQuerySession query = store.QuerySession())
+            {
+                (await query.Events.FetchStreamAsync(recalledLater, token: cts.Token)).Select(recorded => recorded.Data)
+                    .OfType<PullRequestReviewAssignmentRecalled>().Should().BeEmpty("nothing was observed");
+            }
+
+            gh.FailTimelineCalls = false;
+            await engine.PollOnceAsync(cts.Token);
+            await engine.PollOnceAsync(cts.Token);
+
+            gh.TimelineReads(802).Should().Be(3, "only the read that actually showed the merge stops the reads");
+            await using IQuerySession after = store.QuerySession();
+            (await after.Events.FetchStreamAsync(recalledLater, token: cts.Token)).Select(recorded => recorded.Data)
+                .OfType<PullRequestReviewAssignmentRecalled>().Should().ContainSingle();
+            (await after.Events.AggregateStreamAsync<TaskAggregate>(merged, token: cts.Token))!.State.Should().Be(TaskState.Queued);
         }
         finally
         {
