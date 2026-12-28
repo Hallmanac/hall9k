@@ -1720,11 +1720,30 @@ that branch. A raw ref deletion — `git push origin --delete`, which is what cl
 unconditionally — closes those children instead, with nothing on their timeline but
 `base_ref_deleted`. That is how PR #338 was closed six hours after its parent merged, 2026-09-13.
 
-Closeout now reads the setting (`gh api repos/{owner}/{repo} --jq .delete_branch_on_merge`) before
-it deletes anything and skips the remote deletion where GitHub owns it, saying so in the log. Where
-the setting is off — or could not be read, which includes any project whose remote is not GitHub —
-branch cleanup behaves exactly as it always has, so nothing here is required of a repository with
-no stacked work in it (Decisions Log #186).
+Closeout reads the setting (`gh api repos/{owner}/{repo} --jq .delete_branch_on_merge`) before it
+deletes anything and skips the remote deletion where GitHub owns it, saying so in the log
+(Decisions Log #186).
+
+Where the setting is off, or could not be read, Hall9k deletes the merged branch from origin itself,
+but it first asks GitHub for the open pull requests based on that branch, in the repository `origin`
+pushes to. If there are none, it pushes the deletion. If there is at least one, or the list could not
+be read, it pushes nothing and the merged branch stays on origin. An unread list includes any project
+whose `origin` is not on GitHub, uses an SSH host alias, or has more than one push URL. The
+daemon log then carries one warning naming the branch and the pull requests found, or the error that
+stopped the read. Nothing retries the deletion: delete the branch by hand once no open pull request
+is based on it. The rest of closeout is unaffected.
+
+Cleanup never moves a pull request's base. What happens to each pull request left on the branch
+depends on who owns it:
+
+- **A stacked child at review on this node** is retargeted onto the project's base and replayed by
+  the closeout sweep. Where the existing rules park a stacked child instead, the sweep parks it: for
+  example, when the parent merged somewhere other than the project's base, or the child's replay
+  budget is spent.
+- **A stacked child with a lap running** reaches that same sweep once the lap has pushed.
+- **A parked or interactive child** stays on the merged branch with its pull request open, until
+  somebody moves it.
+- **A pull request that no task on this node owns** is left for whoever owns it.
 
 ### A project's own run ceiling
 
