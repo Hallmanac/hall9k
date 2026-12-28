@@ -2183,9 +2183,10 @@ public sealed class RunLauncher(
         // deletion of a merged branch closes every open pull request stacked on it. GitHub has
         // usually deleted this branch itself long before a later run reaches this cleanup, in which
         // case the push would merely fail harmlessly — but "usually" is not the guarantee, and this
-        // arm is the sibling of the one the decision was written for, not an exception to it.
+        // arm is the sibling of the one the decision was written for, not an exception to it. As in
+        // closeout, nothing goes between this read and the cleanup call.
         RemoteBranchDeletionOwner remoteDeletion =
-            await closeout.RemoteBranchDeletionOwnerAsync(repositoryPath, cancellationToken);
+            await closeout.RemoteBranchDeletionOwnerAsync(repositoryPath, branch, cancellationToken);
 
         try
         {
@@ -2193,7 +2194,10 @@ public sealed class RunLauncher(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            logger.LogWarning(exception, "Branch cleanup failed for {Branch} (safe to delete by hand)", branch);
+            logger.LogWarning(
+                exception,
+                "Branch cleanup failed for {Branch} (safe to delete by hand once no open pull request is based on it)",
+                branch);
         }
     }
 

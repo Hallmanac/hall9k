@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Hall9k.Connectors.Worktrees;
 using Hall9k.Domain.Infrastructure.Storage;
+using Hall9k.Domain.Shared.ValueObjects;
 
 namespace Hall9k.Daemon.Closeout;
 
@@ -14,8 +15,8 @@ namespace Hall9k.Daemon.Closeout;
 /// The cache is keyed by repository path rather than by project id: the setting is a fact about the
 /// repository, and two registrations of the same repository have the same answer. It is cleared at
 /// the top of every sweep (<see cref="Forget"/>), which is what bounds how stale an answer can be —
-/// a setting turned on mid-sweep is honoured on the next one, and the only cost of the stale read is
-/// one branch deleted the way it always was.
+/// a setting turned on mid-sweep is honoured on the next one, and until then the branch still goes
+/// through <see cref="OwnerForBranchAsync"/>'s own read of the pull requests based on it.
 /// </para>
 /// <para>
 /// Keyed through <see cref="ProjectHomePaths.DirectoryComparer"/>, which is the same platform-aware
@@ -77,12 +78,66 @@ public sealed class RemoteBranchDeletionPolicy(IPullRequestInspector inspector, 
     }
 
     /// <summary>
+    /// Whether a merged <paramref name="branch"/> may be deleted from origin, and by whom. Where the
+    /// deletion is this platform's, it is withheld while an open pull request is based on the branch,
+    /// because the push would close that pull request, and withheld when the list could not be read.
+    /// The list is never cached: call this directly ahead of
+    /// <see cref="IWorktreeManager.DeleteBranchEverywhereAsync"/>, so nothing else widens the gap
+    /// between the read and the push. Throws only on cancellation.
+    /// </summary>
+    public async Task<RemoteBranchDeletionOwner> OwnerForBranchAsync(
+        string repositoryPath, string branch, CancellationToken cancellationToken)
+    {
+        RemoteBranchDeletionOwner owner = await OwnerAsync(repositoryPath, cancellationToken);
+        if (owner != RemoteBranchDeletionOwner.Daemon)
+        {
+            return owner;
+        }
+
+        if (!GitArgumentValidation.IsLegalBranchName(branch, out _))
+        {
+            // Not logged here: the cleanup plan refuses the same name, and the caller logs that refusal.
+            return RemoteBranchDeletionOwner.WithheldForUnreadPullRequests;
+        }
+
+        IReadOnlyList<OpenPullRequestOnBranch> basedOnBranch;
+        try
+        {
+            basedOnBranch = await inspector.ListOpenPullRequestsBasedOnAsync(
+                repositoryPath, branch, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(
+                exception,
+                "Merged branch {Branch} stays on origin in {Repository}: the open pull requests based on it could "
+                + "not be read ({Error}), and deleting it would close any there are. It is safe to delete by hand "
+                + "once no open pull request is based on it",
+                branch, repositoryPath, exception.Message);
+            return RemoteBranchDeletionOwner.WithheldForUnreadPullRequests;
+        }
+
+        if (basedOnBranch.Count == 0)
+        {
+            return RemoteBranchDeletionOwner.Daemon;
+        }
+
+        logger.LogWarning(
+            "Merged branch {Branch} stays on origin in {Repository}: deleting it would close the open pull "
+            + "requests based on it ({PullRequests}). It is safe to delete by hand once no open pull request is "
+            + "based on it",
+            branch, repositoryPath,
+            string.Join(", ", basedOnBranch.Select(pullRequest => $"#{pullRequest.Number} {pullRequest.Url}")));
+        return RemoteBranchDeletionOwner.WithheldForOpenPullRequest;
+    }
+
+    /// <summary>
     /// The owner for <paramref name="repositoryPath"/>, from this sweep's cache or from one
     /// <c>gh</c> read. Never throws: a read that could not be made is reported as the platform's own
-    /// deletion — today's behaviour, and the only honest fallback, since an unread setting is not
-    /// evidence the repository has one turned on (AGENTS.md's never-guess rule).
+    /// deletion, since an unread setting is not evidence the repository has one turned on
+    /// (AGENTS.md's never-guess rule).
     /// </summary>
-    public async Task<RemoteBranchDeletionOwner> OwnerAsync(
+    private async Task<RemoteBranchDeletionOwner> OwnerAsync(
         string repositoryPath, CancellationToken cancellationToken)
     {
         string key = ProjectHomePaths.DirectoryKey(repositoryPath);
@@ -100,14 +155,12 @@ public sealed class RemoteBranchDeletionPolicy(IPullRequestInspector inspector, 
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             // Logged at Debug, not Warning: a repository with no gh authentication, or no GitHub
-            // remote at all, reaches here on every sweep that closes anything out, and the
-            // consequence is that branch cleanup behaves exactly as it did before this read
-            // existed. The stacked-child hazard the setting guards against is named where it
-            // matters — MergedBranchCleanup's own doc — not once per sweep in the log.
+            // remote at all, reaches here on every sweep that closes anything out. The read that
+            // guards the pull requests based on a branch warns for itself, per branch.
             logger.LogDebug(
                 exception,
-                "Could not read whether {Repository} deletes head branches on merge; deleting merged branches "
-                + "from origin here, as this platform always has",
+                "Could not read whether {Repository} deletes head branches on merge; treating the deletion of "
+                + "merged branches on origin as this platform's to make",
                 repositoryPath);
             setting = null;
         }

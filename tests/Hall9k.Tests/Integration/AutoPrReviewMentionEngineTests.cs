@@ -386,6 +386,10 @@ public sealed class AutoPrReviewMentionEngineTests(PostgresFixture postgres) : I
         public Task<bool> DeletesHeadBranchOnMergeAsync(
             string repositoryPath, CancellationToken cancellationToken) => Task.FromResult(false);
 
+        public Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<OpenPullRequestOnBranch>>([]);
+
         public Task RetargetAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string baseBranch,
             CancellationToken cancellationToken) => throw new InvalidOperationException("Not reached by these tests.");

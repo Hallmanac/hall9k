@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Hall9k.Connectors.Processes;
 using Hall9k.Connectors.WorkItems;
+using Hall9k.Connectors.Worktrees;
 using Hall9k.Domain.Features.Run;
+using Hall9k.Domain.Shared.Exceptions;
 
 namespace Hall9k.Daemon.Closeout;
 
@@ -432,6 +434,73 @@ public sealed class GitHubPullRequestInspector(ProcessRunner? runner = null) : I
             ? deletesOnMerge
             : throw new InvalidOperationException(
                 $"gh reported delete_branch_on_merge as '{setting.Trim()}', which is neither true nor false");
+    }
+
+    /// <summary>
+    /// <c>gh pr list --repo &lt;origin's push repository&gt; --base &lt;branch&gt; --state open</c>. The
+    /// repository is named because gh left to itself can pick <c>upstream</c> over <c>origin</c>, and
+    /// the deletion this guards is pushed to origin. Up to 100 are listed: one is enough to hold the
+    /// branch, and the rest only name themselves in the log.
+    /// </summary>
+    public async Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+        string repositoryPath, string baseBranch, CancellationToken cancellationToken)
+    {
+        string repository = await OriginPushRepositoryAsync(repositoryPath, cancellationToken);
+        string json = await RunGhAsync(
+            repositoryPath,
+            [
+                "pr", "list", "--repo", repository, "--base", baseBranch, "--state", "open", "--limit", "100",
+                "--json", "number,url",
+            ],
+            cancellationToken);
+
+        using JsonDocument document = JsonDocument.Parse(json);
+        return
+        [
+            .. document.RootElement.EnumerateArray().Select(pullRequest => new OpenPullRequestOnBranch(
+                pullRequest.GetProperty("number").GetInt32(),
+                pullRequest.GetProperty("url").GetString() ?? string.Empty)),
+        ];
+    }
+
+    /// <summary>
+    /// The one repository <c>git push origin</c> writes to, as gh's <c>HOST/OWNER/REPO</c>. Throws when
+    /// there is not exactly one: a remote may carry several push URLs, and a push goes to all of them.
+    /// No message carries the URL itself, which can hold a credential.
+    /// </summary>
+    private async Task<string> OriginPushRepositoryAsync(string repositoryPath, CancellationToken cancellationToken)
+    {
+        ProcessResult result = await runner(
+            "git", ["remote", "get-url", "--push", "--all", "origin"], repositoryPath, cancellationToken);
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException(
+                $"git could not name where origin pushes to (exit {result.ExitCode}): {result.StandardError.Trim()}");
+        }
+
+        string[] urls = result.StandardOutput.Split(
+            '\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (urls is not [string pushUrl])
+        {
+            throw new InvalidOperationException(
+                $"origin has {urls.Length} push URLs, so no single repository's pull requests answer for it");
+        }
+
+        Uri remote;
+        try
+        {
+            remote = GitRemoteUrl.Parse(pushUrl);
+        }
+        catch (DomainValidationException)
+        {
+            throw new InvalidOperationException("origin's push URL is not one a repository can be read from");
+        }
+
+        return remote.Host.Length > 0
+            && remote.AbsolutePath.Trim('/').Split('/').Length == 2
+            && PullRequestUrls.RepositoryFrom(remote) is { } ownerAndName
+                ? $"{remote.Host}/{ownerAndName}"
+                : throw new InvalidOperationException("origin's push URL does not name a host, an owner and a repository");
     }
 
     /// <summary>What one GraphQL call saw about a pull request's reviews.</summary>

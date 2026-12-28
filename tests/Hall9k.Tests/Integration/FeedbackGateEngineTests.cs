@@ -797,6 +797,10 @@ public sealed class FeedbackGateEngineTests(PostgresFixture postgres) : IClassFi
 
         public Task<bool> DeletesHeadBranchOnMergeAsync(string repositoryPath, CancellationToken cancellationToken) =>
             Task.FromResult(false);
+
+        public Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<OpenPullRequestOnBranch>>([]);
     }
 
     private sealed class NoOpLock : IAsyncDisposable

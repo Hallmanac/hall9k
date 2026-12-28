@@ -133,16 +133,17 @@ public sealed class CloseoutEngine(
     }
 
     /// <summary>
-    /// Who owns deleting a merged branch from origin in <paramref name="repositoryPath"/>, from this
-    /// sweep's own cached read of the repository's <c>delete_branch_on_merge</c> setting (Decisions
-    /// Log #186). Public for <c>RunLauncher</c>'s launch-time cleanup of a merged
-    /// workspace, which deletes the same branch the same way and so must decide it the same way —
-    /// asked through this engine, like the rest of that path's closeout, so both share one cache and
-    /// one <c>gh</c> read per sweep instead of each keeping its own.
+    /// Who deletes the merged <paramref name="branch"/> from origin in <paramref name="repositoryPath"/>,
+    /// if anyone: this sweep's cached read of the repository's <c>delete_branch_on_merge</c> setting
+    /// (Decisions Log #186), then, where the deletion is this platform's, a fresh read of the open pull
+    /// requests based on the branch. Call it directly ahead of the branch cleanup. Public for
+    /// <c>RunLauncher</c>'s launch-time cleanup of a merged workspace, which deletes the same branch the
+    /// same way and so must decide it the same way — asked through this engine, like the rest of that path's closeout, so both share one cache of
+    /// that setting instead of each keeping its own.
     /// </summary>
     public Task<RemoteBranchDeletionOwner> RemoteBranchDeletionOwnerAsync(
-        string repositoryPath, CancellationToken cancellationToken) =>
-        _remoteBranchDeletion.OwnerAsync(repositoryPath, cancellationToken);
+        string repositoryPath, string branch, CancellationToken cancellationToken) =>
+        _remoteBranchDeletion.OwnerForBranchAsync(repositoryPath, branch, cancellationToken);
 
     /// <summary>One sweep over this node's watched pull requests, plus its orphans (Decisions Log #72).</summary>
     public async Task<CloseoutSweepResult> PollOnceAsync(CancellationToken cancellationToken)
@@ -3072,9 +3073,11 @@ public sealed class CloseoutEngine(
         // is not recoverable: a raw `git push --delete` of a merged branch CLOSES every open pull
         // request stacked on it, while GitHub's own deletion retargets them onto the base branch
         // (Decisions Log #186; origin incident 2026-09-13, PR #338). So where this
-        // repository deletes head branches on merge, the remote half is left to GitHub.
+        // repository deletes head branches on merge, the remote half is left to GitHub, and where it
+        // does not, nothing is pushed while an open pull request is based on the branch. Nothing goes
+        // between this read and the cleanup call: a pull request opened in that gap is still closed.
         RemoteBranchDeletionOwner remoteDeletion =
-            await RemoteBranchDeletionOwnerAsync(project.RepositoryPath, cancellationToken);
+            await RemoteBranchDeletionOwnerAsync(project.RepositoryPath, run.Branch, cancellationToken);
 
         try
         {
@@ -3083,7 +3086,10 @@ public sealed class CloseoutEngine(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            logger.LogWarning(exception, "Branch cleanup failed for {Branch} (safe to delete by hand)", run.Branch);
+            logger.LogWarning(
+                exception,
+                "Branch cleanup failed for {Branch} (safe to delete by hand once no open pull request is based on it)",
+                run.Branch);
         }
     }
 

@@ -592,6 +592,9 @@ public sealed record PullRequestSnapshot(
 public sealed record PullRequestStateSnapshot(
     bool IsMerged, bool IsClosed, DateTimeOffset? MergedAt, DateTimeOffset? ClosedAt, string? HeadCommit = null);
 
+/// <summary>One open pull request whose base is a given branch, as the provider listed it.</summary>
+public sealed record OpenPullRequestOnBranch(int Number, string Url);
+
 /// <summary>
 /// The closeout monitor's seam onto the PR provider (gh in production, a fake in
 /// tests): the read side per poll, plus the one write closeout needs — re-requesting a
@@ -703,9 +706,19 @@ public interface IPullRequestInspector
     /// #186).
     /// <para>
     /// Throws on any failure, the same convention every other call on this seam uses. The caller
-    /// treats a throw as "unread", which falls back to deleting the branch itself — an unread
+    /// treats a throw as "unread", which leaves the deletion with this platform — an unread
     /// setting is never evidence the repository has one turned on.
     /// </para>
     /// </summary>
     Task<bool> DeletesHeadBranchOnMergeAsync(string repositoryPath, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The open pull requests whose base is <paramref name="baseBranch"/> in the repository origin
+    /// pushes to, whoever opened them and whether or not any task here owns one. Read just before this platform would delete a merged
+    /// branch from origin, because that push closes every one of them. A long list may be cut short,
+    /// never to empty. Throws on any failure or unreadable answer; the caller must not read a throw
+    /// as "none". The caller also checks the branch name before calling.
+    /// </summary>
+    Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+        string repositoryPath, string baseBranch, CancellationToken cancellationToken);
 }
