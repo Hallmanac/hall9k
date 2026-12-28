@@ -1333,10 +1333,15 @@ is the only honest owner once the task itself is lease-free.
 Per poll, in priority order:
 
 - **Merged.** The run completes, dependents unblock, the retained worktree is removed, and the
-  branch is deleted locally and in remote-tracking refs. The remote deletion itself is skipped
-  where the repository's own `delete_branch_on_merge` setting already owns it (checked via `gh`
-  before anything is deleted) — closeout leaves that deletion to GitHub, because a raw ref
-  deletion there closes a stacked child instead of retargeting it
+  branch is deleted locally and on origin. Where the repository's own `delete_branch_on_merge`
+  setting is on, closeout leaves the deletion on origin to GitHub, because GitHub's own deletion
+  retargets a stacked child and a raw ref deletion closes it. Where the setting is off, closeout
+  first asks GitHub for the open pull requests based on the branch. If one exists, or the list could
+  not be read, the merged branch stays on origin for deletion by hand and the daemon log says why. A
+  stacked child at review on this node is then retargeted and replayed by the closeout sweep, or
+  parked by it where the existing rules park a stacked child; one with a lap running reaches that
+  sweep once the lap has pushed; a parked or interactive child stays on the merged branch with its
+  pull request open; and a pull request no task on this node owns is left for whoever owns it
   ([docs/operations.md](operations.md#one-setting-that-lives-on-the-repository-not-in-hall9k)).
 - **Closed without merge.** The run fails honestly. The worktree goes; the branch stays, because
   it still holds unmerged work.
