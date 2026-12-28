@@ -109,9 +109,31 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         public Task<bool> DeletesHeadBranchOnMergeAsync(
             string repositoryPath, CancellationToken cancellationToken) => Task.FromResult(false);
 
+        /// <summary>Every list and retarget call by method name. Share the list with the worktree fake to see the order across both.</summary>
+        public List<string> Calls { get; init; } = [];
+
+        /// <summary>What the provider lists as open and based on the merged branch.</summary>
+        public IReadOnlyList<OpenPullRequestOnBranch> OpenPullRequestsOnBranch { get; init; } = [];
+
+        /// <summary>Set to make the list read throw this instead of answering.</summary>
+        public Exception? ListFailure { get; init; }
+
+        public Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken)
+        {
+            Calls.Add(nameof(ListOpenPullRequestsBasedOnAsync));
+            return ListFailure is { } failure
+                ? Task.FromException<IReadOnlyList<OpenPullRequestOnBranch>>(failure)
+                : Task.FromResult(OpenPullRequestsOnBranch);
+        }
+
         public Task RetargetAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string baseBranch,
-            CancellationToken cancellationToken) => Task.CompletedTask;
+            CancellationToken cancellationToken)
+        {
+            Calls.Add(nameof(RetargetAsync));
+            return Task.CompletedTask;
+        }
     }
 
     /// <summary>The ordinary case: a pull request that is still open, so dispatch proceeds.</summary>
@@ -155,6 +177,10 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         public Task<bool> DeletesHeadBranchOnMergeAsync(
             string repositoryPath, CancellationToken cancellationToken) => Task.FromResult(false);
 
+        public Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<OpenPullRequestOnBranch>>([]);
+
         public Task RetargetAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string baseBranch,
             CancellationToken cancellationToken) => Task.CompletedTask;
@@ -165,6 +191,12 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
     {
         public List<string> DeletedBranches { get; } = [];
 
+        /// <summary>What each branch cleanup was told about the deletion on origin, in call order.</summary>
+        public List<RemoteBranchDeletionOwner> RemoteDeletions { get; } = [];
+
+        /// <summary>Every removal and branch cleanup by method name, in order.</summary>
+        public List<string> Calls { get; init; } = [];
+
         public Task<Worktree> CreateAsync(WorktreeRequest request, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("A merged pull request must not get a fresh worktree.");
 
@@ -174,8 +206,11 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         public Task<Worktree> CreatePrReviewCheckoutAsync(PrReviewWorktreeRequest request, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("A merged pull request must not get a pr-review worktree.");
 
-        public Task RemoveAsync(string repositoryPath, string worktreePath, CancellationToken cancellationToken) =>
-            Task.CompletedTask;
+        public Task RemoveAsync(string repositoryPath, string worktreePath, CancellationToken cancellationToken)
+        {
+            Calls.Add(nameof(RemoveAsync));
+            return Task.CompletedTask;
+        }
 
         public Task DeletePrReviewTrackingRefAsync(string repositoryPath, int pullRequestNumber, CancellationToken cancellationToken) =>
             Task.CompletedTask;
@@ -184,7 +219,9 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(DeleteBranchEverywhereAsync));
             DeletedBranches.Add(branch);
+            RemoteDeletions.Add(remoteDeletion);
             return Task.CompletedTask;
         }
 
@@ -221,14 +258,117 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         DocumentStore store = postgres.Store;
         NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
 
-        // The incident shape: the task completed with a PR, a follow-up was queued, its
-        // generation died mid-flight, the lease expired, and the requeue reclaimed the
-        // task — while the PR quietly merged.
+        const string branch = "task/merged-already";
+        (Guid taskId, Guid nextRunId) = await SeedMergedWhileRequeuedAsync(store, node, branch, null, cts.Token);
+
+        MergedInspector inspector = new();
+        RefusingWorktreeManager worktrees = new();
+        RunLauncher launcher = new(store, worktrees, new RefusingExecutor(),
+            NewSupervisor(store, node), NewContextAssembler(store), inspector,
+            NewCloseoutEngine(store, node, inspector, worktrees), NewPullRequestOpener(store), UnusedProcessRunner,
+            Options.Create(new DaemonOptions()), NullLogger<RunLauncher>.Instance);
+
+        await launcher.LaunchAsync(taskId, nextRunId, node.NodeId, node.OwnerId, 3, cts.Token);
+
+        inspector.Inspections.Should().Be(1, "the provider is consulted before any workspace or agent work");
+
+        await using IQuerySession query = store.QuerySession();
+        TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!;
+        task.State.Value.Should().Be("Done", "merged work closes out — it is never rebuilt");
+        task.PullRequestUrl.Should().Be(PullRequestUrl);
+
+        (await query.LoadAsync<TaskLease>(taskId, cts.Token)).Should().BeNull("closing out releases the lease");
+        worktrees.DeletedBranches.Should().ContainSingle(deleted => deleted == branch,
+            "the merged branch is cleaned up like any closeout");
+
+        // nextRunId itself never spawned an agent (RefusingExecutor would have thrown), but its
+        // stream is no longer bare: the declined-dispatch path now reconstructs a minimal run
+        // record and runs it through the same closeout every merged run gets, instead of
+        // stopping at TaskCompleted and leaving nothing to watch it (origin incident, 2026-08-28
+        // needs-you cleanup — task 98ac05ef's exact shape).
+        RunDetails reconstructed = (await query.LoadAsync<RunDetails>(nextRunId, cts.Token))!;
+        reconstructed.State.Should().Be(RunState.Completed, "the reconstructed run reaches true closeout too");
+        reconstructed.PullRequestMergedAt.Should().Be(Now.AddMinutes(-30));
+    }
+
+    /// <summary>
+    /// The launch-time cleanup asks the provider for the open pull requests based on the merged branch
+    /// before anything deletes it from origin, exactly as closeout does. It runs ahead of recording the
+    /// merged run here, so a list read that fails must not stop that or the unblocking of dependents.
+    /// </summary>
+    [Theory]
+    [InlineData("none")]
+    [InlineData("one")]
+    [InlineData("unreadable")]
+    public async Task The_launch_time_cleanup_withholds_a_branch_deletion_an_open_pull_request_depends_on(string scenario)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        DocumentStore store = postgres.Store;
+        NodeContext node = await NodeBootstrapSeed.NewNodeAsync(store, cts.Token);
+        const string branch = "task/merged-with-a-child";
+        DirectoryInfo retained = Directory.CreateTempSubdirectory("hall9k-launcher-retained-");
+        try
+        {
+            (Guid taskId, Guid nextRunId) =
+                await SeedMergedWhileRequeuedAsync(store, node, branch, retained.FullName, cts.Token);
+            Guid dependentId =
+                await CloseoutEngineTests.SeedBlockedDependentAsync(store, node.OwnerId, taskId, cts.Token);
+
+            List<string> calls = [];
+            MergedInspector inspector = new()
+            {
+                Calls = calls,
+                OpenPullRequestsOnBranch = scenario == "one" ? [new(901, "https://github.com/x/y/pull/901")] : [],
+                ListFailure = scenario == "unreadable" ? new TimeoutException("gh pr list outran its deadline") : null,
+            };
+            RefusingWorktreeManager worktrees = new() { Calls = calls };
+            RunLauncher launcher = new(store, worktrees, new RefusingExecutor(),
+                NewSupervisor(store, node), NewContextAssembler(store), inspector,
+                NewCloseoutEngine(store, node, inspector, worktrees), NewPullRequestOpener(store), UnusedProcessRunner,
+                Options.Create(new DaemonOptions()), NullLogger<RunLauncher>.Instance);
+
+            await launcher.LaunchAsync(taskId, nextRunId, node.NodeId, node.OwnerId, 3, cts.Token);
+
+            calls.Should().Equal(
+                [
+                    nameof(IWorktreeManager.RemoveAsync),
+                    nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
+                    nameof(IWorktreeManager.DeleteBranchEverywhereAsync),
+                ],
+                "the read sits between the worktree removal and the cleanup, and nothing retargets");
+            worktrees.DeletedBranches.Should().Equal(branch);
+            worktrees.RemoteDeletions.Should().Equal(scenario switch
+            {
+                "one" => RemoteBranchDeletionOwner.WithheldForOpenPullRequest,
+                "unreadable" => RemoteBranchDeletionOwner.WithheldForUnreadPullRequests,
+                _ => RemoteBranchDeletionOwner.Daemon,
+            });
+
+            await using IQuerySession query = store.QuerySession();
+            (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
+            (await query.LoadAsync<RunDetails>(nextRunId, cts.Token))!.State.Should().Be(RunState.Completed);
+            (await query.LoadAsync<TaskListItem>(dependentId, cts.Token))!.State.Should().Be(TaskState.Queued);
+        }
+        finally
+        {
+            retained.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The incident shape: the task completed with a pull request, a follow-up was queued, its
+    /// generation died mid-flight, the lease expired, and the requeue reclaimed the task, while the
+    /// pull request quietly merged. <paramref name="deadWorktreePath"/> is the dead generation's
+    /// retained worktree; null names one that is already gone.
+    /// </summary>
+    private static async Task<(Guid TaskId, Guid NextRunId)> SeedMergedWhileRequeuedAsync(
+        DocumentStore store, NodeContext node, string branch, string? deadWorktreePath,
+        CancellationToken cancellationToken)
+    {
         Guid taskId = DomainId.New();
         Guid deadRunId = DomainId.New();
         Guid nextRunId = DomainId.New();
         Guid projectId = DomainId.New();
-        const string branch = "task/merged-already";
         await using (IDocumentSession session = store.LightweightSession())
         {
             var registered = Hall9k.Domain.Features.Project.Handlers.ProjectDecider.Register(
@@ -266,42 +406,15 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
                 Id = taskId, NodeId = node.NodeId, LeaseGeneration = aggregate.LeaseGeneration, HeartbeatAt = Now,
             });
 
-            // The dead generation's run stream: its retained worktree path is long gone.
+            // The dead generation's run stream: its retained worktree path is long gone unless a test keeps one.
             session.Events.StartStream<RunAggregate>(deadRunId,
                 new RunDispatched(deadRunId, taskId, node.NodeId, node.OwnerId, 2, DomainId.New(),
-                    $"/tmp/hall9k-gone-{deadRunId:N}", branch, ExecutorMode.Subscription, Now.AddMinutes(-80),
-                    IsFollowUp: true));
-            await session.SaveChangesAsync(cts.Token);
+                    deadWorktreePath ?? $"/tmp/hall9k-gone-{deadRunId:N}", branch,
+                    ExecutorMode.Subscription, Now.AddMinutes(-80), IsFollowUp: true));
+            await session.SaveChangesAsync(cancellationToken);
         }
 
-        MergedInspector inspector = new();
-        RefusingWorktreeManager worktrees = new();
-        RunLauncher launcher = new(store, worktrees, new RefusingExecutor(),
-            NewSupervisor(store, node), NewContextAssembler(store), inspector,
-            NewCloseoutEngine(store, node, inspector, worktrees), NewPullRequestOpener(store), UnusedProcessRunner,
-            Options.Create(new DaemonOptions()), NullLogger<RunLauncher>.Instance);
-
-        await launcher.LaunchAsync(taskId, nextRunId, node.NodeId, node.OwnerId, 3, cts.Token);
-
-        inspector.Inspections.Should().Be(1, "the provider is consulted before any workspace or agent work");
-
-        await using IQuerySession query = store.QuerySession();
-        TaskDetails task = (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!;
-        task.State.Value.Should().Be("Done", "merged work closes out — it is never rebuilt");
-        task.PullRequestUrl.Should().Be(PullRequestUrl);
-
-        (await query.LoadAsync<TaskLease>(taskId, cts.Token)).Should().BeNull("closing out releases the lease");
-        worktrees.DeletedBranches.Should().ContainSingle(deleted => deleted == branch,
-            "the merged branch is cleaned up like any closeout");
-
-        // nextRunId itself never spawned an agent (RefusingExecutor would have thrown), but its
-        // stream is no longer bare: the declined-dispatch path now reconstructs a minimal run
-        // record and runs it through the same closeout every merged run gets, instead of
-        // stopping at TaskCompleted and leaving nothing to watch it (origin incident, 2026-08-28
-        // needs-you cleanup — task 98ac05ef's exact shape).
-        RunDetails reconstructed = (await query.LoadAsync<RunDetails>(nextRunId, cts.Token))!;
-        reconstructed.State.Should().Be(RunState.Completed, "the reconstructed run reaches true closeout too");
-        reconstructed.PullRequestMergedAt.Should().Be(Now.AddMinutes(-30));
+        return (taskId, nextRunId);
     }
 
     /// <summary>

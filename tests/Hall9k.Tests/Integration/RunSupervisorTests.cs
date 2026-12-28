@@ -5142,6 +5142,10 @@ public sealed class RunSupervisorTests(PostgresFixture postgres) : IClassFixture
             string repositoryPath, CancellationToken cancellationToken) =>
             throw NeverInvoked();
 
+        public Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken) =>
+            throw NeverInvoked();
+
         public Task RetargetAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string baseBranch,
             CancellationToken cancellationToken) =>

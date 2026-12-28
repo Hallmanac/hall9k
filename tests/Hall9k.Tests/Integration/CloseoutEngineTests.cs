@@ -78,6 +78,9 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
 
     private sealed class FakeInspector : IPullRequestInspector
     {
+        /// <summary>Every provider call by method name, in order. Share the list with <see cref="RecordingWorktrees"/> to see the order across both.</summary>
+        public List<string> Calls { get; init; } = [];
+
         public PullRequestSnapshot Snapshot { get; set; } = Quiet();
 
         /// <summary>Full (InspectAsync) reads — the watched path, which needs reviews and checks too.</summary>
@@ -99,6 +102,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         public async Task<PullRequestSnapshot> InspectAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(InspectAsync));
             Inspections++;
             if (OnInspect is { } hook)
             {
@@ -112,6 +116,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         public async Task<PullRequestStateSnapshot> InspectStateAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(InspectStateAsync));
             StateInspections++;
             if (OnInspect is { } hook)
             {
@@ -129,6 +134,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, PullRequestReviewer reviewer,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(RerequestReviewAsync));
             ReviewRerequests.Add(reviewer.Login);
             RerequestedBots.Add(reviewer.IsBot);
             return RefusedReviewers.Contains(reviewer.Login)
@@ -153,6 +159,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string? expectedHeadCommit,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(MergeAsync));
             MergeAttempts++;
             MergeAttemptedHeadCommits.Add(expectedHeadCommit);
             return MergeFailureMessage is { } message
@@ -170,6 +177,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             string repositoryPath, string pullRequestUrl, string baseBranch, string headCommit,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(HeadContainsBaseTipAsync));
             BaseTipReads.Add((baseBranch, headCommit));
             return HeadContainsBaseTip is { } contains
                 ? Task.FromResult(contains)
@@ -186,6 +194,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(MergeWithMergeCommitAsync));
             MergeCommitHeadCommits.Add(expectedHeadCommit);
             return MergeCommitFailureMessage is { } message
                 ? Task.FromException(new InvalidOperationException(message))
@@ -202,6 +211,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string expectedHeadCommit,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(SquashMergeAsync));
             SquashHeadCommits.Add(expectedHeadCommit);
             return SquashFailureMessage is { } message
                 ? Task.FromException(new InvalidOperationException(message))
@@ -214,13 +224,39 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         /// <summary>Set to make RetargetAsync throw, as the provider seam's own convention says a refused write does.</summary>
         public string? RetargetFailureMessage { get; set; }
 
-        public Task<bool> DeletesHeadBranchOnMergeAsync(
-            string repositoryPath, CancellationToken cancellationToken) => Task.FromResult(false);
+        /// <summary>The repository's own delete_branch_on_merge setting: true leaves the deletion on origin to GitHub.</summary>
+        public bool DeletesHeadBranchOnMerge { get; init; }
+
+        public Task<bool> DeletesHeadBranchOnMergeAsync(string repositoryPath, CancellationToken cancellationToken)
+        {
+            Calls.Add(nameof(DeletesHeadBranchOnMergeAsync));
+            return Task.FromResult(DeletesHeadBranchOnMerge);
+        }
+
+        /// <summary>What the provider lists as open and based on the branch it is asked about.</summary>
+        public IReadOnlyList<OpenPullRequestOnBranch> OpenPullRequestsOnBranch { get; init; } = [];
+
+        /// <summary>Set to make the list read throw this instead of answering.</summary>
+        public Exception? ListFailure { get; init; }
+
+        /// <summary>The branch each list read asked about, in call order.</summary>
+        public List<string> ListedBases { get; } = [];
+
+        public Task<IReadOnlyList<OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken)
+        {
+            Calls.Add(nameof(ListOpenPullRequestsBasedOnAsync));
+            ListedBases.Add(baseBranch);
+            return ListFailure is { } failure
+                ? Task.FromException<IReadOnlyList<OpenPullRequestOnBranch>>(failure)
+                : Task.FromResult(OpenPullRequestsOnBranch);
+        }
 
         public Task RetargetAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string baseBranch,
             CancellationToken cancellationToken)
         {
+            Calls.Add(nameof(RetargetAsync));
             if (RetargetFailureMessage is { } message)
             {
                 return Task.FromException(new InvalidOperationException(message));
@@ -2151,8 +2187,157 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         dependent.AssignedOwnerId.Should().Be(node.OwnerId, "unblocking never changes whose work it is");
     }
 
+    /// <summary>
+    /// Where this platform pushes a merged branch's deletion itself, the push closes every open pull
+    /// request based on the branch, so closeout asks the provider first and pushes nothing when one is
+    /// there or the list cannot be read. The rest of closeout is the same in every case. The pull
+    /// requests listed here belong to no task in the store: only the provider's answer counts.
+    /// </summary>
+    [Theory]
+    [InlineData("none", true)]
+    [InlineData("one", false)]
+    [InlineData("several", false)]
+    [InlineData("unreadable", false)]
+    [InlineData("github", false)]
+    public async Task Closeout_pushes_a_branch_deletion_only_when_no_open_pull_request_is_based_on_it(
+        string scenario, bool deletedFromOrigin)
+    {
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
+        (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, string originPath, string repoPath) =
+            await SetUpAsync(cts.Token);
+        await DrainPriorSweepStateAsync(store, node, cts.Token);
+        (Guid taskId, Guid runId, Worktree worktree) =
+            await SeedAwaitingReviewAsync(store, node, worktrees, repoPath, cts.Token);
+        Guid dependentId = await SeedBlockedDependentAsync(store, node.OwnerId, taskId, cts.Token);
+
+        List<string> calls = [];
+        FakeInspector inspector = new()
+        {
+            Calls = calls,
+            Snapshot = FakeInspector.Quiet() with { IsMerged = true, MergedAt = Now.AddHours(2) },
+            DeletesHeadBranchOnMerge = scenario == "github",
+            ListFailure = scenario == "unreadable" ? new TimeoutException("gh pr list outran its deadline") : null,
+            OpenPullRequestsOnBranch = scenario switch
+            {
+                "one" or "github" => [new(901, "https://github.com/x/y/pull/901")],
+                "several" => [new(901, "https://github.com/x/y/pull/901"), new(902, "https://github.com/x/y/pull/902")],
+                _ => [],
+            },
+        };
+        RecordingWorktrees recording = new(worktrees, calls);
+        ListLogger<CloseoutEngine> logger = new();
+
+        await NewEngine(store, node, inspector, recording, logger: logger).PollOnceAsync(cts.Token);
+
+        const string list = nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync);
+        const string cleanup = nameof(IWorktreeManager.DeleteBranchEverywhereAsync);
+        if (scenario == "github")
+        {
+            calls.Should().NotContain(list, "GitHub's own deletion retargets the pull requests, so nothing needs listing");
+        }
+        else
+        {
+            inspector.ListedBases.Should().Equal(worktree.Branch);
+            calls.IndexOf(list).Should().Be(calls.IndexOf(cleanup) - 1, "nothing may widen the gap before the push");
+            calls.IndexOf(nameof(IWorktreeManager.RemoveAsync)).Should().BeInRange(0, calls.IndexOf(list) - 1);
+        }
+
+        recording.RemoteDeletions.Should().Equal(scenario switch
+        {
+            "none" => RemoteBranchDeletionOwner.Daemon,
+            "github" => RemoteBranchDeletionOwner.GitHub,
+            "unreadable" => RemoteBranchDeletionOwner.WithheldForUnreadPullRequests,
+            _ => RemoteBranchDeletionOwner.WithheldForOpenPullRequest,
+        });
+        inspector.Retargets.Should().BeEmpty("cleanup never changes a pull request's base");
+
+        bool stillOnOrigin =
+            TryGit(originPath, $"rev-parse --verify refs/heads/{worktree.Branch}").ExitCode == 0;
+        stillOnOrigin.Should().Be(!deletedFromOrigin);
+        TryGit(repoPath, $"rev-parse --verify refs/heads/{worktree.Branch}").ExitCode
+            .Should().NotBe(0, "the local branch goes in every case");
+        Directory.Exists(worktree.Path).Should().BeFalse();
+
+        string[] warnings =
+        [
+            .. logger.Entries.Where(entry => entry.Level == LogLevel.Warning).Select(entry => entry.Message)
+                .Where(message => message.Contains(worktree.Branch, StringComparison.Ordinal)),
+        ];
+        if (scenario is "none" or "github")
+        {
+            warnings.Should().BeEmpty();
+        }
+        else
+        {
+            string warning = warnings.Should().ContainSingle().Subject;
+            warning.Should().Contain("safe to delete by hand once no open pull request is based on it");
+            string[] named = scenario == "unreadable"
+                ? ["gh pr list outran its deadline"]
+                : [.. inspector.OpenPullRequestsOnBranch.Select(pullRequest => pullRequest.Url)];
+            warning.Should().ContainAll(named);
+        }
+
+        await using IQuerySession query = store.QuerySession();
+        (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
+        (await query.LoadAsync<TaskListItem>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
+        (await query.LoadAsync<TaskListItem>(dependentId, cts.Token))!.State.Should().Be(TaskState.Queued);
+        (await query.Query<RunDetails>().Where(run => run.PullRequestNumber == 901 || run.PullRequestNumber == 902)
+            .CountAsync(cts.Token)).Should().Be(0, "no run on this node owns a listed pull request");
+    }
+
+    /// <summary>Records each call by method name into a shared list, then passes it to the real manager.</summary>
+    private sealed class RecordingWorktrees(IWorktreeManager inner, List<string> calls) : IWorktreeManager
+    {
+        /// <summary>What each branch cleanup was told about the deletion on origin, in call order.</summary>
+        public List<RemoteBranchDeletionOwner> RemoteDeletions { get; } = [];
+
+        public Task<Worktree> CreateAsync(WorktreeRequest request, CancellationToken cancellationToken) =>
+            Recorded(nameof(CreateAsync)).CreateAsync(request, cancellationToken);
+
+        public Task<Worktree> CheckoutExistingAsync(FollowUpWorktreeRequest request, CancellationToken cancellationToken) =>
+            Recorded(nameof(CheckoutExistingAsync)).CheckoutExistingAsync(request, cancellationToken);
+
+        public Task<Worktree> CreatePrReviewCheckoutAsync(PrReviewWorktreeRequest request, CancellationToken cancellationToken) =>
+            Recorded(nameof(CreatePrReviewCheckoutAsync)).CreatePrReviewCheckoutAsync(request, cancellationToken);
+
+        public Task RemoveAsync(string repositoryPath, string worktreePath, CancellationToken cancellationToken) =>
+            Recorded(nameof(RemoveAsync)).RemoveAsync(repositoryPath, worktreePath, cancellationToken);
+
+        public Task DeletePrReviewTrackingRefAsync(string repositoryPath, int pullRequestNumber, CancellationToken cancellationToken) =>
+            Recorded(nameof(DeletePrReviewTrackingRefAsync))
+                .DeletePrReviewTrackingRefAsync(repositoryPath, pullRequestNumber, cancellationToken);
+
+        public Task DeleteBranchEverywhereAsync(
+            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            CancellationToken cancellationToken)
+        {
+            RemoteDeletions.Add(remoteDeletion);
+            return Recorded(nameof(DeleteBranchEverywhereAsync))
+                .DeleteBranchEverywhereAsync(repositoryPath, branch, remoteDeletion, cancellationToken);
+        }
+
+        public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) =>
+            Recorded(nameof(PruneAsync)).PruneAsync(repositoryPath, cancellationToken);
+
+        public Task<CheckoutRefresh> RefreshReadingCheckoutAsync(
+            string checkoutPath, string branch, CancellationToken cancellationToken) =>
+            Recorded(nameof(RefreshReadingCheckoutAsync)).RefreshReadingCheckoutAsync(checkoutPath, branch, cancellationToken);
+
+        public Task<IAsyncDisposable> AcquireRepositoryLockAsync(string repositoryPath, CancellationToken cancellationToken) =>
+            Recorded(nameof(AcquireRepositoryLockAsync)).AcquireRepositoryLockAsync(repositoryPath, cancellationToken);
+
+        public Task<IAsyncDisposable> AcquireCheckoutLockAsync(string checkoutPath, CancellationToken cancellationToken) =>
+            Recorded(nameof(AcquireCheckoutLockAsync)).AcquireCheckoutLockAsync(checkoutPath, cancellationToken);
+
+        private IWorktreeManager Recorded(string method)
+        {
+            calls.Add(method);
+            return inner;
+        }
+    }
+
     /// <summary>A published, assigned task waiting on <paramref name="dependencyId"/> and nothing else.</summary>
-    private static async Task<Guid> SeedBlockedDependentAsync(
+    internal static async Task<Guid> SeedBlockedDependentAsync(
         DocumentStore store, Guid ownerId, Guid dependencyId, CancellationToken cancellationToken)
     {
         Guid dependentId = DomainId.New();

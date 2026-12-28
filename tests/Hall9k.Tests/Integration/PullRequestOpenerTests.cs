@@ -1399,6 +1399,10 @@ public sealed class PullRequestOpenerTests(PostgresFixture postgres) : IClassFix
         public Task<bool> DeletesHeadBranchOnMergeAsync(
             string repositoryPath, CancellationToken cancellationToken) => Task.FromResult(false);
 
+        public Task<IReadOnlyList<Hall9k.Daemon.Closeout.OpenPullRequestOnBranch>> ListOpenPullRequestsBasedOnAsync(
+            string repositoryPath, string baseBranch, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<Hall9k.Daemon.Closeout.OpenPullRequestOnBranch>>([]);
+
         public Task RetargetAsync(
             string repositoryPath, string pullRequestUrl, int pullRequestNumber, string baseBranch,
             CancellationToken cancellationToken) => throw new NotSupportedException("the opener never retargets");
