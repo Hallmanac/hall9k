@@ -65,3 +65,7 @@ context: |-
   ## Note for the orchestrator
 
   This changes the arm Decisions Log #186 left alone, so the decision store wants a new entry once this merges. Recording it is a person's act at closeout, not the build session's.
+holder-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+holder-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+holder-node-name: Hallmamac-Max36
+holder-since: 2026-12-28 16:16:39Z
