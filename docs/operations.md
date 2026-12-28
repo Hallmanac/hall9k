@@ -885,8 +885,9 @@ Worktrees are created as a **sibling of the project's registered repository path
 project with a home puts them under `<home>/repo/`. Each is named `wt-<task>-<run>` from the short
 forms of the two ids, and it lives until the pull request completes, because a parked run's
 worktree is the human's workspace. An observed merge removes it and deletes the branch locally and in
-remote-tracking refs, and on the remote too unless GitHub owns that deletion (see [One setting that
-lives on the repository](#one-setting-that-lives-on-the-repository-not-in-hall9k)).
+remote-tracking refs, and on the remote too unless GitHub owns that deletion, an open pull request is
+based on the branch, or the list of those pull requests could not be read (see [One setting that lives
+on the repository](#one-setting-that-lives-on-the-repository-not-in-hall9k)).
 
 ## Configuration
 
