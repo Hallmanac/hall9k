@@ -681,8 +681,15 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         TryGit(repoPath, $"rev-parse --verify refs/remotes/origin/{worktree.Branch}")
             .ExitCode.Should().NotBe(0, "stale remote-tracking refs are pruned");
         inspector.ListedBases.Should().Equal(
-            [worktree.Branch], "the push would close any pull request based on the branch, so closeout asks first");
+            [worktree.Branch, worktree.Branch],
+            "the push would close any pull request based on the branch, so closeout asks before the cleanup and "
+            + "the cleanup asks again once it holds the repository lock");
+        inspector.Calls.Should().ContainInConsecutiveOrder(
+            nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
+            nameof(IWorktreeManager.DeleteBranchEverywhereAsync),
+            nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync));
         recording.RemoteDeletions.Should().Equal(RemoteBranchDeletionOwner.Daemon);
+        inspector.Retargets.Should().BeEmpty("cleanup never changes a pull request's base");
 
         // A completed run leaves the watch set: the next sweep inspects nothing.
         int before = inspector.Inspections;
@@ -2195,12 +2202,13 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
     /// Where this platform pushes a merged branch's deletion itself, the push closes every open pull
     /// request based on the branch, so closeout asks the provider first and pushes nothing when one is
     /// there or the list cannot be read. Where GitHub owns the deletion it neither asks nor pushes. The
-    /// rest of closeout is the same in every case. The pull request listed here belongs to no task in
+    /// rest of closeout is the same in every case. The pull requests listed here belong to no task in
     /// the store: only the provider's answer counts. The empty list, which does push, is
     /// <see cref="Merge_completes_the_run_removes_the_worktree_and_deletes_the_branch_everywhere"/>.
     /// </summary>
     [Theory]
     [InlineData("one")]
+    [InlineData("several")]
     [InlineData("unreadable")]
     [InlineData("github")]
     public async Task Closeout_pushes_no_branch_deletion_that_could_close_a_pull_request(string scenario)
@@ -2220,7 +2228,9 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             Snapshot = FakeInspector.Quiet() with { IsMerged = true, MergedAt = Now.AddHours(2) },
             DeletesHeadBranchOnMerge = scenario == "github",
             ListFailure = scenario == "unreadable" ? new TimeoutException("gh pr list outran its deadline") : null,
-            OpenPullRequestsOnBranch = [new(901, "https://github.com/x/y/pull/901")],
+            OpenPullRequestsOnBranch = scenario == "several"
+                ? [new(901, "https://github.com/x/y/pull/901"), new(902, "https://github.com/x/y/pull/902")]
+                : [new(901, "https://github.com/x/y/pull/901")],
         };
         RecordingWorktrees recording = new(worktrees, calls);
         ListLogger<CloseoutEngine> logger = new();
@@ -2235,10 +2245,9 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         }
         else
         {
-            inspector.ListedBases.Should().Equal(worktree.Branch);
-            calls.IndexOf(cleanup).Should().BeInRange(
-                0, calls.IndexOf(list) - 1, "the cleanup makes the read, once it holds the repository lock");
-            calls.IndexOf(nameof(IWorktreeManager.RemoveAsync)).Should().BeInRange(0, calls.IndexOf(cleanup) - 1);
+            inspector.ListedBases.Should().Equal([worktree.Branch], "an answer that blocks the push is final");
+            calls.IndexOf(list).Should().Be(calls.IndexOf(cleanup) - 1, "the read is the last step before the cleanup");
+            calls.IndexOf(nameof(IWorktreeManager.RemoveAsync)).Should().BeInRange(0, calls.IndexOf(list) - 1);
         }
 
         recording.RemoteDeletions.Should().Equal(scenario switch
@@ -2278,8 +2287,8 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
         (await query.LoadAsync<TaskListItem>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
         (await query.LoadAsync<TaskListItem>(dependentId, cts.Token))!.State.Should().Be(TaskState.Queued);
-        (await query.Query<RunDetails>().Where(run => run.PullRequestNumber == 901)
-            .CountAsync(cts.Token)).Should().Be(0, "no run on this node owns the listed pull request");
+        (await query.Query<RunDetails>().Where(run => run.PullRequestNumber == 901 || run.PullRequestNumber == 902)
+            .CountAsync(cts.Token)).Should().Be(0, "no run on this node owns a listed pull request");
     }
 
     /// <summary>Records each call by method name into a shared list, then passes it to the real manager.</summary>

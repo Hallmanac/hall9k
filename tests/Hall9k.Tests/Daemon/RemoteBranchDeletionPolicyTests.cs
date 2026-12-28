@@ -112,16 +112,28 @@ public sealed class RemoteBranchDeletionPolicyTests
         _lists.Should().BeEmpty();
     }
 
-    /// <summary>The setting is cached for a sweep; the list is not, since a child can be opened at any moment.</summary>
+    /// <summary>
+    /// The setting is cached for a sweep; the list is not, since a child can be opened at any moment,
+    /// including while the cleanup waits for the repository lock with an answer that allowed the deletion.
+    /// </summary>
     [Fact]
-    public async Task The_list_is_read_again_for_every_cleanup()
+    public async Task A_pull_request_opened_after_the_first_read_is_seen_when_the_cleanup_reads_again()
     {
-        RemoteBranchDeletionPolicy policy = PolicyListing("[]");
+        RemoteBranchDeletionPolicy policy = Policy(
+            new ProcessResult(0, "https://github.com/x/y.git\n", string.Empty),
+            _ => new ProcessResult(
+                0,
+                _lists.Count == 1 ? "[]" : """[{"number":12,"url":"https://github.com/x/y/pull/12"}]""",
+                string.Empty));
 
-        await policy.OwnerForBranchAsync("/repo", Branch, default);
-        await policy.OwnerForBranchAsync("/repo", Branch, default);
+        Func<CancellationToken, Task<RemoteBranchDeletionOwner>> read =
+            await policy.ReadForCleanupAsync("/repo", Branch, default);
+        _lists.Should().ContainSingle("the caller reads before the cleanup call");
+        RemoteBranchDeletionOwner owner = await read(default);
 
+        owner.Should().Be(RemoteBranchDeletionOwner.WithheldForOpenPullRequest);
         _lists.Should().HaveCount(2);
+        Warnings().Should().ContainSingle();
     }
 
     private IEnumerable<string> Warnings() =>

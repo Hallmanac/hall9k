@@ -78,13 +78,28 @@ public sealed class RemoteBranchDeletionPolicy(IPullRequestInspector inspector, 
     }
 
     /// <summary>
+    /// The read a cleanup site hands to <see cref="IWorktreeManager.DeleteBranchEverywhereAsync"/>, built
+    /// from an answer taken now. Await it as the last step before that call. An answer that already keeps
+    /// the deletion from this platform is final, so a blocked deletion warns once. An answer that allows it
+    /// is asked again when the cleanup runs the read, because the wait for the repository lock has no bound
+    /// and a pull request opened on the branch during it must be seen. Throws only on cancellation.
+    /// </summary>
+    public async Task<Func<CancellationToken, Task<RemoteBranchDeletionOwner>>> ReadForCleanupAsync(
+        string repositoryPath, string branch, CancellationToken cancellationToken)
+    {
+        RemoteBranchDeletionOwner owner = await OwnerForBranchAsync(repositoryPath, branch, cancellationToken);
+        return owner == RemoteBranchDeletionOwner.Daemon
+            ? token => OwnerForBranchAsync(repositoryPath, branch, token)
+            : _ => Task.FromResult(owner);
+    }
+
+    /// <summary>
     /// Whether a merged <paramref name="branch"/> may be deleted from origin, and by whom. Where the
     /// deletion is this platform's, it is withheld while an open pull request is based on the branch,
     /// because the push would close that pull request, and withheld when the list could not be read.
-    /// The list is never cached: hand this to
-    /// <see cref="IWorktreeManager.DeleteBranchEverywhereAsync"/> as its read, so it runs after the
-    /// wait for the repository lock rather than before it. A pull request opened between this read
-    /// and the push is still closed. Throws only on cancellation.
+    /// The list is never cached. The cleanup sites reach this through <see cref="ReadForCleanupAsync"/>;
+    /// a pull request opened between the last read and the push is still closed. Throws only on
+    /// cancellation.
     /// </summary>
     public async Task<RemoteBranchDeletionOwner> OwnerForBranchAsync(
         string repositoryPath, string branch, CancellationToken cancellationToken)

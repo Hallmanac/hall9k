@@ -260,8 +260,9 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         const string branch = "task/merged-already";
         (Guid taskId, Guid nextRunId) = await SeedMergedWhileRequeuedAsync(store, node, branch, null, cts.Token);
 
-        MergedInspector inspector = new();
-        RefusingWorktreeManager worktrees = new();
+        List<string> calls = [];
+        MergedInspector inspector = new() { Calls = calls };
+        RefusingWorktreeManager worktrees = new() { Calls = calls };
         RunLauncher launcher = new(store, worktrees, new RefusingExecutor(),
             NewSupervisor(store, node), NewContextAssembler(store), inspector,
             NewCloseoutEngine(store, node, inspector, worktrees), NewPullRequestOpener(store), UnusedProcessRunner,
@@ -281,6 +282,13 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             "the merged branch is cleaned up like any closeout");
         worktrees.RemoteDeletions.Should().Equal(
             [RemoteBranchDeletionOwner.Daemon], "no open pull request is based on the branch");
+        calls.Should().Equal(
+            [
+                nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
+                nameof(IWorktreeManager.DeleteBranchEverywhereAsync),
+                nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
+            ],
+            "an answer that allows the push is read again by the cleanup, and nothing retargets");
 
         // nextRunId itself never spawned an agent (RefusingExecutor would have thrown), but its
         // stream is no longer bare: the declined-dispatch path now reconstructs a minimal run
@@ -332,10 +340,10 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             calls.Should().Equal(
                 [
                     nameof(IWorktreeManager.RemoveAsync),
-                    nameof(IWorktreeManager.DeleteBranchEverywhereAsync),
                     nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
+                    nameof(IWorktreeManager.DeleteBranchEverywhereAsync),
                 ],
-                "the cleanup makes the read, after the worktree removal, and nothing retargets");
+                "the read sits between the worktree removal and the cleanup, and nothing retargets");
             worktrees.DeletedBranches.Should().Equal(branch);
             worktrees.RemoteDeletions.Should().Equal(
                 scenario == "one"
