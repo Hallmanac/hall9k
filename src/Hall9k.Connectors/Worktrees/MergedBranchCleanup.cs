@@ -9,8 +9,9 @@ namespace Hall9k.Connectors.Worktrees;
 public enum RemoteBranchDeletionOwner
 {
     /// <summary>
-    /// This platform pushes the deletion itself, which is what closeout has always done and what
-    /// it still does wherever the repository's own setting reads false or could not be read.
+    /// This platform pushes the deletion itself, wherever the repository's own setting reads false
+    /// or could not be read. Both cleanup sites settle for this only once the provider has shown no
+    /// open pull request based on the branch; otherwise they pass one of the two withheld values.
     /// </summary>
     Daemon,
 
@@ -21,6 +22,18 @@ public enum RemoteBranchDeletionOwner
     /// (Decisions Log #186).
     /// </summary>
     GitHub,
+
+    /// <summary>
+    /// Nobody: the deletion would have been this platform's, but an open pull request is based on
+    /// the branch and the push would close it. The branch stays on origin for a person to delete.
+    /// </summary>
+    WithheldForOpenPullRequest,
+
+    /// <summary>
+    /// Nobody: the deletion would have been this platform's, but the open pull requests based on the
+    /// branch could not be read. The branch stays on origin for a person to delete.
+    /// </summary>
+    WithheldForUnreadPullRequests,
 }
 
 /// <summary>
@@ -50,8 +63,8 @@ public enum MergedBranchCleanupStage
     DeleteRemoteBranch,
 
     /// <summary>
-    /// <c>git fetch --prune origin</c>, which drops the stale remote-tracking ref. Runs under
-    /// either owner: the branch is gone from origin whoever deleted it.
+    /// <c>git fetch --prune origin</c>, which drops the stale remote-tracking ref. Always runs:
+    /// a branch withheld from deletion simply keeps its tracking ref.
     /// </summary>
     PruneRemoteRefs,
 }
@@ -76,6 +89,11 @@ public sealed record MergedBranchCleanupStep(MergedBranchCleanupStage Stage, str
 /// to leave the remote deletion alone: GitHub has already made it, or is about to, and its
 /// deletion is the one that carries the children with it.
 /// </para>
+/// <para>
+/// Where the repository does not, this platform pushes the deletion, but only for a branch the
+/// provider shows no open pull request based on. The callers make that read and pass the answer in
+/// as one of the two withheld <see cref="RemoteBranchDeletionOwner"/> values.
+/// </para>
 /// </summary>
 public static class MergedBranchCleanup
 {
@@ -83,9 +101,9 @@ public static class MergedBranchCleanup
     /// Who owns the remote deletion, from the repository's own <c>delete_branch_on_merge</c>
     /// setting as it was read — <see langword="null"/> for a read that could not be made at all.
     /// Only an observed <see langword="true"/> hands the deletion to GitHub: an unread setting is
-    /// not evidence the repository has one turned on (AGENTS.md's never-guess rule), and today's
-    /// behaviour — the platform deleting it itself — is what an unknown falls back to, since that
-    /// is the behaviour every repository got before this decision existed.
+    /// not evidence the repository has one turned on (AGENTS.md's never-guess rule), so an unknown
+    /// falls back to the platform deleting it, subject to the read of open pull requests based on
+    /// the branch that both cleanup sites make first.
     /// </summary>
     public static RemoteBranchDeletionOwner OwnerOf(bool? repositoryDeletesHeadBranchOnMerge) =>
         repositoryDeletesHeadBranchOnMerge == true

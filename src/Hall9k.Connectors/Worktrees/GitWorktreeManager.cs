@@ -733,7 +733,7 @@ public sealed class GitWorktreeManager(ILogger<GitWorktreeManager> logger) : IWo
     /// some other reason reads as the honest gap it would be rather than inheriting this sentence.
     /// </para>
     /// </summary>
-    private static string DescribeRemoteDeletion(
+    internal static string DescribeRemoteDeletion(
         bool originPresent, bool remoteDeleteAttempted, RemoteBranchDeletionOwner remoteDeletion) =>
         (originPresent, remoteDeleteAttempted, remoteDeletion) switch
         {
@@ -742,6 +742,11 @@ public sealed class GitWorktreeManager(ILogger<GitWorktreeManager> logger) : IWo
             (_, false, RemoteBranchDeletionOwner.GitHub) =>
                 "skipped (GitHub owns the deletion: this repository deletes head branches on merge, "
                 + "and only its own deletion retargets stacked children instead of closing them)",
+            (_, false, RemoteBranchDeletionOwner.WithheldForOpenPullRequest) =>
+                "withheld (an open pull request is based on the branch, and deleting it would close that "
+                + "pull request)",
+            (_, false, RemoteBranchDeletionOwner.WithheldForUnreadPullRequests) =>
+                "withheld (the list of open pull requests based on the branch could not be read)",
             _ => "skipped (nothing in this cleanup's plan pushed a deletion)",
         };
 

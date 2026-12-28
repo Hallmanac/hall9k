@@ -85,6 +85,34 @@ public sealed class MergedBranchCleanupTests
     }
 
     /// <summary>
+    /// A deletion withheld for a pull request based on the branch, or for a list nobody could read,
+    /// leaves origin alone and still cleans up everything local.
+    /// </summary>
+    [Theory]
+    [InlineData(RemoteBranchDeletionOwner.WithheldForOpenPullRequest)]
+    [InlineData(RemoteBranchDeletionOwner.WithheldForUnreadPullRequests)]
+    public void A_withheld_deletion_pushes_nothing_and_still_runs_the_local_deletion_and_the_prune(
+        RemoteBranchDeletionOwner withheld)
+    {
+        MergedBranchCleanup.Plan(Branch, withheld).Select(step => step.Arguments).Should().Equal(
+            $"branch -D \"{Branch}\"",
+            "remote get-url origin",
+            "fetch --prune origin");
+    }
+
+    /// <summary>The cleanup's own log line gives the real reason, never GitHub's ownership.</summary>
+    [Theory]
+    [InlineData(RemoteBranchDeletionOwner.WithheldForOpenPullRequest,
+        "withheld (an open pull request is based on the branch, and deleting it would close that pull request)")]
+    [InlineData(RemoteBranchDeletionOwner.WithheldForUnreadPullRequests,
+        "withheld (the list of open pull requests based on the branch could not be read)")]
+    public void The_log_line_says_why_a_deletion_was_withheld(RemoteBranchDeletionOwner withheld, string expected)
+    {
+        GitWorktreeManager.DescribeRemoteDeletion(
+            originPresent: true, remoteDeleteAttempted: false, withheld).Should().Be(expected);
+    }
+
+    /// <summary>
     /// Security review idea 6be68ee2, process-injection finding 2: every step above interpolates
     /// <c>branch</c> straight into an argument string this plan hands the runner, so a hostile
     /// value must be refused here rather than reaching <c>branch -D "&lt;value&gt;"</c> or
