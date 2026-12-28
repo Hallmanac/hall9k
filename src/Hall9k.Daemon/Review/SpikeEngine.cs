@@ -648,7 +648,7 @@ public sealed class SpikeEngine(
             try
             {
                 // An experiment spike's branch is never pushed (task.SpikeKind.PushesBranch is
-                // false for this kind), so it never reached origin at all — neither
+                // false for this kind), so it never reached origin at all — no
                 // RemoteBranchDeletionOwner value describes that honestly (independent pre-PR
                 // review, cycle 1, both lenses): .Daemon asserts this platform owes a
                 // `git push origin --delete` for a ref that was never created, and .GitHub asserts

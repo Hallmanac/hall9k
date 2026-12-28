@@ -220,7 +220,8 @@ public interface IWorktreeManager
     /// <paramref name="remoteDeletion"/> is the caller's decision, never inferred here: the whole
     /// sequence is <see cref="MergedBranchCleanup.Plan"/>, and why a repository that deletes head
     /// branches on merge must be left to make the remote deletion itself is that type's own doc
-    /// (Decisions Log #186).
+    /// (Decisions Log #186). Either withheld value leaves the branch on origin and still runs the
+    /// local deletion and the prune.
     /// </para>
     /// </summary>
     Task DeleteBranchEverywhereAsync(
