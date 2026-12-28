@@ -250,7 +250,7 @@ public sealed class FeedbackStepEngineTests(PostgresFixture postgres) : IClassFi
         public Task DeletePrReviewTrackingRefAsync(string repositoryPath, int pullRequestNumber, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion, CancellationToken cancellationToken) =>
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) => Task.CompletedTask;

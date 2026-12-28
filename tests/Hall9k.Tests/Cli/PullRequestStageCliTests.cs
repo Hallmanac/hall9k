@@ -68,7 +68,7 @@ public sealed class PullRequestStageCliTests
             throw new InvalidOperationException("Not reached.");
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion, CancellationToken cancellationToken) =>
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("Not reached.");
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) =>

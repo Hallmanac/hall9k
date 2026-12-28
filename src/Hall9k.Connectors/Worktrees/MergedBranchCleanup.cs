@@ -11,7 +11,7 @@ public enum RemoteBranchDeletionOwner
     /// <summary>
     /// This platform pushes the deletion itself, wherever the repository's own setting reads false
     /// or could not be read. Both cleanup sites settle for this only once the provider has shown no
-    /// open pull request based on the branch; otherwise they pass one of the two withheld values.
+    /// open pull request based on the branch; otherwise they answer with one of the two withheld values.
     /// </summary>
     Daemon,
 
@@ -91,8 +91,9 @@ public sealed record MergedBranchCleanupStep(MergedBranchCleanupStage Stage, str
 /// </para>
 /// <para>
 /// Where the repository does not, this platform pushes the deletion, but only for a branch the
-/// provider shows no open pull request based on. The callers make that read and pass the answer in
-/// as one of the two withheld <see cref="RemoteBranchDeletionOwner"/> values.
+/// provider shows no open pull request based on. The callers supply that read, the cleanup runs it
+/// under the repository lock, and one of the two withheld <see cref="RemoteBranchDeletionOwner"/>
+/// values leaves the push out.
 /// </para>
 /// </summary>
 public static class MergedBranchCleanup
@@ -103,7 +104,7 @@ public static class MergedBranchCleanup
     /// Only an observed <see langword="true"/> hands the deletion to GitHub: an unread setting is
     /// not evidence the repository has one turned on (AGENTS.md's never-guess rule), so an unknown
     /// falls back to the platform deleting it, subject to the read of open pull requests based on
-    /// the branch that both cleanup sites make first.
+    /// the branch that both cleanup sites supply.
     /// </summary>
     public static RemoteBranchDeletionOwner OwnerOf(bool? repositoryDeletesHeadBranchOnMerge) =>
         repositoryDeletesHeadBranchOnMerge == true

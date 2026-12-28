@@ -108,7 +108,7 @@ public sealed class ReviewEngineStrandedDeltaTests : IDisposable
             throw new NotImplementedException();
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion, CancellationToken cancellationToken) =>
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) => throw new NotImplementedException();

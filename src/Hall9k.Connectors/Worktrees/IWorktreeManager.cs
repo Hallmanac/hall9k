@@ -213,21 +213,28 @@ public interface IWorktreeManager
     /// merged: the local branch (git branch -D — PRs land via rebase merge, so the tip is
     /// never an ancestor of the base branch; the merged-PR signal the caller observed is
     /// the justification), the remote branch (when the merge did not already delete it, and
-    /// when <paramref name="remoteDeletion"/> says that deletion is this platform's to make),
+    /// when <paramref name="readRemoteDeletion"/> says that deletion is this platform's to make),
     /// and stale remote-tracking refs (git fetch --prune). Call only after the branch's
     /// worktree is removed — a checked-out branch cannot be deleted.
     /// <para>
-    /// <paramref name="remoteDeletion"/> is the caller's decision, never inferred here: the whole
+    /// <paramref name="readRemoteDeletion"/> is the caller's decision, never inferred here: the whole
     /// sequence is <see cref="MergedBranchCleanup.Plan"/>, and why a repository that deletes head
     /// branches on merge must be left to make the remote deletion itself is that type's own doc
     /// (Decisions Log #186). Either withheld value leaves the branch on origin and still runs the
     /// local deletion and the prune.
     /// </para>
+    /// <para>
+    /// It is a read rather than a value because the wait for the repository lock has no bound, and a
+    /// pull request opened on the branch during that wait would be closed by a push that trusted an
+    /// answer from before it. This method runs it once, holding the lock and before any git call. It
+    /// must not take the repository lock itself, which is not reentrant. If it throws, nothing is
+    /// deleted.
+    /// </para>
     /// </summary>
     Task DeleteBranchEverywhereAsync(
         string repositoryPath,
         string branch,
-        RemoteBranchDeletionOwner remoteDeletion,
+        Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
         CancellationToken cancellationToken);
 
     /// <summary>Startup sweep: collect worktree records orphaned by crashes.</summary>

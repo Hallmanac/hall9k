@@ -1540,7 +1540,7 @@ public sealed class RenderSweepTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

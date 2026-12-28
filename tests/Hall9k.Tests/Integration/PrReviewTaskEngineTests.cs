@@ -329,7 +329,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -2751,7 +2751,7 @@ public sealed class PrReviewTaskEngineTests(PostgresFixture postgres) : IClassFi
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

@@ -191,7 +191,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
     {
         public List<string> DeletedBranches { get; } = [];
 
-        /// <summary>What each branch cleanup was told about the deletion on origin, in call order.</summary>
+        /// <summary>What each branch cleanup read about the deletion on origin, in call order.</summary>
         public List<RemoteBranchDeletionOwner> RemoteDeletions { get; } = [];
 
         /// <summary>Every removal and branch cleanup by method name, in order.</summary>
@@ -215,14 +215,13 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         public Task DeletePrReviewTrackingRefAsync(string repositoryPath, int pullRequestNumber, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
-        public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+        public async Task DeleteBranchEverywhereAsync(
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken)
         {
             Calls.Add(nameof(DeleteBranchEverywhereAsync));
             DeletedBranches.Add(branch);
-            RemoteDeletions.Add(remoteDeletion);
-            return Task.CompletedTask;
+            RemoteDeletions.Add(await readRemoteDeletion(cancellationToken));
         }
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) => Task.CompletedTask;
@@ -280,6 +279,8 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
         (await query.LoadAsync<TaskLease>(taskId, cts.Token)).Should().BeNull("closing out releases the lease");
         worktrees.DeletedBranches.Should().ContainSingle(deleted => deleted == branch,
             "the merged branch is cleaned up like any closeout");
+        worktrees.RemoteDeletions.Should().Equal(
+            [RemoteBranchDeletionOwner.Daemon], "no open pull request is based on the branch");
 
         // nextRunId itself never spawned an agent (RefusingExecutor would have thrown), but its
         // stream is no longer bare: the declined-dispatch path now reconstructs a minimal run
@@ -297,7 +298,6 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
     /// merged run here, so a list read that fails must not stop that or the unblocking of dependents.
     /// </summary>
     [Theory]
-    [InlineData("none")]
     [InlineData("one")]
     [InlineData("unreadable")]
     public async Task The_launch_time_cleanup_withholds_a_branch_deletion_an_open_pull_request_depends_on(string scenario)
@@ -332,17 +332,15 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             calls.Should().Equal(
                 [
                     nameof(IWorktreeManager.RemoveAsync),
-                    nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
                     nameof(IWorktreeManager.DeleteBranchEverywhereAsync),
+                    nameof(IPullRequestInspector.ListOpenPullRequestsBasedOnAsync),
                 ],
-                "the read sits between the worktree removal and the cleanup, and nothing retargets");
+                "the cleanup makes the read, after the worktree removal, and nothing retargets");
             worktrees.DeletedBranches.Should().Equal(branch);
-            worktrees.RemoteDeletions.Should().Equal(scenario switch
-            {
-                "one" => RemoteBranchDeletionOwner.WithheldForOpenPullRequest,
-                "unreadable" => RemoteBranchDeletionOwner.WithheldForUnreadPullRequests,
-                _ => RemoteBranchDeletionOwner.Daemon,
-            });
+            worktrees.RemoteDeletions.Should().Equal(
+                scenario == "one"
+                    ? RemoteBranchDeletionOwner.WithheldForOpenPullRequest
+                    : RemoteBranchDeletionOwner.WithheldForUnreadPullRequests);
 
             await using IQuerySession query = store.QuerySession();
             (await query.LoadAsync<TaskDetails>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
@@ -2448,7 +2446,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -2515,7 +2513,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -2564,7 +2562,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -3274,7 +3272,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -4385,7 +4383,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) => Task.CompletedTask;
@@ -4664,7 +4662,7 @@ public sealed class RunLauncherTests(PostgresFixture postgres) : IClassFixture<P
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) => Task.CompletedTask;
