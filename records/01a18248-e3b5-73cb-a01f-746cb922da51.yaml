@@ -1,0 +1,67 @@
+hall9k-task-record: 1
+task-id: 01a18248-e3b5-73cb-a01f-746cb922da51
+project: hall9k
+type: bugfix
+pre-approved: off
+external-reference: github:Hallmanac/hall9k#948
+objective: Where this platform pushes the deletion of a merged pull request's branch itself (the repository does not delete head branches on merge), it pushes no deletion while an open pull request is based on that branch, so the push can no longer close one, and the branch stays on origin with the daemon log saying why.
+criteria:
+  - Where the platform owns the remote deletion (RemoteBranchDeletionOwner.Daemon), both places that clean up a merged branch read the provider for the open pull requests whose base is that branch before any remote delete is pushed. The two places are closeout's cleanup after an observed merge and the launch-time cleanup of a task whose pull request is found already merged. At each place the read is made after the worktree removal and is the last step before the branch cleanup call, so only that call's own repository lock and local git steps separate the read from the push.
+  - When that read shows one or more open pull requests based on the branch, or the read fails, no remote delete is pushed for the branch and it stays on origin. The cleanup changes no pull request's base.
+  - |-
+    The decision comes from the provider's list alone and not from any task or run on this node: a pull request that no task on this node owns blocks the delete, and a test shows it.
+  - When the delete is blocked, the daemon log carries one warning that names the branch, each open pull request found on it or the error that stopped the read, and that the branch is safe to delete by hand once no open pull request is based on it. Nothing retries the delete automatically.
+  - |-
+    A blocked remote delete changes nothing else about the merged run's closeout at either place: the run is Completed, the task is Done, dependents are unblocked, the worktree is removed, and the local branch deletion and the prune still run. A list read that throws anything other than a cancellation is caught inside the cleanup and stops none of the steps that follow it, which at the launch-time place include recording the merged run and unblocking dependents.
+  - When the read shows no open pull request based on the branch, the branch is deleted from origin exactly as it is today.
+  - Where GitHub owns the deletion (RemoteBranchDeletionOwner.GitHub), cleanup lists no pull requests and pushes no remote delete, as it does today.
+  - The cleanup pass's own log line (GitWorktreeManager.DescribeRemoteDeletion) says why a withheld remote delete was withheld, naming either an open pull request based on the branch or a list that could not be read, and never says GitHub owns the deletion in a repository where it does not. A test shows the wording for each of the two reasons.
+  - Tests with a fake pull request provider and a recording worktree manager cover the closeout site for one open pull request and for several (the list read is the last recorded provider or worktree call before the cleanup call, and no remote delete is requested), for an unreadable list (no remote delete is requested), for no open pull request (the remote delete is requested), and for GitHub mode (no list call is made). They cover the launch-time site for one open pull request blocking the delete, for none allowing it, and for an unreadable list, where no remote delete is requested and the run is still recorded as Completed with its dependents unblocked. In every one of these tests the fake records no retarget. A test over MergedBranchCleanup.Plan shows that the plan for a withheld delete holds no push step and still holds the local deletion and the prune. No test reaches a network remote or GitHub; a bare repository in a temporary directory standing in for origin, as GitWorktreeManagerTests already uses, is allowed.
+  - The section of docs/operations.md headed "One setting that lives on the repository, not in Hall9k", and the Merged bullet in docs/concepts.md that links to it, say what cleanup now does in a repository with automatic head-branch deletion off, and no sentence left in either says that cleanup there behaves as it always has. They say that a merged branch stays on origin for hand deletion when an open pull request is based on it or when the list of pull requests could not be read; that a stacked child at review on this node is then retargeted and replayed by the existing sweep, or parked by it where the existing rules park a stacked child; that a child with a lap running reaches that sweep once the lap has pushed; that a parked or interactive child stays on the merged branch with its pull request open; and that a pull request no task on this node owns is left for whoever owns it.
+  - Before the branch name reaches any provider call, it is checked with the same legal branch name rule the cleanup plan applies (GitArgumentValidation.IsLegalBranchName), and it reaches the provider as one argument value of its own, never spliced into a longer string. A name that fails the rule makes no provider call and pushes no remote delete.
+dependencies: []
+origin-owner-fingerprint: c8f5c85900dac9911ce1ada43484dc7bf91a2a3e86efa8812d9f84cfd25bf2ac
+origin-node: 01a00d41-5b80-753d-a3f1-070b25e490e4
+origin-node-name: Hallmamac-Max36
+origin-branch: task/b922da51-where-this-platform-pushes-the
+published: 2026-12-28 16:15:59Z
+context: |-
+  ## The defect
+
+  GitHub retargets the open pull requests stacked on a merged branch only when GitHub itself deletes that branch. A raw `git push origin --delete` closes them instead (`base_ref_deleted`, then `closed`), and a closed pull request cannot be reopened onto a deleted base. Decisions Log #186 handed the deletion to GitHub wherever the repository deletes head branches on merge, and left the other arm, where this platform pushes the delete itself, exactly as it was. `MergedBranchCleanup.cs:9-24` and `:62-79` state the hazard in their own doc comments. This task makes that arm safe.
+
+  ## Observed twice
+
+  First, in another project on this node (a repository with `delete_branch_on_merge` off, so the platform owns the remote delete): a parent pull request rebase-merged, closeout's cleanup pushed the delete of its branch about 20 seconds later, and GitHub closed the stacked child one second after that. The child's work had to be delivered again.
+
+  Second, 2026-12-28, on v0.22.8, in another project on this node (the setting reads false there): one merged parent had four open stacked children and all four pull requests were closed at once. The closeout deleted the parent's branch on origin at 08:01:59 EST, `base_ref_deleted` and `closed` followed on all four within two seconds, and at 08:04 closeout ended each child as "closed without merge" and removed its worktree. Every child had a StackReplay lap claimed or waiting when the delete was pushed, because the parent had been force-pushed minutes before it merged. Recovery was by hand.
+
+  The cause is one ordering fact: the parent's merge is recorded (`CloseoutEngine.cs:2992`) and its branch deleted (`:3081-3082`) inside the same call, so nothing that reacts to the recorded merge can run in between.
+
+  ## Where the code is, at bc70ee0a0
+
+  - The only two places that ask for a remote delete: `CloseoutEngine.cs:3076-3082` (the tail of `CompleteCloseoutAsync`) and `RunLauncher.cs:2187-2192` (`CleanUpMergedWorkspaceAsync`). Both go through `IWorktreeManager.DeleteBranchEverywhereAsync` (`GitWorktreeManager.cs:655-723`), which runs the plan `MergedBranchCleanup.Plan` builds (`MergedBranchCleanup.cs:106-129`). Its log wording is `DescribeRemoteDeletion` (`GitWorktreeManager.cs:736-746`), whose own comment already expects a skip for a reason other than GitHub owning the deletion.
+  - Who owns the deletion: `RemoteBranchDeletionPolicy.cs`, cached per sweep, asked by both sites through `CloseoutEngine.RemoteBranchDeletionOwnerAsync` (`CloseoutEngine.cs:143-145`).
+  - The provider seam: `IPullRequestInspector` (`IPullRequestInspector.cs:601-711`). Nothing on it lists open pull requests by base yet. Twelve fake classes in nine test files implement the interface, so a new member touches each of them.
+  - Closeout's cleanup runs once per merged run, and a Completed run leaves every sweep's query (`CloseoutEngine.cs:2996-3002`). That is why a blocked delete is left for hand deletion rather than retried: a retry would need new durable state.
+  - With the branch left on origin, a child at review is retargeted and replayed by the existing watch (`CloseoutEngine.TryReplayStackedChildAsync`, the ParentMerged arm, `CloseoutEngine.cs:4684-4727`), and a child with a lap in flight on the first sweep after it. A parked, interactive, or unowned child stays on the merged branch with its pull request open.
+  - The two sites run in different orders. Closeout has already recorded the merge, unblocked dependents, and removed the worktree (`CloseoutEngine.cs:2992`, `:3062`) when it reaches the cleanup. The launch-time site runs the cleanup at `RunLauncher.cs:1672`, before `CloseoutEngine.ReconstructAndCompleteAsync` records the merged run and unblocks dependents at `:1683`, and the comment at `:1674-1682` records what a task left Done with no run record costs. That is why a list read that fails must stop nothing after it.
+  - Why the read sits at the call site: `DeleteBranchEverywhereAsync` takes the repository lock itself (`GitWorktreeManager.cs:662`), and that lock is not reentrant (`:904-905`, and the warning at `:576-580`), so a caller cannot hold it around its own read. Directly ahead of the cleanup call is the closest placement there is.
+  - The branch name rule: the cleanup plan refuses an illegal name with `GitArgumentValidation.IsLegalBranchName` before it builds a step (`MergedBranchCleanup.cs:109-113`). The new read runs ahead of the plan, and at the launch-time site the name can come from `task.FollowUpBranch` or `task.RetryBranch` (`RunLauncher.cs:2171-2175`). The existing provider calls pass each value as its own argument (`GitHubPullRequestInspector.cs:406-410`). A provider read that outruns its deadline surfaces as a `TimeoutException`, not as a cancellation (`ExternalProcess.cs:254-258`).
+  - Tests that already exist beside this work: `tests/Hall9k.Tests/Daemon/MergedBranchCleanupTests.cs` covers the plan, and `GitWorktreeManagerTests.cs:480-507` is the temporary bare repository that stands in for origin.
+  - Where the existing sweep parks a stacked child at review instead of retargeting it: the parent merged somewhere other than the project's base (`CloseoutEngine.cs:4443-4457`), the task changed holder in flight (`:4480-4491`), its replay budget is spent (`:4664-4669`), or the follow-up decision parks (`:4684-4691`). A parked run gets merge and close detection only (`:1139-1142`), and an interactive task gets a report and no retarget (`:4463-4469`).
+  - The docs: `docs/operations.md:1714-1727` is the section, and its second paragraph (`:1723-1727`) is the one that says cleanup behaves exactly as it always has where the setting is off. `docs/concepts.md:1335-1340` is the Merged bullet.
+
+  ## Deliberately not in this task
+
+  - Removing the branch automatically by moving each open pull request first (retarget, verify, delete). That is a possible follow-on, worth building only if leftover branches turn out to be a nuisance.
+  - A guard so that a stacked child whose pull request closes while its parent reads merged parks instead of ending as closed without merge.
+  - A pull request opened against the branch between the read and the push can still be closed, because only GitHub's own deletion is atomic. Keep that window as small as the code allows and add no machinery for it.
+
+  ## Settled by the owner
+
+  No test creates a branch or touches GitHub (2026-09-13). Tests with fakes are the ceiling, and the existing closeout temp-root harness is allowed for paths that need real git. Where the repository deletes head branches itself, today's behaviour is correct and stays.
+
+  ## Note for the orchestrator
+
+  This changes the arm Decisions Log #186 left alone, so the decision store wants a new entry once this merges. Recording it is a person's act at closeout, not the build session's.
