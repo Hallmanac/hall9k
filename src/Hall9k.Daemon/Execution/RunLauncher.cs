@@ -2184,13 +2184,14 @@ public sealed class RunLauncher(
         // usually deleted this branch itself long before a later run reaches this cleanup, in which
         // case the push would merely fail harmlessly — but "usually" is not the guarantee, and this
         // arm is the sibling of the one the decision was written for, not an exception to it. As in
-        // closeout, nothing goes between this read and the cleanup call.
-        RemoteBranchDeletionOwner remoteDeletion =
-            await closeout.RemoteBranchDeletionOwnerAsync(repositoryPath, branch, cancellationToken);
-
+        // closeout, the cleanup runs the read itself once it holds the repository lock.
         try
         {
-            await worktrees.DeleteBranchEverywhereAsync(repositoryPath, branch, remoteDeletion, cancellationToken);
+            await worktrees.DeleteBranchEverywhereAsync(
+                repositoryPath,
+                branch,
+                token => closeout.RemoteBranchDeletionOwnerAsync(repositoryPath, branch, token),
+                cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

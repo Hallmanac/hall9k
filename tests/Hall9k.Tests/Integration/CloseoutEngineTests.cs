@@ -659,7 +659,8 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         {
             Snapshot = FakeInspector.Quiet() with { IsMerged = true, MergedAt = Now.AddHours(2) },
         };
-        CloseoutEngine engine = NewEngine(store, node, inspector, worktrees);
+        RecordingWorktrees recording = new(worktrees, inspector.Calls);
+        CloseoutEngine engine = NewEngine(store, node, inspector, recording);
         CloseoutSweepResult sweep = await engine.PollOnceAsync(cts.Token);
         sweep.Should().Be(new CloseoutSweepResult(RunsInspected: 1, MergesObserved: 1),
             "the sweep tally feeds the startup catch-up report (Decisions Log #31)");
@@ -679,6 +680,9 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             .ExitCode.Should().NotBe(0, "the remote branch is deleted");
         TryGit(repoPath, $"rev-parse --verify refs/remotes/origin/{worktree.Branch}")
             .ExitCode.Should().NotBe(0, "stale remote-tracking refs are pruned");
+        inspector.ListedBases.Should().Equal(
+            [worktree.Branch], "the push would close any pull request based on the branch, so closeout asks first");
+        recording.RemoteDeletions.Should().Equal(RemoteBranchDeletionOwner.Daemon);
 
         // A completed run leaves the watch set: the next sweep inspects nothing.
         int before = inspector.Inspections;
@@ -1382,9 +1386,9 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             inner.DeletePrReviewTrackingRefAsync(repositoryPath, pullRequestNumber, cancellationToken);
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
-            inner.DeleteBranchEverywhereAsync(repositoryPath, branch, remoteDeletion, cancellationToken);
+            inner.DeleteBranchEverywhereAsync(repositoryPath, branch, readRemoteDeletion, cancellationToken);
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) =>
             inner.PruneAsync(repositoryPath, cancellationToken);
@@ -2190,17 +2194,16 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
     /// <summary>
     /// Where this platform pushes a merged branch's deletion itself, the push closes every open pull
     /// request based on the branch, so closeout asks the provider first and pushes nothing when one is
-    /// there or the list cannot be read. The rest of closeout is the same in every case. The pull
-    /// requests listed here belong to no task in the store: only the provider's answer counts.
+    /// there or the list cannot be read. Where GitHub owns the deletion it neither asks nor pushes. The
+    /// rest of closeout is the same in every case. The pull request listed here belongs to no task in
+    /// the store: only the provider's answer counts. The empty list, which does push, is
+    /// <see cref="Merge_completes_the_run_removes_the_worktree_and_deletes_the_branch_everywhere"/>.
     /// </summary>
     [Theory]
-    [InlineData("none", true)]
-    [InlineData("one", false)]
-    [InlineData("several", false)]
-    [InlineData("unreadable", false)]
-    [InlineData("github", false)]
-    public async Task Closeout_pushes_a_branch_deletion_only_when_no_open_pull_request_is_based_on_it(
-        string scenario, bool deletedFromOrigin)
+    [InlineData("one")]
+    [InlineData("unreadable")]
+    [InlineData("github")]
+    public async Task Closeout_pushes_no_branch_deletion_that_could_close_a_pull_request(string scenario)
     {
         using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
         (DocumentStore store, NodeContext node, GitWorktreeManager worktrees, string originPath, string repoPath) =
@@ -2217,12 +2220,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             Snapshot = FakeInspector.Quiet() with { IsMerged = true, MergedAt = Now.AddHours(2) },
             DeletesHeadBranchOnMerge = scenario == "github",
             ListFailure = scenario == "unreadable" ? new TimeoutException("gh pr list outran its deadline") : null,
-            OpenPullRequestsOnBranch = scenario switch
-            {
-                "one" or "github" => [new(901, "https://github.com/x/y/pull/901")],
-                "several" => [new(901, "https://github.com/x/y/pull/901"), new(902, "https://github.com/x/y/pull/902")],
-                _ => [],
-            },
+            OpenPullRequestsOnBranch = [new(901, "https://github.com/x/y/pull/901")],
         };
         RecordingWorktrees recording = new(worktrees, calls);
         ListLogger<CloseoutEngine> logger = new();
@@ -2238,22 +2236,21 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         else
         {
             inspector.ListedBases.Should().Equal(worktree.Branch);
-            calls.IndexOf(list).Should().Be(calls.IndexOf(cleanup) - 1, "nothing may widen the gap before the push");
-            calls.IndexOf(nameof(IWorktreeManager.RemoveAsync)).Should().BeInRange(0, calls.IndexOf(list) - 1);
+            calls.IndexOf(cleanup).Should().BeInRange(
+                0, calls.IndexOf(list) - 1, "the cleanup makes the read, once it holds the repository lock");
+            calls.IndexOf(nameof(IWorktreeManager.RemoveAsync)).Should().BeInRange(0, calls.IndexOf(cleanup) - 1);
         }
 
         recording.RemoteDeletions.Should().Equal(scenario switch
         {
-            "none" => RemoteBranchDeletionOwner.Daemon,
             "github" => RemoteBranchDeletionOwner.GitHub,
             "unreadable" => RemoteBranchDeletionOwner.WithheldForUnreadPullRequests,
             _ => RemoteBranchDeletionOwner.WithheldForOpenPullRequest,
         });
         inspector.Retargets.Should().BeEmpty("cleanup never changes a pull request's base");
 
-        bool stillOnOrigin =
-            TryGit(originPath, $"rev-parse --verify refs/heads/{worktree.Branch}").ExitCode == 0;
-        stillOnOrigin.Should().Be(!deletedFromOrigin);
+        TryGit(originPath, $"rev-parse --verify refs/heads/{worktree.Branch}").ExitCode
+            .Should().Be(0, "this platform pushes no deletion");
         TryGit(repoPath, $"rev-parse --verify refs/heads/{worktree.Branch}").ExitCode
             .Should().NotBe(0, "the local branch goes in every case");
         Directory.Exists(worktree.Path).Should().BeFalse();
@@ -2263,7 +2260,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             .. logger.Entries.Where(entry => entry.Level == LogLevel.Warning).Select(entry => entry.Message)
                 .Where(message => message.Contains(worktree.Branch, StringComparison.Ordinal)),
         ];
-        if (scenario is "none" or "github")
+        if (scenario == "github")
         {
             warnings.Should().BeEmpty();
         }
@@ -2281,14 +2278,14 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
         (await query.LoadAsync<RunDetails>(runId, cts.Token))!.State.Should().Be(RunState.Completed);
         (await query.LoadAsync<TaskListItem>(taskId, cts.Token))!.State.Should().Be(TaskState.Done);
         (await query.LoadAsync<TaskListItem>(dependentId, cts.Token))!.State.Should().Be(TaskState.Queued);
-        (await query.Query<RunDetails>().Where(run => run.PullRequestNumber == 901 || run.PullRequestNumber == 902)
-            .CountAsync(cts.Token)).Should().Be(0, "no run on this node owns a listed pull request");
+        (await query.Query<RunDetails>().Where(run => run.PullRequestNumber == 901)
+            .CountAsync(cts.Token)).Should().Be(0, "no run on this node owns the listed pull request");
     }
 
     /// <summary>Records each call by method name into a shared list, then passes it to the real manager.</summary>
     private sealed class RecordingWorktrees(IWorktreeManager inner, List<string> calls) : IWorktreeManager
     {
-        /// <summary>What each branch cleanup was told about the deletion on origin, in call order.</summary>
+        /// <summary>What each branch cleanup read about the deletion on origin, in call order.</summary>
         public List<RemoteBranchDeletionOwner> RemoteDeletions { get; } = [];
 
         public Task<Worktree> CreateAsync(WorktreeRequest request, CancellationToken cancellationToken) =>
@@ -2308,12 +2305,19 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
                 .DeletePrReviewTrackingRefAsync(repositoryPath, pullRequestNumber, cancellationToken);
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken)
         {
-            RemoteDeletions.Add(remoteDeletion);
-            return Recorded(nameof(DeleteBranchEverywhereAsync))
-                .DeleteBranchEverywhereAsync(repositoryPath, branch, remoteDeletion, cancellationToken);
+            return Recorded(nameof(DeleteBranchEverywhereAsync)).DeleteBranchEverywhereAsync(
+                repositoryPath,
+                branch,
+                async token =>
+                {
+                    RemoteBranchDeletionOwner owner = await readRemoteDeletion(token);
+                    RemoteDeletions.Add(owner);
+                    return owner;
+                },
+                cancellationToken);
         }
 
         public Task PruneAsync(string repositoryPath, CancellationToken cancellationToken) =>
@@ -8349,7 +8353,7 @@ public sealed class CloseoutEngineTests(PostgresFixture postgres) : IClassFixtur
             Task.CompletedTask;
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken)
         {
             BranchesDeleted.Add(branch);

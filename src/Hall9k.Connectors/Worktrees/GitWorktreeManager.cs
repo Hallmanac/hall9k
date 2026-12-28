@@ -655,11 +655,14 @@ public sealed class GitWorktreeManager(ILogger<GitWorktreeManager> logger) : IWo
     public async Task DeleteBranchEverywhereAsync(
         string repositoryPath,
         string branch,
-        RemoteBranchDeletionOwner remoteDeletion,
+        Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
         CancellationToken cancellationToken)
     {
         repositoryPath = Path.GetFullPath(repositoryPath);
         await using RepositoryLock repositoryLock = await AcquireRepositoryLockCoreAsync(repositoryPath, cancellationToken);
+
+        // Read only once the lock is held: an answer from before that wait could be stale by the push.
+        RemoteBranchDeletionOwner remoteDeletion = await readRemoteDeletion(cancellationToken);
 
         // The sequence itself is decided by MergedBranchCleanup, not here: which steps run is the
         // one thing about this method worth reading (and testing) on its own, and running the plan

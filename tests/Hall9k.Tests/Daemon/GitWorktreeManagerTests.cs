@@ -495,8 +495,28 @@ public sealed class GitWorktreeManagerTests : IDisposable
         await _manager.RemoveAsync(_repositoryPath, worktree.Path, cts.Token);
         // Daemon: the repository does not delete head branches on merge, so the remote deletion is
         // this platform's to make — the sequence MergedBranchCleanupTests covers under that owner.
+        // The answer is read under the repository lock, so no wait for it can make the answer stale.
+        int reads = 0;
         await _manager.DeleteBranchEverywhereAsync(
-            _repositoryPath, worktree.Branch, RemoteBranchDeletionOwner.Daemon, cts.Token);
+            _repositoryPath,
+            worktree.Branch,
+            async token =>
+            {
+                reads++;
+                using CancellationTokenSource lockWait = CancellationTokenSource.CreateLinkedTokenSource(token);
+                lockWait.CancelAfter(TimeSpan.FromMilliseconds(200));
+                Func<Task> takeTheLock = async () =>
+                {
+                    await using IAsyncDisposable taken =
+                        await _manager.AcquireRepositoryLockAsync(_repositoryPath, lockWait.Token);
+                };
+                await takeTheLock.Should().ThrowAsync<OperationCanceledException>("the cleanup already holds the lock");
+                TryGit(Path.Combine(_root, "origin.git"), $"rev-parse --verify refs/heads/{worktree.Branch}")
+                    .ExitCode.Should().Be(0, "nothing is pushed before the answer is read");
+                return RemoteBranchDeletionOwner.Daemon;
+            },
+            cts.Token);
+        reads.Should().Be(1);
 
         TryGit(_repositoryPath, $"rev-parse --verify refs/heads/{worktree.Branch}")
             .ExitCode.Should().NotBe(0, "the local branch is deleted");

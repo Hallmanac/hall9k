@@ -2314,7 +2314,7 @@ public sealed class ReviewLapTests : IClassFixture<PostgresFixture>, IDisposable
         }
 
         public Task DeleteBranchEverywhereAsync(
-            string repositoryPath, string branch, RemoteBranchDeletionOwner remoteDeletion,
+            string repositoryPath, string branch, Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion,
             CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

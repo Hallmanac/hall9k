@@ -136,10 +136,11 @@ public sealed class CloseoutEngine(
     /// Who deletes the merged <paramref name="branch"/> from origin in <paramref name="repositoryPath"/>,
     /// if anyone: this sweep's cached read of the repository's <c>delete_branch_on_merge</c> setting
     /// (Decisions Log #186), then, where the deletion is this platform's, a fresh read of the open pull
-    /// requests based on the branch. Call it directly ahead of the branch cleanup. Public for
-    /// <c>RunLauncher</c>'s launch-time cleanup of a merged workspace, which deletes the same branch the
-    /// same way and so must decide it the same way — asked through this engine, like the rest of that path's closeout, so both share one cache of
-    /// that setting instead of each keeping its own.
+    /// requests based on the branch. Hand it to the branch cleanup as its read rather than awaiting it
+    /// first. Public for <c>RunLauncher</c>'s launch-time cleanup of a merged workspace, which deletes
+    /// the same branch the same way and so must decide it the same way: asked through this engine, like
+    /// the rest of that path's closeout, so both share one cache of that setting instead of each keeping
+    /// its own.
     /// </summary>
     public Task<RemoteBranchDeletionOwner> RemoteBranchDeletionOwnerAsync(
         string repositoryPath, string branch, CancellationToken cancellationToken) =>
@@ -3074,15 +3075,16 @@ public sealed class CloseoutEngine(
         // request stacked on it, while GitHub's own deletion retargets them onto the base branch
         // (Decisions Log #186; origin incident 2026-09-13, PR #338). So where this
         // repository deletes head branches on merge, the remote half is left to GitHub, and where it
-        // does not, nothing is pushed while an open pull request is based on the branch. Nothing goes
-        // between this read and the cleanup call: a pull request opened in that gap is still closed.
-        RemoteBranchDeletionOwner remoteDeletion =
-            await RemoteBranchDeletionOwnerAsync(project.RepositoryPath, run.Branch, cancellationToken);
-
+        // does not, nothing is pushed while an open pull request is based on the branch. The cleanup runs
+        // the read itself once it holds the repository lock, because the wait for that lock has no
+        // bound and a pull request opened during it must be seen.
         try
         {
             await worktrees.DeleteBranchEverywhereAsync(
-                project.RepositoryPath, run.Branch, remoteDeletion, cancellationToken);
+                project.RepositoryPath,
+                run.Branch,
+                token => RemoteBranchDeletionOwnerAsync(project.RepositoryPath, run.Branch, token),
+                cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

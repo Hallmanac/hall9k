@@ -81,9 +81,10 @@ public sealed class RemoteBranchDeletionPolicy(IPullRequestInspector inspector, 
     /// Whether a merged <paramref name="branch"/> may be deleted from origin, and by whom. Where the
     /// deletion is this platform's, it is withheld while an open pull request is based on the branch,
     /// because the push would close that pull request, and withheld when the list could not be read.
-    /// The list is never cached: call this directly ahead of
-    /// <see cref="IWorktreeManager.DeleteBranchEverywhereAsync"/>, so nothing else widens the gap
-    /// between the read and the push. Throws only on cancellation.
+    /// The list is never cached: hand this to
+    /// <see cref="IWorktreeManager.DeleteBranchEverywhereAsync"/> as its read, so it runs after the
+    /// wait for the repository lock rather than before it. A pull request opened between this read
+    /// and the push is still closed. Throws only on cancellation.
     /// </summary>
     public async Task<RemoteBranchDeletionOwner> OwnerForBranchAsync(
         string repositoryPath, string branch, CancellationToken cancellationToken)
