@@ -120,7 +120,7 @@ public sealed class CloseoutEngine(
     /// Who deletes a merged branch from origin, per repository, read once per sweep (Decisions Log
     /// #186). Built here rather than injected for the reason that type's own doc
     /// gives, and reachable by <c>RunLauncher</c> through
-    /// <see cref="RemoteBranchDeletionOwnerAsync"/> so its launch-time cleanup shares this cache.
+    /// <see cref="ReadRemoteBranchDeletionAsync"/> so its launch-time cleanup shares this cache.
     /// </summary>
     private readonly RemoteBranchDeletionPolicy _remoteBranchDeletion = new(inspector, logger);
 
@@ -136,15 +136,16 @@ public sealed class CloseoutEngine(
     /// Who deletes the merged <paramref name="branch"/> from origin in <paramref name="repositoryPath"/>,
     /// if anyone: this sweep's cached read of the repository's <c>delete_branch_on_merge</c> setting
     /// (Decisions Log #186), then, where the deletion is this platform's, a fresh read of the open pull
-    /// requests based on the branch. Hand it to the branch cleanup as its read rather than awaiting it
-    /// first. Public for <c>RunLauncher</c>'s launch-time cleanup of a merged workspace, which deletes
-    /// the same branch the same way and so must decide it the same way: asked through this engine, like
-    /// the rest of that path's closeout, so both share one cache of that setting instead of each keeping
-    /// its own.
+    /// requests based on the branch. Await it as the last step before the branch cleanup and hand that call
+    /// the read it returns, which asks again under the repository lock where the answer allowed the
+    /// deletion (<see cref="RemoteBranchDeletionPolicy.ReadForCleanupAsync"/>). Public
+    /// for <c>RunLauncher</c>'s launch-time cleanup of a merged workspace, which deletes the same branch
+    /// the same way and so must decide it the same way: asked through this engine, like the rest of that
+    /// path's closeout, so both share one cache of that setting instead of each keeping its own.
     /// </summary>
-    public Task<RemoteBranchDeletionOwner> RemoteBranchDeletionOwnerAsync(
+    public Task<Func<CancellationToken, Task<RemoteBranchDeletionOwner>>> ReadRemoteBranchDeletionAsync(
         string repositoryPath, string branch, CancellationToken cancellationToken) =>
-        _remoteBranchDeletion.OwnerForBranchAsync(repositoryPath, branch, cancellationToken);
+        _remoteBranchDeletion.ReadForCleanupAsync(repositoryPath, branch, cancellationToken);
 
     /// <summary>One sweep over this node's watched pull requests, plus its orphans (Decisions Log #72).</summary>
     public async Task<CloseoutSweepResult> PollOnceAsync(CancellationToken cancellationToken)
@@ -3075,16 +3076,17 @@ public sealed class CloseoutEngine(
         // request stacked on it, while GitHub's own deletion retargets them onto the base branch
         // (Decisions Log #186; origin incident 2026-09-13, PR #338). So where this
         // repository deletes head branches on merge, the remote half is left to GitHub, and where it
-        // does not, nothing is pushed while an open pull request is based on the branch. The cleanup runs
-        // the read itself once it holds the repository lock, because the wait for that lock has no
-        // bound and a pull request opened during it must be seen.
+        // does not, nothing is pushed while an open pull request is based on the branch. Nothing goes
+        // between this read and the cleanup call. An answer that allows the push is read again by the
+        // cleanup once it holds the repository lock, because the wait for that lock has no bound and a
+        // pull request opened during it must be seen.
+        Func<CancellationToken, Task<RemoteBranchDeletionOwner>> readRemoteDeletion =
+            await ReadRemoteBranchDeletionAsync(project.RepositoryPath, run.Branch, cancellationToken);
+
         try
         {
             await worktrees.DeleteBranchEverywhereAsync(
-                project.RepositoryPath,
-                run.Branch,
-                token => RemoteBranchDeletionOwnerAsync(project.RepositoryPath, run.Branch, token),
-                cancellationToken);
+                project.RepositoryPath, run.Branch, readRemoteDeletion, cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

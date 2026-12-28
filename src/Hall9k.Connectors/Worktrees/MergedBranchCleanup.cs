@@ -91,9 +91,9 @@ public sealed record MergedBranchCleanupStep(MergedBranchCleanupStage Stage, str
 /// </para>
 /// <para>
 /// Where the repository does not, this platform pushes the deletion, but only for a branch the
-/// provider shows no open pull request based on. The callers supply that read, the cleanup runs it
-/// under the repository lock, and one of the two withheld <see cref="RemoteBranchDeletionOwner"/>
-/// values leaves the push out.
+/// provider shows no open pull request based on. The callers make that read just before the
+/// cleanup, and the cleanup asks again under the repository lock when the answer allowed the push.
+/// Either of the two withheld <see cref="RemoteBranchDeletionOwner"/> values leaves the push out.
 /// </para>
 /// </summary>
 public static class MergedBranchCleanup
