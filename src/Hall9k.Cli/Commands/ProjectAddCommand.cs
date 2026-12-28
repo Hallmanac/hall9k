@@ -6,6 +6,7 @@ using Hall9k.Connectors.Identity;
 using Hall9k.Connectors.Ledger;
 using Hall9k.Connectors.Trust;
 using Hall9k.Connectors.WorkItems;
+using Hall9k.Connectors.Worktrees;
 using Hall9k.Domain.Infrastructure.Bootstrap;
 using Hall9k.Domain.Features.Connection;
 using Hall9k.Domain.Features.Project;
