@@ -1,6 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using Hall9k.Cli.Infrastructure;
+using Hall9k.Connectors.Worktrees;
 using Hall9k.Domain.Features.Project.Projections;
 using Hall9k.Domain.Shared.Exceptions;
 

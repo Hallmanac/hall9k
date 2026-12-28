@@ -1,9 +1,9 @@
 using FluentAssertions;
-using Hall9k.Cli.Infrastructure;
+using Hall9k.Connectors.Worktrees;
 using Hall9k.Domain.Shared.Exceptions;
 using Xunit;
 
-namespace Hall9k.Tests.Cli;
+namespace Hall9k.Tests.Connectors;
 
 /// <summary>
 /// What <c>--repo-url</c> accepts. The case that matters is the scp-style remote, which is the

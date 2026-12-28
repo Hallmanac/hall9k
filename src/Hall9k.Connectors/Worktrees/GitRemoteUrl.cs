@@ -1,6 +1,6 @@
 using Hall9k.Domain.Shared.Exceptions;
 
-namespace Hall9k.Cli.Infrastructure;
+namespace Hall9k.Connectors.Worktrees;
 
 /// <summary>
 /// Turns what somebody types after <c>--repo-url</c> into the <see cref="Uri"/> the platform

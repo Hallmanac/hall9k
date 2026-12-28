@@ -12,7 +12,7 @@ namespace Hall9k.Tests.Cli;
 /// <c>ParseLink</c> calling <c>new Uri(...)</c> directly on a malformed value (a link with no
 /// scheme, e.g. <c>design=github.com/you/proj/wiki</c>), so a caller got an unhandled
 /// <c>UriFormatException</c> — a type the CLI's exception mapping does not know — instead of a
-/// rule to self-correct from. This is the same defect class <see cref="GitRemoteUrl"/> was
+/// rule to self-correct from. This is the same defect class <c>GitRemoteUrl</c> was
 /// introduced to fix for <c>--repo-url</c>.
 /// </summary>
 public sealed class ProjectSetCommandTests
